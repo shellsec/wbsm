@@ -74,6 +74,37 @@ class MCPDiagnosticsTests(unittest.TestCase):
         self.assertIn(api.__version__, info['source'])
         self.assertTrue(info['source'].endswith('-source.zip'))
 
+    def test_mcp_transport_rejects_untrusted_host_and_origin_even_without_auth(self):
+        from types import SimpleNamespace
+
+        def request(host, origin=None, address="127.0.0.1"):
+            headers = {"host": host}
+            if origin is not None:
+                headers["origin"] = origin
+            return SimpleNamespace(headers=headers, scope={"server": (address, 8765)},
+                                   url=SimpleNamespace(scheme="http"))
+
+        with patch.object(api, "DISABLE_AUTH", True):
+            api.require_mcp_auth(request("127.0.0.1:8765"))
+            api.require_mcp_auth(request("192.0.2.10:8765", "http://192.0.2.10:8765", "192.0.2.10"))
+            for invalid in (request("untrusted.example:8765"),
+                            request("127.0.0.1:8765", "http://untrusted.example"),
+                            request("127.0.0.1:8765", "null")):
+                with self.assertRaises(api.HTTPException) as error:
+                    api.require_mcp_auth(invalid)
+                self.assertEqual(error.exception.status_code, 403)
+
+    def test_network_cli_rejects_no_auth_and_default_key(self):
+        for args in ([], ["--no-auth", "--api-key", "test-custom-api-key"]):
+            with patch.object(api, "API_KEY", "change-me-in-production"), patch.object(
+                api, "DISABLE_AUTH", False
+            ), patch.object(api.sys, "argv", ["server.py", "--host", "0.0.0.0", *args]), patch(
+                "sys.stderr"
+            ):
+                with self.assertRaises(SystemExit) as error:
+                    api.main()
+                self.assertEqual(error.exception.code, 2)
+
     def test_public_docs_do_not_disclose_api_key(self):
         from types import SimpleNamespace
         request = SimpleNamespace(headers={'host': 'localhost:8765'}, url=SimpleNamespace(port=8765))

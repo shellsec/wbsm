@@ -688,6 +688,11 @@ def show_remote_access(parent, get_public_ip=lambda: None, *, get_task_api=None)
                 show_result("远程账号已禁用 / Remote account disabled.")
             else:
                 show_result("尚无保存的接入信息，请点击启用 / No saved connection information. Click Enable.")
+        elif action in ("ssh-audit", "sftp-audit"):
+            if result.get("error"):
+                messagebox.showerror(dialog.title(), result["error"], parent=dialog)
+            else:
+                dialog.after_idle(lambda: show_ssh_audit(result))
         elif action == "key-list-for-copy":
             if result.get("error"):
                 if messagebox.askyesno(
@@ -795,6 +800,7 @@ def show_remote_access(parent, get_public_ip=lambda: None, *, get_task_api=None)
         import_key.state(["!disabled"] if connection else ["disabled"])
         grant_directory.state(["!disabled"] if connection else ["disabled"])
         refresh_service.state(["!disabled"])
+        ssh_audit_button.state(["!disabled"] if status != "Missing" else ["disabled"])
         uninstall_ssh.state(["!disabled"])
         startup.state(["!disabled"])
         refresh_browser()
@@ -807,7 +813,7 @@ def show_remote_access(parent, get_public_ip=lambda: None, *, get_task_api=None)
         for control in (
             enable, disable, change_account, change_password, import_key,
             copy_button, copy_account, copy_password, copy_ssh, startup,
-            start_service, stop_service, restart_service, refresh_service,
+            start_service, stop_service, restart_service, refresh_service, ssh_audit_button,
             uninstall_ssh, change_port, grant_directory, browser_button, browser_zip_button, browser_remove_button,
             browser_toggle_button,
         ):
@@ -839,6 +845,42 @@ def show_remote_access(parent, get_public_ip=lambda: None, *, get_task_api=None)
         ):
             return
         start(action)
+
+    def show_ssh_audit(result):
+        viewer = tk.Toplevel(dialog)
+        viewer.title("SSH/SFTP 日志 / SSH/SFTP Logs")
+        viewer.transient(dialog)
+        viewer.grab_set()
+        enabled = result["sftpAudit"]
+        bar = ttk.Frame(viewer)
+        bar.pack(fill="x", padx=8, pady=8)
+
+        def change_audit():
+            if messagebox.askokcancel(
+                viewer.title(),
+                "应用设置会重启正在运行的 OpenSSH，可能断开连接。继续？\n"
+                "Applying this setting restarts a running OpenSSH service and may disconnect sessions.",
+                parent=viewer,
+            ):
+                viewer.destroy()
+                start("sftp-audit", enabled=not enabled)
+
+        label = "关闭文件明细 / Disable File Logging" if enabled else "开启文件明细 / Enable File Logging"
+        ttk.Button(bar, text=label, command=change_audit).pack(side="left")
+        ttk.Button(bar, text="刷新 / Refresh",
+                   command=lambda: (viewer.destroy(), start("ssh-audit"))).pack(side="left", padx=6)
+        body = tk.Text(viewer, width=90, height=26, wrap="word")
+        scrollbar = ttk.Scrollbar(viewer, command=body.yview)
+        body.configure(yscrollcommand=scrollbar.set)
+        scrollbar.pack(side="right", fill="y")
+        body.pack(side="left", fill="both", expand=True, padx=8, pady=(0, 8))
+        entries = ["OpenSSH/Operational", *(result.get("events") or [
+            result.get("eventError") or "暂无事件 / No events."
+        ]), "", result["logDirectory"]]
+        for entry in result.get("files", []):
+            entries.extend(("", entry["name"], *entry["lines"]))
+        body.insert("1.0", "\n".join(entries))
+        body.configure(state="disabled")
 
     def manage_directory_grants(result):
         entries = result.get("directories") or []
@@ -1273,11 +1315,12 @@ def show_remote_access(parent, get_public_ip=lambda: None, *, get_task_api=None)
     stop_service = ttk.Button(service_bar, text="停止服务 / Stop", command=lambda: control_service("service-stop"))
     restart_service = ttk.Button(service_bar, text="重启服务 / Restart", command=lambda: control_service("service-restart"))
     refresh_service = ttk.Button(service_bar, text="刷新 / Refresh", command=lambda: start("status"))
+    ssh_audit_button = ttk.Button(service_bar, text="SSH/SFTP 日志 / Logs", command=lambda: start("ssh-audit"))
     ttk.Label(service_bar, textvariable=port_status).pack(side="left", padx=(0, 4))
     change_port = ttk.Button(service_bar, text="修改端口 / Change Port", command=edit_port)
     change_port.state(["disabled"])
     change_port.pack(side="left", padx=(0, 4))
-    for button in (start_service, stop_service, restart_service, refresh_service):
+    for button in (start_service, stop_service, restart_service, refresh_service, ssh_audit_button):
         button.pack(side="left", padx=4)
     help_text = ttk.Label(
         dialog,

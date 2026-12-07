@@ -2700,7 +2700,15 @@ def start_api_server(access_scope="local") -> Optional[subprocess.Popen]:
         return None
     work_dir = str(Path(path).parent)
     host = API_BIND_HOSTS.get(access_scope, API_BIND_HOSTS["local"])
-    return start_script(path, work_dir, "python", detach_on_windows=True, extra_args=f"--docs --host {host}")
+    settings = read_api_server_launch_settings(path)
+    key = settings["api_key"]
+    enabled = settings["auth_enabled"]
+    if host == "0.0.0.0" and (not enabled or len(key) < 16 or key == "change-me-in-production"):
+        _set_start_error("Network access requires authentication and a custom API Key of at least 16 characters.")
+        return None
+    args = f"--docs --host {host}" + ("" if enabled else " --no-auth")
+    return start_script(path, work_dir, "python", detach_on_windows=True, extra_args=args,
+                        env_vars=f"API_KEY={key}" if key else None)
 
 
 _API_DEFAULT_PORT = 8765
@@ -2758,11 +2766,16 @@ def read_api_server_launch_settings(script_path: Optional[str] = None) -> dict:
             except ValueError:
                 pass
     env_key = os.environ.get("API_KEY")
-    api_key = env_key if env_key else file_default_key
+    saved = load_api_config()
+    auth = saved.get("auth", {}) if isinstance(saved, dict) else {}
+    if not isinstance(auth, dict):
+        auth = {}
+    saved_key = auth.get("key")
+    api_key = saved_key if isinstance(saved_key, str) and saved_key else env_key or file_default_key
     return {
         "port": port,
         "api_key": api_key,
-        "auth_enabled": not disable_auth,
+        "auth_enabled": not disable_auth and auth.get("enabled", True) is not False,
         "auth_header": _API_AUTH_HEADER,
     }
 
@@ -6048,6 +6061,10 @@ class BatchManagerApp(TaskFeatureMixin):
                 command=self._on_restore_bundled_api_script,
             )
             self._restore_api_script_menu_index = self._settings_menu.index("end")
+        self._settings_menu.add_command(
+            label=self._task_text("API / MCP 鉴权设置", "API / MCP Authentication"),
+            command=self._on_api_auth_settings,
+        )
         
         # 开机/登录自启：Windows 注册表；Mac launchd；Linux systemd user
         self._startup_var = tk.BooleanVar(value=_is_startup_enabled())
@@ -6552,6 +6569,8 @@ class BatchManagerApp(TaskFeatureMixin):
                 self._api_config["launch_on_app_start"] = bool(saved["launch_on_app_start"])
             if isinstance(saved.get("call"), dict):
                 self._api_config["call"] = saved["call"]
+            if isinstance(saved.get("auth"), dict):
+                self._api_config["auth"] = saved["auth"]
             scope = saved.get("access_scope")
             self._api_config["access_scope"] = "network" if scope == "network" else "local"
 
@@ -6574,6 +6593,18 @@ class BatchManagerApp(TaskFeatureMixin):
         scope = "network" if self.api_scope_picker.current() == 1 else "local"
         if scope == previous:
             return
+        if scope == "network":
+            settings = read_api_server_launch_settings()
+            key = settings["api_key"]
+            if not settings["auth_enabled"] or len(key) < 16 or key == "change-me-in-production":
+                self._refresh_api_scope_picker()
+                messagebox.showwarning(
+                    self._task_text("API / MCP 鉴权设置", "API / MCP Authentication"),
+                    self._task_text("请先开启鉴权并设置至少 16 字符的自定义 API Key。",
+                                    "Enable authentication and set a custom API key of at least 16 characters first."),
+                    parent=self.root,
+                )
+                return
         self._api_config["access_scope"] = scope
         if not self._save_api_config():
             self._api_config["access_scope"] = previous
@@ -8083,6 +8114,63 @@ class BatchManagerApp(TaskFeatureMixin):
         if backup is not None:
             message += "\n" + self._task_text("备份文件", "Backup file") + "\n" + str(backup)
         messagebox.showinfo(title, message, parent=self.root)
+
+    def _on_api_auth_settings(self):
+        from secrets import token_urlsafe
+
+        settings = read_api_server_launch_settings()
+        dialog = tk.Toplevel(self.root)
+        title = self._task_text("API / MCP 鉴权设置", "API / MCP Authentication")
+        dialog.title(title)
+        dialog.transient(self.root)
+        dialog.grab_set()
+        frame = ttk.Frame(dialog, padding=12)
+        frame.pack(fill="both", expand=True)
+        enabled = tk.BooleanVar(dialog, value=settings["auth_enabled"])
+        key = tk.StringVar(dialog, value=settings["api_key"])
+        ttk.Checkbutton(frame, text=self._task_text("启用鉴权", "Require API key"),
+                        variable=enabled).pack(anchor="w")
+        ttk.Label(frame, text="API Key").pack(anchor="w", pady=(8, 0))
+        ttk.Entry(frame, textvariable=key, show="*", width=46).pack(fill="x")
+        buttons = ttk.Frame(frame)
+        buttons.pack(fill="x", pady=(8, 0))
+
+        def copy_key():
+            if key.get():
+                self.root.clipboard_clear()
+                self.root.clipboard_append(key.get())
+
+        def save():
+            value = key.get().strip()
+            if enabled.get() and (len(value) < 16 or value == "change-me-in-production"
+                                  or any(char.isspace() for char in value)):
+                messagebox.showwarning(title, self._task_text(
+                    "请输入至少 16 个字符且不含空白的自定义 API Key，或点击随机生成。",
+                    "Enter a custom key with at least 16 characters and no whitespace, or generate one."),
+                    parent=dialog)
+                return
+            if not enabled.get() and self._api_config.get("access_scope") == "network":
+                messagebox.showwarning(title, self._task_text(
+                    "允许其他机器访问时必须开启鉴权。请先把访问范围设为仅本机。",
+                    "Network access requires authentication. Set access scope to Local only first."),
+                    parent=dialog)
+                return
+            config = {**self._api_config, "auth": {"enabled": enabled.get(), "key": value}}
+            if not save_api_config(config):
+                messagebox.showerror(title, self._task_text("保存鉴权设置失败。", "Could not save authentication settings."),
+                                     parent=dialog)
+                return
+            self._api_config = config
+            dialog.destroy()
+            messagebox.showinfo(title, self._task_text(
+                "设置已保存。下次启动 API / MCP 时生效，已运行的服务需要重启。",
+                "Settings saved. They apply on the next API / MCP start. Restart the running service to apply them."),
+                parent=self.root)
+
+        ttk.Button(buttons, text=self._task_text("随机生成", "Generate"),
+                   command=lambda: key.set(token_urlsafe(32))).pack(side="left")
+        ttk.Button(buttons, text=self._task_text("复制", "Copy"), command=copy_key).pack(side="left", padx=5)
+        ttk.Button(buttons, text=self._task_text("保存", "Save"), command=save).pack(side="right")
 
     def _on_start_api(self):
         path = ensure_api_server_script_path()

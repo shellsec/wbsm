@@ -13,6 +13,8 @@ $managedBlock = '(?ms)^' + [regex]::Escape($marker) + '\r?\n.*?^' + [regex]::Esc
 $systemDirectory = [Environment]::SystemDirectory
 $registry = 'HKLM:\SOFTWARE\WindowsBatchScriptManager\RemoteAccess'
 $firewallDescription = 'Managed by WindowsBatchScriptManager remote access'
+$sftpAuditOptions = ' -f LOCAL0 -l INFO'
+$sftpAuditMarker = '# WBSM SFTP file audit'
 
 function Invoke-Checked([string]$Program, [string[]]$Arguments) {
     $ErrorActionPreference = 'Continue'
@@ -21,6 +23,80 @@ function Invoke-Checked([string]$Program, [string[]]$Arguments) {
         throw "$Program failed ($LASTEXITCODE): $($output -join ' ')"
     }
     $output
+}
+
+function Get-SshAudit {
+    $logDir = Join-Path $sshData 'logs'
+    $config = Join-Path $sshData 'sshd_config'
+    $enabled = (Test-Path -LiteralPath $config -PathType Leaf) -and
+        ([IO.File]::ReadAllText($config) -match ('(?m)^' + [regex]::Escape($sftpAuditMarker) + '\r?$'))
+    $events = @()
+    $eventError = $null
+    try {
+        $events = @(Get-WinEvent -LogName 'OpenSSH/Operational' -MaxEvents 80 -ErrorAction Stop |
+            ForEach-Object { '{0:s}  {1}' -f $_.TimeCreated, $_.Message })
+    } catch {
+        if ($_.FullyQualifiedErrorId -notlike 'NoMatchingEventsFound*') { $eventError = $_.Exception.Message }
+    }
+    $files = @()
+    if (Test-Path -LiteralPath $logDir -PathType Container) {
+        $files = @(Get-ChildItem -LiteralPath $logDir -Filter '*.log' -File |
+            Sort-Object LastWriteTime -Descending | Select-Object -First 4 |
+            ForEach-Object {
+                @{ name = $_.Name; lines = @(Get-Content -LiteralPath $_.FullName -Tail 80) }
+            })
+    }
+    return @{ sftpAudit = [bool]$enabled; events = $events; eventError = $eventError; files = $files; logDirectory = $logDir }
+}
+
+function Set-SftpAudit([bool]$Enabled) {
+    $service = Get-CimInstance Win32_Service -Filter "Name='sshd'"
+    if (-not $service -or $service.PathName -notmatch '^\s*"?(.+?sshd\.exe)"?\s*$') {
+        throw 'Start or install standard OpenSSH before changing SFTP logging.'
+    }
+    $sshd = [Environment]::ExpandEnvironmentVariables($Matches[1])
+    $config = Join-Path $sshData 'sshd_config'
+    $original = [IO.File]::ReadAllBytes($config)
+    $settings = [IO.File]::ReadAllText($config)
+    $subsystem = '(?im)^([ \t]*Subsystem[ \t]+sftp[ \t]+(?:"[^"\r\n]+[\\/]sftp-server\.exe"|sftp-server(?:\.exe)?))'
+    $owned = $subsystem + [regex]::Escape($sftpAuditOptions) + '([ \t]*)\r?\n' + [regex]::Escape($sftpAuditMarker) + '(?=\r?$)'
+    if ($settings -match '(?im)^[ \t]*Include[ \t]+') {
+        throw 'Manage SFTP logging manually when sshd_config uses Include.'
+    }
+    if ($settings -match $owned) {
+        if ($Enabled) { return }
+        $candidate = [regex]::Replace($settings, $owned, '$1$2')
+    } else {
+        if ($settings -match [regex]::Escape($sftpAuditMarker)) {
+            throw 'The WBSM SFTP logging configuration was changed externally.'
+        }
+        if (-not $Enabled) { return }
+        $stock = $subsystem + '([ \t]*)(?=\r?$)'
+        if ([regex]::Matches($settings, $stock).Count -ne 1 -or
+            [regex]::Matches($settings, '(?im)^[ \t]*Subsystem[ \t]+sftp[ \t]+').Count -ne 1) {
+            throw 'SFTP has a custom subsystem or logging configuration. Manage its settings manually.'
+        }
+        $candidate = [regex]::Replace($settings, $stock, ('$1' + $sftpAuditOptions + '$2' + [Environment]::NewLine + $sftpAuditMarker))
+    }
+    $restartAttempted = $false
+    try {
+        [IO.File]::WriteAllText($config, $candidate)
+        Invoke-Checked $sshd @('-t', '-f', $config) | Out-Null
+        if ($service.State -eq 'Running') {
+            $restartAttempted = $true
+            Restart-Service sshd -ErrorAction Stop
+            (Get-Service sshd).WaitForStatus('Running', [TimeSpan]::FromSeconds(20))
+        }
+    } catch {
+        $failure = $_.Exception.Message
+        try {
+            [IO.File]::WriteAllBytes($config, $original)
+            if ($restartAttempted) { Restart-Service sshd -ErrorAction Stop }
+        } catch {
+            throw "$failure (Configuration rollback failed: $($_.Exception.Message))"
+        }
+        throw $failure
+    }
 }
 
 function Set-SharedPort($Request) {
@@ -681,6 +757,14 @@ function Invoke-WbsmBrowserProbe($Request, $User) {
 
 try {
     $request = Read-WbsmJson (Get-Content -LiteralPath $RequestPath -Raw -Encoding UTF8) 'remote access request'
+    if ($request.action -in 'ssh-audit', 'sftp-audit') {
+        if ($request.action -eq 'sftp-audit') {
+            if ($request.enabled -isnot [bool]) { throw 'An SFTP logging setting is required.' }
+            Set-SftpAudit $request.enabled
+        }
+        Write-Result (Get-SshAudit)
+        exit 0
+    }
     if ($request.action -eq 'port') {
         Write-Result (Set-SharedPort $request)
         exit 0

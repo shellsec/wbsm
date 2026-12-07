@@ -81,6 +81,7 @@ import hmac
 import json
 import os
 import socket
+import ipaddress
 import subprocess
 import re
 import sys
@@ -90,7 +91,7 @@ from pathlib import Path
 try:
     from version import __version__
 except ImportError:
-    __version__ = "1.3.52"
+    __version__ = "1.3.53"
 
 ROOT = Path(__file__).resolve().parent
 # 主程序：有 main.py 时用当前 Python 跑 CLI，避免拉起需 UAC 的 GUI exe（WinError 740）
@@ -225,7 +226,6 @@ def run_cli(*args, json_out=True, timeout=120):
 
 try:
     from fastapi import FastAPI, Header, HTTPException, Query, Body, Request
-    from fastapi.middleware.cors import CORSMiddleware
     from fastapi.responses import PlainTextResponse, JSONResponse, HTMLResponse, Response, StreamingResponse
     HAS_FASTAPI = True
 except ImportError:
@@ -543,6 +543,17 @@ def _request_api_key(request, x_api_key=None) -> str:
 
 
 def require_mcp_auth(request, x_api_key=None):
+    host = request.headers.get("host", "").lower()
+    address, port = request.scope.get("server") or ("127.0.0.1", 8765)
+    server_host = f"[{address}]" if ":" in address else address
+    allowed = {"localhost", "127.0.0.1", "[::1]", server_host.lower()}
+    if address not in ("127.0.0.1", "::1", "0.0.0.0", "::"):
+        allowed.add(socket.gethostname().lower())
+    if host not in allowed | {f"{name}:{port}" for name in allowed}:
+        raise HTTPException(status_code=403, detail="Invalid MCP Host")
+    origin = request.headers.get("origin")
+    if origin is not None and origin.lower() != f"{request.url.scheme}://{host}":
+        raise HTTPException(status_code=403, detail="Invalid MCP Origin")
     if DISABLE_AUTH:
         return
     key = _request_api_key(request, x_api_key)
@@ -885,13 +896,6 @@ def require_api_key(x_api_key: str = Header(None, alias="X-API-Key")):
 
 def create_app():
     app = FastAPI(title="Batch Script Manager API", version=__version__)
-    app.add_middleware(
-        CORSMiddleware,
-        allow_origins=["*"],
-        allow_methods=["*"],
-        allow_headers=["*"],
-        expose_headers=["Mcp-Session-Id", "MCP-Protocol-Version"],
-    )
 
     @app.get("/")
     def root(request: Request):
@@ -1592,6 +1596,13 @@ def main():
     if a.no_auth:
         global DISABLE_AUTH
         DISABLE_AUTH = True
+    try:
+        loopback = ipaddress.ip_address(a.host).is_loopback
+    except ValueError:
+        loopback = a.host.lower() == "localhost"
+    if not loopback and (DISABLE_AUTH or len(API_KEY) < 16 or API_KEY == "change-me-in-production"
+                         or any(char.isspace() for char in API_KEY)):
+        p.error("Network access requires authentication and a custom API key of at least 16 characters with no whitespace.")
     global ENABLE_DOCS
     if a.no_docs:
         ENABLE_DOCS = False
@@ -1606,7 +1617,7 @@ def main():
         if a.host == "0.0.0.0":
             print("WARNING: Auth disabled and listening on 0.0.0.0 — do not expose to untrusted networks", file=sys.stderr)
     else:
-        print("Auth: enabled, API key (X-API-Key):", API_KEY)
+        print("Auth: enabled (X-API-Key)")
         if API_KEY == "change-me-in-production":
             print("WARNING: Using default API_KEY — set --api-key or env API_KEY before production use", file=sys.stderr)
     if a.host == "0.0.0.0" and API_KEY == "change-me-in-production":

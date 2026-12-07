@@ -6,13 +6,29 @@ import main
 
 class ApiAccessScopeTests(unittest.TestCase):
     def test_server_starts_on_loopback_until_network_scope_is_selected(self):
-        with patch.object(main, "get_api_server_script_path", return_value="api.py"), patch.object(main, "start_script") as launch:
+        with patch.object(main, "get_api_server_script_path", return_value="api.py"), patch.object(
+            main, "load_api_config", return_value={"auth": {"enabled": True, "key": "test-custom-api-key"}}
+        ), patch.object(main, "start_script") as launch:
             main.start_api_server()
             self.assertEqual(launch.call_args.kwargs["extra_args"], "--docs --host 127.0.0.1")
             main.start_api_server("network")
             self.assertEqual(launch.call_args.kwargs["extra_args"], "--docs --host 0.0.0.0")
+            self.assertEqual(launch.call_args.kwargs["env_vars"], "API_KEY=test-custom-api-key")
             main.start_api_server("unexpected value")
             self.assertEqual(launch.call_args.kwargs["extra_args"], "--docs --host 127.0.0.1")
+
+    def test_network_launch_requires_custom_key_and_authentication(self):
+        with patch.object(main, "get_api_server_script_path", return_value="api.py"), patch.object(
+            main, "read_api_server_launch_settings", return_value={
+                "api_key": "change-me-in-production", "auth_enabled": True,
+            }
+        ) as settings, patch.object(main, "start_script") as launch:
+            self.assertIsNone(main.start_api_server("network"))
+            settings.return_value = {"api_key": "test-custom-api-key", "auth_enabled": False}
+            self.assertIsNone(main.start_api_server("network"))
+            launch.assert_not_called()
+            main.start_api_server("local")
+            self.assertIn("--no-auth", launch.call_args.kwargs["extra_args"])
 
     def test_legacy_saved_lan_address_does_not_override_local_scope(self):
         existing = {"call": {"base_url": "http://192.0.2.10:8765"}}
