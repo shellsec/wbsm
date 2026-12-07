@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 from urllib.error import HTTPError
@@ -200,7 +201,22 @@ def _download_package(url, payload, expected_digest, *, progress=None, max_bytes
         raise ValueError("SHA-256 verification failed.")
 
 
+def require_update_runtime(language="en-US"):
+    """A frozen process cannot safely update after losing its extracted runtime."""
+    bundle = getattr(sys, "_MEIPASS", None)
+    if not getattr(sys, "frozen", False) or not bundle:
+        return
+    if not (Path(bundle) / "base_library.zip").is_file():
+        message = (
+            "WBSM 临时运行文件已丢失。请退出并重新打开 WBSM，再检查更新。"
+            if language.startswith("zh")
+            else "WBSM's temporary runtime is missing. Close and reopen WBSM, then check for updates again."
+        )
+        raise RuntimeError(message)
+
+
 def stage_update(release, executable, *, language="en-US", progress=None):
+    require_update_runtime(language)
     name = release.package_url.rsplit("/", 1)[-1]
     expected = release.package_digest
     if not expected:

@@ -1,11 +1,22 @@
 import hashlib
 import io
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
 import main
 import program_update
 
 class UpdateProgressTests(unittest.TestCase):
+    def test_missing_frozen_runtime_stops_update_before_download(self):
+        with TemporaryDirectory() as directory, patch.object(
+            program_update.sys, "frozen", True, create=True,
+        ), patch.object(program_update.sys, "_MEIPASS", directory, create=True):
+            with self.assertRaisesRegex(RuntimeError, "Close and reopen WBSM"):
+                program_update.stage_update(Mock(), Mock())
+            (Path(directory) / "base_library.zip").touch()
+            program_update.require_update_runtime()
+
     def test_download_reports_bytes_and_verification(self):
         data = b'update package'
         response = io.BytesIO(data)

@@ -11563,6 +11563,7 @@ class BatchManagerApp(TaskFeatureMixin):
         self._update_busy = False
         self._update_wait_logged = False
         try:
+            program_update.require_update_runtime(self._current_language)
             self._show_update_progress('installing', {})
             self._save_config()
             program_update.write_running_tasks(staged, self._running_tasks_for_restart())
