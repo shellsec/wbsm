@@ -249,9 +249,52 @@ PRODUCTION_APPROVAL_INSTRUCTIONS = (
 )
 
 
-def _connection_handoff(connection, detected_public_ip=None):
+def _detect_tailscale():
+    roots = dict.fromkeys(filter(None, (os.environ.get("ProgramW6432"),
+                                       os.environ.get("ProgramFiles"), os.environ.get("ProgramFiles(x86)"))))
+    client = next((candidate for root in roots
+                   if (candidate := Path(root) / "Tailscale" / "tailscale.exe").is_file()), None)
+    if client is None:
+        return {"status": "missing"}
+    try:
+        result = subprocess.run(
+            [str(client), "status", "--json", "--peers=false"],
+            capture_output=True, timeout=4,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        info = json.loads(result.stdout)
+        state = info.get("BackendState")
+        if state != "Running":
+            return {"status": "disconnected"}
+        own = info.get("Self") or {}
+        addresses = own.get("TailscaleIPs") or info.get("TailscaleIPs") or []
+        network = ipaddress.IPv4Network("100.64.0.0/10")
+        address = next((value for value in addresses
+                        if ipaddress.ip_address(value) in network), None)
+        if address is None:
+            return {"status": "unavailable"}
+        name = (own.get("DNSName") or "").rstrip(".")
+        if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9.-]{0,251}[a-zA-Z0-9]", name):
+            name = None
+        return {"status": "ready", "address": address, "name": name}
+    except (OSError, subprocess.SubprocessError, ValueError, AttributeError, TypeError):
+        return {"status": "unavailable"}
+
+
+_TAILSCALE_SETUP = (
+    "请从实际执行 SSH 的环境检查所选 Tailscale 地址和端口。"
+    "名称无法解析时可用所附 Tailscale IP。控制端若尚未加入同一 tailnet，"
+    "请告诉操作者在哪台机器安装并登录 Tailscale：https://tailscale.com/docs/install 。"
+    "已加入但端口不通时，检查 tailnet 策略、Windows 防火墙和 OpenSSH 监听。"
+    "未经操作者确认，不要切换到其他网络入口。"
+)
+
+
+def _connection_handoff(connection, detected_public_ip=None, *, tailscale=None):
     addresses = connection.get("addresses") or []
     hosts = addresses or [connection["host"]]
+    if tailscale:
+        hosts = list(dict.fromkeys(filter(None, (tailscale.get("name"), tailscale["address"]))))
     public_addresses = [
         address for address in addresses
         if ipaddress.IPv4Address(address).is_global and not ipaddress.IPv4Address(address).is_multicast
@@ -271,6 +314,9 @@ def _connection_handoff(connection, detected_public_ip=None):
         "host": connection["host"],
         "addresses": addresses,
         "publicAddresses": public_addresses,
+        **({"connectionType": "tailscale", "tailscale": {
+            "address": tailscale["address"], "magicDns": tailscale.get("name"),
+        }} if tailscale else {}),
         **outbound,
         "account": account,
         "enabled": connection.get("enabled", False),
@@ -284,9 +330,11 @@ def _connection_handoff(connection, detected_public_ip=None):
         "sftpCommands": [f"sftp -P {port} {account}@{host}" for host in hosts for port in ports],
         "aiInstructions": (
             f"请连接 Windows 主机 {connection['host']}，使用账号 {account}。"
+            + (_TAILSCALE_SETUP if tailscale else
             "先测试 sshCommands 中开发机可达的入口。如果 TCP 超时，请报告试过的地址和端口，"
             "并提示检查公网入口、端口映射、云安全组和 Windows 防火墙是否允许开发机的来源 IP。"
-            "outboundPublicIp 是公网出口；使用前请确认对外的 SSH 地址和端口。"
+            "outboundPublicIp 是公网出口；使用前请确认对外的 SSH 地址和端口。")
+            +
             "\n\nTCP 连通后核对 hostKeyFingerprints。指纹不匹配或无法核对时，停止并报告。"
             "如有 authorizedKeys，用其中的公钥指纹匹配开发机本地或 ssh-agent 中的密钥，再指定匹配的密钥连接。若日志出现 Server accepts key，但客户端未完成签名，"
             "请先检查开发机能否读取并解锁对应私钥，或当前 SSH 客户端能否使用已加载该密钥的 ssh-agent。"
@@ -630,11 +678,24 @@ def show_remote_access(parent, get_public_ip=lambda: None, *, get_task_api=None)
             parent=dialog,
         )
 
+    def current_handoff(info):
+        if use_tailscale.get():
+            if tailscale.get("status") != "ready":
+                return None
+            return _connection_handoff(info, get_public_ip(), tailscale=tailscale)
+        return _connection_handoff(info, get_public_ip())
+
     def copy_connection():
+        if current_handoff(connection) is None:
+            messagebox.showwarning(dialog.title(), "请先刷新 Tailscale，或明确选择原有地址。", parent=dialog)
+            return
         start("key-list-for-copy", account=connection["account"])
 
     def copy_connection_result(keys):
-        handoff = _connection_handoff(connection, get_public_ip())
+        handoff = current_handoff(connection)
+        if handoff is None:
+            messagebox.showwarning(dialog.title(), "Tailscale 地址不可用，请刷新后重试。", parent=dialog)
+            return
         if get_task_api is not None:
             handoff["taskApi"] = get_task_api()
             handoff["aiInstructions"] += (
@@ -656,7 +717,11 @@ def show_remote_access(parent, get_public_ip=lambda: None, *, get_task_api=None)
         copy_text(json.dumps(handoff, ensure_ascii=False, indent=2))
 
     def copy_ssh_command():
-        copy_text(_connection_handoff(connection)["sshCommands"][0])
+        handoff = current_handoff(connection)
+        if handoff is None:
+            messagebox.showwarning(dialog.title(), "请先刷新 Tailscale，或明确选择原有地址。", parent=dialog)
+            return
+        copy_text(handoff["sshCommands"][0])
 
     def show_result(message):
         output.configure(state="normal")
@@ -665,7 +730,9 @@ def show_remote_access(parent, get_public_ip=lambda: None, *, get_task_api=None)
         output.configure(state="disabled")
 
     def connection_summary(info):
-        handoff = _connection_handoff(info, get_public_ip())
+        handoff = current_handoff(info)
+        if handoff is None:
+            return "已选择 Tailscale，地址暂不可用。请刷新，或取消选择以使用原有地址。"
         prompt = handoff.pop("aiInstructions")
         return f"给 Codex / Claude Code 的提示词\n{prompt}\n\n" + json.dumps(
             handoff, ensure_ascii=False, indent=2,
@@ -1266,8 +1333,56 @@ def show_remote_access(parent, get_public_ip=lambda: None, *, get_task_api=None)
     )
     change_password.pack(side="left", padx=4)
     disable.pack(side="left", padx=4)
-    copy_bar = ttk.Frame(dialog)
-    copy_bar.grid(row=3, column=0, sticky="ew", padx=8, pady=(6, 0))
+    access_bar = ttk.Frame(dialog)
+    access_bar.grid(row=3, column=0, sticky="ew", padx=8, pady=(6, 0))
+    tailscale_bar = ttk.Frame(access_bar)
+    tailscale_bar.pack(anchor="w")
+    tailscale = {}
+    tailscale_results = queue.Queue()
+    use_tailscale = tk.BooleanVar(master=dialog, value=False)
+    tailscale_status = tk.StringVar(master=dialog)
+
+    def refresh_selected_address():
+        if connection:
+            show_result(connection_summary(connection))
+
+    def refresh_tailscale():
+        tailscale["status"] = "checking"
+        tailscale_status.set("正在检测 / Checking…")
+        refresh_tail_button.state(["disabled"])
+        refresh_selected_address()
+
+        def finish():
+            if tailscale_results.empty():
+                dialog.after(120, finish)
+                return
+            tailscale.update(tailscale_results.get_nowait())
+            state = tailscale["status"]
+            if state == "ready":
+                endpoint = tailscale.get("name") or tailscale["address"]
+                label = f"{endpoint} · 待控制端验证 / Verify from client"
+            else:
+                label = {
+                    "missing": "未安装 / Not installed",
+                    "disconnected": "请在客户端登录或检查设备审批 / Sign in or check device approval",
+                    "unavailable": "无法检测地址 / Address unavailable",
+                }[state]
+            tailscale_status.set(label)
+            refresh_tail_button.state(["!disabled"])
+            refresh_selected_address()
+
+        threading.Thread(target=lambda: tailscale_results.put(_detect_tailscale()), daemon=True).start()
+        dialog.after(120, finish)
+
+    ttk.Checkbutton(tailscale_bar, text="使用 Tailscale / Use Tailscale",
+                    variable=use_tailscale, command=refresh_selected_address).pack(side="left", padx=4)
+    refresh_tail_button = ttk.Button(tailscale_bar, text="刷新 / Refresh", command=refresh_tailscale)
+    refresh_tail_button.pack(side="left", padx=4)
+    ttk.Button(tailscale_bar, text="安装与登录 / Setup",
+               command=lambda: webbrowser.open("https://tailscale.com/docs/install/windows")).pack(side="left")
+    ttk.Label(tailscale_bar, textvariable=tailscale_status).pack(side="left", padx=6)
+    copy_bar = ttk.Frame(access_bar)
+    copy_bar.pack(anchor="w")
     copy_account = ttk.Button(
         copy_bar, text="复制账号 / Copy Account", command=lambda: copy_text(connection.get("account")),
     )
@@ -1389,3 +1504,4 @@ def show_remote_access(parent, get_public_ip=lambda: None, *, get_task_api=None)
     ttk.Label(mcp_bar, textvariable=mcp_status).pack(side="left")
     ttk.Label(browser_bar, textvariable=browser_status).pack(side="left")
     start("status")
+    refresh_tailscale()

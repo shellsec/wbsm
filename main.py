@@ -800,6 +800,7 @@ LANGUAGES = {
         "status_mark_running_cleared": "，已取消未运行 %d 项",
         "check_launch_on_app_start": "启动本工具时自动启动",
         "check_restart_on_app_start": "启动本工具时自动重启",
+        "check_hide_console": "后台运行（不显示命令窗口）",
         "status_refresh_paused": "已暂停定时刷新；保活、运行中接管会停止，可点「刷新状态」或「恢复刷新」",
         "status_history_cleared": "已清除历史记录",
         "status_notification_saved": "通知配置已保存",
@@ -1179,6 +1180,7 @@ LANGUAGES = {
         "check_auto_restart": "Auto restart on crash (Keep Alive)",
         "check_launch_on_app_start": "Launch when app starts",
         "check_restart_on_app_start": "Restart when app starts",
+        "check_hide_console": "Run in background (hide console window)",
         "check_schedule_enabled": "Enable Schedule",
         "schedule_action_start": "Start",
         "schedule_action_restart": "Restart Task",
@@ -1672,6 +1674,7 @@ def config_item_to_save(it: dict) -> dict:
         "auto_restart": it.get("auto_restart", False),
         "launch_on_app_start": it.get("launch_on_app_start", False),
         "restart_on_app_start": it.get("restart_on_app_start", False),
+        "hide_console": it.get("hide_console", False),
         "log_output": it.get("log_output", False),
         "schedule_enabled": it.get("schedule_enabled", False),
         "schedule_action": it.get("schedule_action", "start"),
@@ -3195,6 +3198,7 @@ def start_script(
     http_method: Optional[str] = None,
     http_headers: Optional[str] = None,
     capture_http: bool = False,
+    hide_console: bool = False,
 ) -> Optional[subprocess.Popen]:
     path = (path or "").strip()
     _set_start_error("")
@@ -3368,7 +3372,7 @@ def start_script(
             Path(log_path).parent.mkdir(parents=True, exist_ok=True)
             # HTTP 请求/进程名类型：静默执行，不弹控制台窗口
             log_flags = 0
-            if (is_http_get or is_process) and sys.platform == "win32":
+            if (is_http_get or is_process or hide_console) and sys.platform == "win32":
                 log_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
             lf = open(log_path, "w", encoding="utf-8", errors="replace")
             p = launch_child_process(
@@ -3407,7 +3411,7 @@ def start_script(
             return None
     # 独立控制台运行（默认）
     # HTTP GET / 进程名类型不弹控制台窗口，静默执行
-    if is_http_get or is_process:
+    if is_http_get or is_process or (hide_console and sys.platform == "win32"):
         creationflags = 0
         if sys.platform == "win32":
             creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
@@ -3609,6 +3613,7 @@ class AddEditDialog(tk.Toplevel):
         self.var_interpreter = tk.StringVar(value=initial.get("interpreter", "") or initial.get("python_exe", ""))
         self.var_auto = tk.BooleanVar(value=bool(initial.get("auto_restart", False)))
         self.var_restart_on_app_start = tk.BooleanVar(value=bool(initial.get("restart_on_app_start", False)))
+        self.var_hide_console = tk.BooleanVar(value=bool(initial.get("hide_console", False)))
         self.var_launch_on_app_start = tk.BooleanVar(
             value=bool(initial.get("launch_on_app_start", False)) and not self.var_restart_on_app_start.get()
         )
@@ -3885,6 +3890,11 @@ class AddEditDialog(tk.Toplevel):
         )
         self._check_restart_on_app_start.grid(row=row, column=1, sticky=tk.W, padx=4, pady=4)
         row += 1
+        if sys.platform == "win32":
+            ttk.Checkbutton(
+                tab_basic, text=self._lang["check_hide_console"], variable=self.var_hide_console,
+            ).grid(row=row, column=1, sticky=tk.W, padx=4, pady=4)
+            row += 1
         # 启动参数
         ttk.Label(tab_basic, text=self._lang["label_args"]).grid(row=row, column=0, sticky=tk.W, padx=6, pady=4)
         fargs = ttk.Frame(tab_basic)
@@ -4178,6 +4188,8 @@ class AddEditDialog(tk.Toplevel):
                     widget.config(text=self._lang["check_launch_on_app_start"])
                 elif text in ("启动本工具时自动重启", "Restart when app starts"):
                     widget.config(text=self._lang["check_restart_on_app_start"])
+                elif text in ("后台运行（不显示命令窗口）", "Run in background (hide console window)"):
+                    widget.config(text=self._lang["check_hide_console"])
                 elif "启用定时任务" in text or "Enable Schedule" in text:
                     widget.config(text=self._lang["check_schedule_enabled"])
                 elif "启用 Webhook 通知" in text or "Enable Webhook Notification" in text:
@@ -4782,6 +4794,7 @@ class AddEditDialog(tk.Toplevel):
             "auto_restart": self.var_auto.get() if not is_system_power else False,
             "launch_on_app_start": self.var_launch_on_app_start.get() if not is_system_power else False,
             "restart_on_app_start": self.var_restart_on_app_start.get() and not is_system_power and stype not in ("http_get", "process", "command"),
+            "hide_console": self.var_hide_console.get(),
             "log_output": self.var_log.get() if stype in ("python", "node", "powershell", "command") else False,
             "schedule_enabled": self.var_schedule_enabled.get(),
             "schedule_action": {
@@ -6529,6 +6542,9 @@ class BatchManagerApp(TaskFeatureMixin):
             height = 8 if is_http else 3
             if is_http and it.get("_http_response") is not None:
                 heading = self._task_text("HTTP 返回结果", "HTTP response")
+                response_at = it.get("_http_response_at")
+                if response_at is not None:
+                    heading += " · " + time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(response_at))
                 sections.append(f"{heading}\n{it['_http_response']}")
         if self._disk_cleanup_log:
             heading = self._task_text("C 盘清理日志", "C: drive cleanup log")
@@ -7161,6 +7177,7 @@ class BatchManagerApp(TaskFeatureMixin):
                 "auto_restart": _bool_from_config(r.get("auto_restart", False)),
                 "launch_on_app_start": _bool_from_config(r.get("launch_on_app_start", False)),
                 "restart_on_app_start": _bool_from_config(r.get("restart_on_app_start", False)),
+                "hide_console": _bool_from_config(r.get("hide_console", False)),
                 "log_output": _bool_from_config(r.get("log_output", False)),
                 "schedule_enabled": _bool_from_config(r.get("schedule_enabled", False)),
                 "schedule_action": r.get("schedule_action", "start"),
@@ -7874,7 +7891,7 @@ class BatchManagerApp(TaskFeatureMixin):
                     it["auto_restart"] = False
                     it["_crash_loop"] = True
                     name = it.get("name", "")
-                    self.status_var.set(self._lang["msg_crash_loop_notify"] % (name, len(restart_history)))
+                    self._set_execution_status(self._lang["msg_crash_loop_notify"] % (name, len(restart_history)))
                     self._send_notification_if_enabled("crash_loop", name, len(restart_history))
                     self._save_config()  # 持久化崩溃循环状态，防止程序重启后保护失效
                     continue
@@ -7936,7 +7953,7 @@ class BatchManagerApp(TaskFeatureMixin):
         self._sync_tree()
         if and_set_status:
             if restarted:
-                self.status_var.set(self._lang["status_auto_restarted"] % restarted)
+                self._set_execution_status(self._lang["status_auto_restarted"] % restarted)
             elif adopted > 0:
                 self.status_var.set(self._lang["status_refreshed_adopted"] % adopted)
             else:
@@ -9037,7 +9054,7 @@ class BatchManagerApp(TaskFeatureMixin):
                 name = it.get("name", self._lang["default_name"])
                 if schedule_type == "单次执行":
                     it["schedule_enabled"] = False
-                self.status_var.set(self._lang["status_schedule_triggered_stopped"] % (f"{name} ({killed})"))
+                self._set_execution_status(self._lang["status_schedule_triggered_stopped"] % (f"{name} ({killed})"))
                 self._sync_tree()
                 self._refresh_status(and_set_status=False)
                 return
@@ -9052,7 +9069,7 @@ class BatchManagerApp(TaskFeatureMixin):
             name = it.get("name", self._lang["default_name"])
             if schedule_type == "单次执行":
                 it["schedule_enabled"] = False
-            self.status_var.set(self._lang["status_schedule_triggered_stopped"] % name)
+            self._set_execution_status(self._lang["status_schedule_triggered_stopped"] % name)
             self._sync_tree()
             self._refresh_status(and_set_status=False)
             return
@@ -9093,7 +9110,7 @@ class BatchManagerApp(TaskFeatureMixin):
                 action_text = self._lang["schedule_action_restart"]
             else:
                 action_text = self._lang["schedule_action_start"]
-            self.status_var.set(self._lang["status_schedule_triggered"] % (name, action_text))
+            self._set_execution_status(self._lang["status_schedule_triggered"] % (name, action_text))
             self._sync_tree()
         else:
             if is_system_power_task(it):
@@ -9106,9 +9123,9 @@ class BatchManagerApp(TaskFeatureMixin):
             path = it.get("path", "")
             is_url = path.startswith("http://") or path.startswith("https://")
             if is_url:
-                self.status_var.set(f"定时任务启动失败: {name}（HTTP 请求失败，请检查 curl 是否可用）")
+                self._set_execution_status(f"定时任务启动失败: {name}（HTTP 请求失败，请检查 curl 是否可用）")
             else:
-                self.status_var.set(f"定时任务启动失败: {name}（路径无效或启动异常）")
+                self._set_execution_status(f"定时任务启动失败: {name}（路径无效或启动异常）")
 
     def _write_schedule_debug(self, lines, now, force=False):
         """将调度调试日志写入文件。force=True 时忽略频率限制。需在异常通知配置中启用。"""
@@ -9394,6 +9411,7 @@ class BatchManagerApp(TaskFeatureMixin):
             "schedule_enabled": r.get("schedule_enabled", False),
             "launch_on_app_start": r.get("launch_on_app_start", False),
             "restart_on_app_start": r.get("restart_on_app_start", False),
+            "hide_console": r.get("hide_console", False),
             "schedule_action": r.get("schedule_action", "start"),
             "schedule_type": r.get("schedule_type", "daily"),
             "schedule_time": r.get("schedule_time", "09:00"),
@@ -9509,6 +9527,7 @@ class BatchManagerApp(TaskFeatureMixin):
             "schedule_enabled": r.get("schedule_enabled", False),
             "launch_on_app_start": r.get("launch_on_app_start", False),
             "restart_on_app_start": r.get("restart_on_app_start", False),
+            "hide_console": r.get("hide_console", False),
             "schedule_action": r.get("schedule_action", "start"),
             "schedule_type": r.get("schedule_type", "daily"),
             "schedule_time": r.get("schedule_time", "09:00"),
@@ -9568,6 +9587,7 @@ class BatchManagerApp(TaskFeatureMixin):
             "auto_restart": it.get("auto_restart", False),
             "launch_on_app_start": it.get("launch_on_app_start", False),
             "restart_on_app_start": it.get("restart_on_app_start", False),
+            "hide_console": it.get("hide_console", False),
             "log_output": it.get("log_output", False),
             "schedule_enabled": it.get("schedule_enabled", False),
             "schedule_action": it.get("schedule_action", "start"),
@@ -9622,6 +9642,7 @@ class BatchManagerApp(TaskFeatureMixin):
         it["schedule_enabled"] = r.get("schedule_enabled", False)
         it["launch_on_app_start"] = r.get("launch_on_app_start", False)
         it["restart_on_app_start"] = r.get("restart_on_app_start", False)
+        it["hide_console"] = r.get("hide_console", False)
         it["schedule_action"] = r.get("schedule_action", "start")
         it["schedule_type"] = r.get("schedule_type", "daily")
         it["schedule_time"] = r.get("schedule_time", "09:00")
@@ -9768,11 +9789,11 @@ class BatchManagerApp(TaskFeatureMixin):
         if trigger == "schedule" and schedule_type in ("once", "单次执行"):
             it["schedule_enabled"] = False
             self._save_config()
-        self.status_var.set(self._lang["status_schedule_triggered_power"] % (name, action_text))
+        self._set_execution_status(self._lang["status_schedule_triggered_power"] % (name, action_text))
         self._sync_tree()
         ok = system_power_action(action)
         if not ok:
-            self.status_var.set(self._lang["status_power_action_failed"] % action_text)
+            self._set_execution_status(self._lang["status_power_action_failed"] % action_text)
         return ok
 
     def _launch_single_script(self, it: dict, trigger: str = "manual", *, confirmed_system_api=False) -> Optional[subprocess.Popen]:
@@ -9807,6 +9828,7 @@ class BatchManagerApp(TaskFeatureMixin):
             http_method=it.get("http_method"),
             http_headers=it.get("http_headers"),
             capture_http=True,
+            hide_console=it.get("hide_console", False),
         )
         if p:
             it["pid"] = p.pid
@@ -9846,9 +9868,9 @@ class BatchManagerApp(TaskFeatureMixin):
                     continue
                 process = self._start_single_script(item)
                 if process:
-                    self.status_var.set(self._lang["msg_started"] % (item.get('name'), process.pid))
+                    self._set_execution_status(self._lang["msg_started"] % (item.get('name'), process.pid))
                 elif item.get('_queued'):
-                    self.status_var.set(self._task_text("已加入队列", "Queued") + ": " + item.get("name", ""))
+                    self._set_execution_status(self._task_text("已加入队列", "Queued") + ": " + item.get("name", ""))
         self._sync_tree()
 
     def _confirm_system_api_task(self, item):
@@ -9923,7 +9945,7 @@ class BatchManagerApp(TaskFeatureMixin):
                 it.pop("pid_set_at", None)
                 it.pop("_popen", None)
                 if killed > 0:
-                    self.status_var.set(self._lang["msg_stopped"] % (it.get('name') + f" ({killed})"))
+                    self._set_execution_status(self._lang["msg_stopped"] % (it.get('name') + f" ({killed})"))
                     stopped_any = True
                 else:
                     self.status_var.set(self._lang["status_already_stopped"])
@@ -9938,12 +9960,12 @@ class BatchManagerApp(TaskFeatureMixin):
                         kill_ok = False
                 if not kill_ok and is_process_running(pid):
                     # 进程未能终止，保留 PID 以便再次尝试
-                    self.status_var.set(self._lang.get("msg_stop_failed", "「%s」停止失败，进程可能需要管理员权限") % it.get('name'))
+                    self._set_execution_status(self._lang.get("msg_stop_failed", "「%s」停止失败，进程可能需要管理员权限") % it.get('name'))
                     continue
                 it["pid"] = None
                 it.pop("pid_set_at", None)
                 it.pop("_popen", None)
-                self.status_var.set(self._lang["msg_stopped"] % it.get('name'))
+                self._set_execution_status(self._lang["msg_stopped"] % it.get('name'))
                 stopped_any = True
         if not stopped_any:
             self.status_var.set(self._lang["status_already_stopped"])
@@ -10058,7 +10080,7 @@ class BatchManagerApp(TaskFeatureMixin):
         ) % (len(snapshot) - len(failed), len(failed))
         if failed:
             summary += " · " + ", ".join(failed)
-        self.status_var.set(summary)
+        self._set_execution_status(summary)
 
     def _on_start_stopped(self):
         """启动所有已停止的任务。"""
@@ -10073,7 +10095,7 @@ class BatchManagerApp(TaskFeatureMixin):
             if p:
                 n += 1
         self._sync_tree()
-        self.status_var.set(self._lang["msg_start_all"] % n)
+        self._set_execution_status(self._lang["msg_start_all"] % n)
 
     def _on_stop_running(self):
         """停止所有正在运行的任务。"""
@@ -10097,7 +10119,7 @@ class BatchManagerApp(TaskFeatureMixin):
             it.pop("_popen", None)
             n += 1
         self._sync_tree()
-        self.status_var.set(self._lang["msg_stop_all"] % n)
+        self._set_execution_status(self._lang["msg_stop_all"] % n)
 
     def _on_stop_all_batch(self):
         """停止系统中所有正在运行的脚本（批处理、Python、Node.js、PowerShell等），包括列表中的和列表外的。"""
@@ -10169,12 +10191,12 @@ class BatchManagerApp(TaskFeatureMixin):
         self._sync_tree()
         
         if failed:
-            self.status_var.set(self._lang["msg_stopped_external"] % (stopped, len(failed)))
+            self._set_execution_status(self._lang["msg_stopped_external"] % (stopped, len(failed)))
             stopped_names_str = ', '.join(stopped_names[:3]) + ('...' if len(stopped_names) > 3 else '')
             failed_str = "\n".join(failed)
             messagebox.showwarning(self._lang["msg_partial_failed"], self._lang["msg_stopped_count"] % (stopped, stopped_names_str, len(failed), failed_str))
         else:
-            self.status_var.set(f"已停止 {stopped} 个脚本：{', '.join(stopped_names[:3])}{'...' if len(stopped_names) > 3 else ''}")
+            self._set_execution_status(f"已停止 {stopped} 个脚本：{', '.join(stopped_names[:3])}{'...' if len(stopped_names) > 3 else ''}")
 
     def _copy_to_clipboard(self, text):
         """复制文本到剪贴板。"""
@@ -10196,7 +10218,7 @@ class BatchManagerApp(TaskFeatureMixin):
                 if p:
                     n += 1
         self._sync_tree()
-        self.status_var.set(self._lang["msg_start_all"] % n + f" ({group})")
+        self._set_execution_status(self._lang["msg_start_all"] % n + f" ({group})")
 
     def _on_stop_group(self, group):
         """停止指定分组的所有任务。"""
@@ -10221,7 +10243,7 @@ class BatchManagerApp(TaskFeatureMixin):
                 it.pop("_popen", None)
                 n += 1
         self._sync_tree()
-        self.status_var.set(self._lang["msg_stop_all"] % n + f" ({group})")
+        self._set_execution_status(self._lang["msg_stop_all"] % n + f" ({group})")
 
     def _is_auto_start_enabled(self):
         """检查是否已启用开机自启。优先检查注册表（与 _set_startup_enabled 一致），兼容检查快捷方式文件。"""
@@ -10296,6 +10318,7 @@ class BatchManagerApp(TaskFeatureMixin):
                 "auto_restart": it.get("auto_restart", False),
                 "launch_on_app_start": it.get("launch_on_app_start", False),
                 "restart_on_app_start": it.get("restart_on_app_start", False),
+                "hide_console": it.get("hide_console", False),
                 "log_output": it.get("log_output", False),
                 "schedule_enabled": it.get("schedule_enabled", False),
                 "schedule_action": it.get("schedule_action", "start"),
@@ -12255,7 +12278,7 @@ def cli_main(argv=None) -> int:
             else:
                 print("Already running id=%s pid=%s" % (it["id"], run_map.get(os.path.normcase(abs_path))))
             return 0
-        p = start_script(it.get("path", ""), effective_work_dir(it), it.get("script_type", "batch"), it.get("interpreter") or None, log_path=_log_path(it), extra_args=it.get("args") or None, env_vars=environment_vars(it) or None, http_method=it.get("http_method"), http_headers=it.get("http_headers"))
+        p = start_script(it.get("path", ""), effective_work_dir(it), it.get("script_type", "batch"), it.get("interpreter") or None, log_path=_log_path(it), extra_args=it.get("args") or None, env_vars=environment_vars(it) or None, http_method=it.get("http_method"), http_headers=it.get("http_headers"), hide_console=it.get("hide_console", False))
         if not p:
             print("Start failed: " + (get_last_start_error() or "could not launch task"), file=sys.stderr)
             return 1
@@ -12298,7 +12321,7 @@ def cli_main(argv=None) -> int:
             for px in get_process_tree_pids(pid):
                 kill_process(px)
             time.sleep(0.5)
-        p = start_script(it.get("path", ""), effective_work_dir(it), it.get("script_type", "batch"), it.get("interpreter") or None, log_path=_log_path(it), extra_args=it.get("args") or None, env_vars=environment_vars(it) or None, http_method=it.get("http_method"), http_headers=it.get("http_headers"))
+        p = start_script(it.get("path", ""), effective_work_dir(it), it.get("script_type", "batch"), it.get("interpreter") or None, log_path=_log_path(it), extra_args=it.get("args") or None, env_vars=environment_vars(it) or None, http_method=it.get("http_method"), http_headers=it.get("http_headers"), hide_console=it.get("hide_console", False))
         if not p:
             print("Restart failed", file=sys.stderr)
             return 1
@@ -12316,7 +12339,7 @@ def cli_main(argv=None) -> int:
             abs_path = resolve_script_file_path(it)
             if run_map.get(os.path.normcase(abs_path)):
                 continue
-            p = start_script(it.get("path", ""), effective_work_dir(it), it.get("script_type", "batch"), it.get("interpreter") or None, log_path=_log_path(it), extra_args=it.get("args") or None, env_vars=environment_vars(it) or None, http_method=it.get("http_method"), http_headers=it.get("http_headers"))
+            p = start_script(it.get("path", ""), effective_work_dir(it), it.get("script_type", "batch"), it.get("interpreter") or None, log_path=_log_path(it), extra_args=it.get("args") or None, env_vars=environment_vars(it) or None, http_method=it.get("http_method"), http_headers=it.get("http_headers"), hide_console=it.get("hide_console", False))
             if p:
                 started.append({"id": it["id"], "name": it.get("name"), "pid": p.pid})
                 run_map[os.path.normcase(abs_path)] = p.pid
@@ -12361,6 +12384,7 @@ def cli_main(argv=None) -> int:
                 item.get("path", ""), effective_work_dir(item), item.get("script_type", "batch"),
                 item.get("interpreter") or None, log_path=_log_path(item),
                 extra_args=item.get("args") or None, env_vars=environment_vars(item) or None,
+                hide_console=item.get("hide_console", False),
             )
             if p:
                 restarted.append({**record, "pid": p.pid})
@@ -12395,7 +12419,7 @@ def cli_main(argv=None) -> int:
                 continue
             if run_map.get(os.path.normcase(abs_path)):
                 continue
-            p = start_script(it.get("path", ""), effective_work_dir(it), it.get("script_type", "batch"), it.get("interpreter") or None, log_path=_log_path(it), extra_args=it.get("args") or None, env_vars=environment_vars(it) or None, http_method=it.get("http_method"), http_headers=it.get("http_headers"))
+            p = start_script(it.get("path", ""), effective_work_dir(it), it.get("script_type", "batch"), it.get("interpreter") or None, log_path=_log_path(it), extra_args=it.get("args") or None, env_vars=environment_vars(it) or None, http_method=it.get("http_method"), http_headers=it.get("http_headers"), hide_console=it.get("hide_console", False))
             if p:
                 started.append({"id": it["id"], "name": it.get("name"), "pid": p.pid})
                 run_map[os.path.normcase(abs_path)] = p.pid

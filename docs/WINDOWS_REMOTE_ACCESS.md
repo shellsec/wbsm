@@ -16,6 +16,14 @@
 
 「一键移除远程运维」会先确认，再移除专用账号和公钥、卸载已识别的 OpenSSH Server。业务文件保留。SSH/SFTP 会断开，请在目标机本地操作。无法识别的 OpenSSH 安装会提示错误。
 
+## 通过 Tailscale 跨网接入
+
+在目标 Windows 和实际运行 SSH 的控制端安装 Tailscale，并加入同一个 tailnet。在 WBSM「远程运维」点击「刷新」，检测到地址后勾选「使用 Tailscale」，再复制 AI 接入信息或 SSH 命令。接入信息同时提供可用的名称、Tailscale IPv4、实际 SSH 端口和 OpenSSH 主机指纹。
+
+从控制端验证 SSH 登录和 SFTP。端口超时时，检查 tailnet 访问策略、Windows 防火墙和 OpenSSH 监听。WBSM 的局域网入站规则使用 LocalSubnet。若该规则未覆盖控制端，可在 Windows 防火墙为指定来源和实际 SSH 端口配置单独的入站规则。需要无人登录时仍能访问的机器，也要分别验证 Tailscale 和 OpenSSH 的重启恢复。
+
+Tailscale 提供个人免费计划，团队和设备配额以[官方定价](https://tailscale.com/pricing)为准。[安装](https://tailscale.com/docs/install) · [Windows 无人值守](https://tailscale.com/docs/how-to/run-unattended)
+
 ## 从开发机验收
 
 ```powershell

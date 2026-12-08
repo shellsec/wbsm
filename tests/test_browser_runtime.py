@@ -14,6 +14,25 @@ import desktop_mcp
 
 
 class BrowserRuntimeTests(unittest.TestCase):
+    def test_tailscale_handoff_uses_selected_private_endpoints_only(self):
+        if os.name != "nt":
+            self.skipTest("Windows remote access")
+        import remote_access
+
+        connection = {"host": "windows", "account": "ops", "addresses": ["192.168.1.10"],
+                      "ports": [5020], "hostKeyFingerprints": ["test fingerprint"]}
+        with patch.object(remote_access, "_browser_handoff", return_value={"status": "not-ready"}):
+            normal = remote_access._connection_handoff(connection)
+            tail = remote_access._connection_handoff(connection, tailscale={
+                "name": "windows.example.ts.net", "address": "100.101.20.30",
+            })
+        self.assertEqual(normal["sshCommands"], ["ssh -p 5020 -l ops 192.168.1.10"])
+        self.assertEqual(tail["sshCommands"], [
+            "ssh -p 5020 -l ops windows.example.ts.net", "ssh -p 5020 -l ops 100.101.20.30",
+        ])
+        self.assertEqual(tail["sftpCommands"][0], "sftp -P 5020 ops@windows.example.ts.net")
+        self.assertEqual(tail["hostKeyFingerprints"], connection["hostKeyFingerprints"])
+
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)

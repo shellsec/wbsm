@@ -288,10 +288,15 @@ class TaskFeatureMixin:
         if not core._is_http_task_item(item):
             return
         item['_http_response'] = response
+        item['_http_response_at'] = time.time()
         if hasattr(self, 'detail_text'):
             selected = self._get_selected_rows()
             if selected and self._item_at(selected[0]) is item:
                 self._on_select(None)
+
+    def _set_execution_status(self, message):
+        timestamp = time.strftime("%Y-%m-%d %H:%M:%S")
+        self.status_var.set(f"[{timestamp}] {message}")
 
     def _enqueue_task(self,item,trigger,trail):
         import main as core
@@ -341,7 +346,7 @@ class TaskFeatureMixin:
                 self._show_http_response(item, self._task_text('请求中，等待远端返回', 'Request in progress'))
             else:
                 error = core.get_last_start_error()
-                self.status_var.set(f"{item.get('name','')}: {error}")
+                self._set_execution_status(f"{item.get('name','')}: {error}")
                 self._show_http_response(item, self._task_text('启动失败', 'Start failed') + f': {error}')
 
     def _task_tick(self):

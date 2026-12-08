@@ -122,6 +122,7 @@ class Runtime(unittest.TestCase):
                 self.assertEqual(app._execution_history[1][0]['exit_code'], 22)
                 self.assertIn('HTTP 500\n', item['_http_response'])
                 self.assertIn('"error": "test"', item['_http_response'])
+                self.assertGreaterEqual(item['_http_response_at'], app._execution_history[1][0]['start_time'])
 
     def test_http_worker_keeps_redirect_and_error_responses(self):
         from email.message import Message
