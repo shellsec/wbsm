@@ -11681,6 +11681,11 @@ class BatchManagerApp(TaskFeatureMixin):
             program_update.launch_installer(launch_child_process, executable, staged,
                                             maintenance=self._maintenance_active)
         except Exception as exc:
+            if isinstance(exc, FileNotFoundError) and "base_library.zip" in str(exc).lower():
+                try:
+                    program_update.require_update_runtime(self._current_language)
+                except RuntimeError as runtime_error:
+                    exc = runtime_error
             for file in (staged, program_update.task_snapshot_path(staged)):
                 try:
                     file.unlink(missing_ok=True)

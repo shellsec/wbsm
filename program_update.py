@@ -1,5 +1,6 @@
 """Check official releases and replace the Windows single-file executable."""
 import base64
+from codecs import utf_16_le_encode
 from dataclasses import dataclass
 import hashlib
 from http.client import HTTPException
@@ -352,7 +353,9 @@ try {
     [void][Windows.Forms.MessageBox]::Show($reason, 'WindowsBatchScriptManager Update')
 }
 """.replace("__ARGS__", args)
-    encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+    # Use the builtin encoder directly. A late codec lookup can reopen the
+    # one-file runtime's base_library.zip during the updater handoff.
+    encoded = base64.b64encode(utf_16_le_encode(script)[0]).decode("ascii")
     return launch_process(
         [str(powershell), "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
         cwd=executable.parent, creationflags=subprocess.CREATE_NO_WINDOW,
