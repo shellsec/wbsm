@@ -1,11 +1,11 @@
-WBSM v1.3.55
+WBSM v1.3.56
 License: Apache-2.0
 
 Corresponding source (including build instructions and tests):
-WindowsBatchScriptManager-1.3.55-source.zip (distributed alongside the Windows ZIP)
+WindowsBatchScriptManager-1.3.56-source.zip (distributed alongside the Windows ZIP)
 
 Release:
-https://github.com/shellsec/wbsm/releases/tag/v1.3.55
+https://github.com/shellsec/wbsm/releases/tag/v1.3.56
 
 See LICENSE, NOTICE and THIRD_PARTY_NOTICES.md. Third-party components retain
 their original licenses.

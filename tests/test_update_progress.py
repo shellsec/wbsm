@@ -17,6 +17,18 @@ class UpdateProgressTests(unittest.TestCase):
             (Path(directory) / "base_library.zip").touch()
             program_update.require_update_runtime()
 
+    def test_update_snapshot_is_consumed_once(self):
+        with TemporaryDirectory() as directory:
+            executable = Path(directory) / "wbsm.exe"
+            staged = Path(directory) / ".wbsm-update-check.exe"
+            records = [{"id": 1, "path": "worker.cmd", "pid": 123, "created": 10.0}]
+            program_update.write_running_tasks(staged, records)
+            snapshot = program_update.task_snapshot_path(staged)
+            with patch.dict(program_update.os.environ, {"WBSM_UPDATE_TASKS": str(snapshot)}):
+                self.assertEqual(program_update.read_running_tasks(executable), records)
+                self.assertIsNone(program_update.read_running_tasks(executable))
+            self.assertFalse(snapshot.exists())
+
     def test_download_reports_bytes_and_verification(self):
         data = b'update package'
         response = io.BytesIO(data)

@@ -11813,8 +11813,8 @@ class BatchManagerApp(TaskFeatureMixin):
         self.root.after(0, self._start_ip_load_threads)  # 主循环启动后立即调度，再启动 IP 加载线程
         self._launch_on_start_retry_scheduled = False  # 用于第二轮自动启动重试（仅一次）
         if not self._maintenance_active:
-            self.root.after(400, self._restart_on_start_items)
             if not restarted:
+                self.root.after(400, self._restart_on_start_items)
                 self.root.after(400, self._do_launch_on_start_items)
             self.root.after(1500, self._do_launch_api_on_start)
         self.root.after(600, self._update_api_status_label)

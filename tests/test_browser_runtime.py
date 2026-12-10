@@ -14,6 +14,25 @@ import desktop_mcp
 
 
 class BrowserRuntimeTests(unittest.TestCase):
+    def test_handoff_separates_local_service_from_client_verification(self):
+        if os.name != "nt":
+            self.skipTest("Windows remote access")
+        import remote_access
+
+        connection = {"host": "windows", "account": "ops", "enabled": True, "ports": [5020]}
+        with patch.object(remote_access, "_browser_handoff", return_value={"status": "not-ready"}):
+            handoff = remote_access._connection_handoff(
+                connection, service_status="Running", task_api={"status": "stopped"},
+            )
+        self.assertEqual(handoff["accessStatus"], {
+            "route": "configured-addresses",
+            "openSshService": "Running",
+            "clientVerification": "pending",
+            "sshForwarding": "disabled",
+        })
+        self.assertEqual(handoff["taskApi"], {"status": "stopped"})
+        self.assertEqual(handoff["sshCommands"], ["ssh -p 5020 -l ops windows"])
+
     def test_tailscale_handoff_uses_selected_private_endpoints_only(self):
         if os.name != "nt":
             self.skipTest("Windows remote access")

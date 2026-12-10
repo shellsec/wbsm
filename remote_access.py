@@ -290,7 +290,7 @@ _TAILSCALE_SETUP = (
 )
 
 
-def _connection_handoff(connection, detected_public_ip=None, *, tailscale=None):
+def _connection_handoff(connection, detected_public_ip=None, *, tailscale=None, service_status="Unknown", task_api=None):
     addresses = connection.get("addresses") or []
     hosts = addresses or [connection["host"]]
     if tailscale:
@@ -311,6 +311,13 @@ def _connection_handoff(connection, detected_public_ip=None, *, tailscale=None):
         if detected_ip and detected_ip.is_global and not detected_ip.is_multicast else {}
     )
     return {
+        "accessStatus": {
+            "route": "tailscale" if tailscale else "configured-addresses",
+            "openSshService": service_status,
+            "clientVerification": "pending",
+            "sshForwarding": "disabled",
+        },
+        "taskApi": task_api if task_api is not None else {"status": "unknown"},
         "host": connection["host"],
         "addresses": addresses,
         "publicAddresses": public_addresses,
@@ -344,8 +351,17 @@ def _connection_handoff(connection, detected_public_ip=None, *, tailscale=None):
             "如需 Windows 账号密码，使用随附密码，或请操作者在本地 SSH 提示中输入。"
             "报告中省略私钥、私钥口令和密码。"
             "\n\n登录后用 SSH 执行 hostname，用 SFTP 执行 pwd。两项通过后继续我交代的任务。"
-            "失败时报告试过的入口、失败阶段和操作者下一步要做什么。"
+            "失败时报告试过的入口、失败阶段和操作者下一步要做什么。区分 TCP 连通、主机指纹、SSH 登录、SFTP 和文件权限。"
             "文件操作权限不足时，报告具体路径和所需权限，请操作者在 WBSM 授权。"
+            "\n\naccessStatus 中的 OpenSSH 是目标机服务状态，SSH 登录和 SFTP 仍需从控制端验证。"
+            "WBSM 托管 SSH 账号禁止端口转发。"
+            "\n\n仅在用户明确要求登记、启动或查询 WBSM 任务时使用 taskApi。"
+            "如果状态是 process-running，请通过 SSH 在目标机请求 targetLocalBaseUrl 的 /health 验证服务，"
+            "再根据 API 文档操作。目标机的 127.0.0.1 不能在开发机直接访问。"
+            "启用鉴权时使用操作者提供的 API Key，报告中省略密钥。"
+            "如果 API 停止、状态未知或健康检查失败，可以先在授权目录保存并试跑脚本。"
+            "请说明任务仍未登记，并提示操作者在主界面点「启动 API / MCP」或手工「添加」。"
+            "登记后核对任务 ID 和执行状态。只有明确要求定时时才配置调度。"
             + (
                 "\n\n需要截图时，在远程 PowerShell 使用 browserEnvironment 的命令示例，"
                 "将示例网址替换为已获授权的目标。命令会返回 PNG 路径，再通过 SFTP 取回。"
@@ -679,11 +695,14 @@ def show_remote_access(parent, get_public_ip=lambda: None, *, get_task_api=None)
         )
 
     def current_handoff(info):
-        if use_tailscale.get():
-            if tailscale.get("status") != "ready":
-                return None
-            return _connection_handoff(info, get_public_ip(), tailscale=tailscale)
-        return _connection_handoff(info, get_public_ip())
+        selected_route = tailscale if use_tailscale.get() else None
+        if selected_route and selected_route.get("status") != "ready":
+            return None
+        return _connection_handoff(
+            info, get_public_ip(), tailscale=selected_route,
+            service_status=current_service_status,
+            task_api=get_task_api() if get_task_api is not None else None,
+        )
 
     def copy_connection():
         if current_handoff(connection) is None:
@@ -696,17 +715,6 @@ def show_remote_access(parent, get_public_ip=lambda: None, *, get_task_api=None)
         if handoff is None:
             messagebox.showwarning(dialog.title(), "Tailscale 地址不可用，请刷新后重试。", parent=dialog)
             return
-        if get_task_api is not None:
-            handoff["taskApi"] = get_task_api()
-            handoff["aiInstructions"] += (
-                "\n\n仅在用户明确要求登记、启动或查询 WBSM 任务时使用 taskApi。"
-                "如果状态是 process-running，请通过 SSH 在目标机请求 targetLocalBaseUrl 的 /health 验证服务，"
-                "再根据 API 文档操作。目标机的 127.0.0.1 不能在开发机直接访问。"
-                "启用鉴权时使用操作者提供的 API Key，报告中省略密钥。"
-                "如果 API 停止、状态未知或健康检查失败，可以先在授权目录保存并试跑脚本。"
-                "请说明任务仍未登记，并提示操作者在主界面点「启动 API / MCP」或手工「添加」。"
-                "登记后核对任务 ID 和执行状态。只有明确要求定时时才配置调度。"
-            )
         if keys is not None:
             handoff["authorizedKeys"] = [
                 {"fingerprint": key["fingerprint"], "comment": key.get("comment") or ""}
@@ -733,7 +741,7 @@ def show_remote_access(parent, get_public_ip=lambda: None, *, get_task_api=None)
         handoff = current_handoff(info)
         if handoff is None:
             return "已选择 Tailscale，地址暂不可用。请刷新，或取消选择以使用原有地址。"
-        prompt = handoff.pop("aiInstructions")
+        prompt = handoff["aiInstructions"]
         return f"给 Codex / Claude Code 的提示词\n{prompt}\n\n" + json.dumps(
             handoff, ensure_ascii=False, indent=2,
         )
@@ -1360,7 +1368,7 @@ def show_remote_access(parent, get_public_ip=lambda: None, *, get_task_api=None)
             state = tailscale["status"]
             if state == "ready":
                 endpoint = tailscale.get("name") or tailscale["address"]
-                label = f"{endpoint} · 待控制端验证 / Verify from client"
+                label = f"{endpoint} · Tailscale 已加入，SSH/SFTP 待控制端验证 / Joined, verify SSH/SFTP from client"
             else:
                 label = {
                     "missing": "未安装 / Not installed",

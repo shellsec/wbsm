@@ -83,6 +83,13 @@ class MaintenanceModeTests(unittest.TestCase):
         self.assertFalse(self.app._maintenance_active)
         self.assertFalse(self.app._maintenance_path.exists())
 
+    def test_restart_handoff_skips_both_task_startup_policies(self):
+        self.app._restore_restarted_tasks.return_value = True
+        self.app.run()
+        callbacks = {call.args[1].__name__ for call in self.app.root.after.call_args_list}
+        self.assertTrue(callbacks.isdisjoint({"_do_launch_on_start_items", "_restart_on_start_items"}))
+        self.assertIn("_do_launch_api_on_start", callbacks)
+
     def test_update_relaunch_passes_maintenance_only_when_active(self):
         launch = Mock()
         for maintenance in (False, True):
