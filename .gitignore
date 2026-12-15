@@ -82,3 +82,5 @@ $RECYCLE.BIN/
 
 /operations-store.sqlite3*
 /run-archives/
+
+disk-space*.sqlite3*

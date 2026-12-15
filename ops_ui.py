@@ -129,14 +129,14 @@ def keys(app,core):
         p.render(data.rows(root,"SELECT * FROM credentials ORDER BY rowid DESC"),lambda r:(
             r["name"],r["role"],r["tasks"],stamp(r["expires"]),stamp(r["last_used"]),
             t("已撤销","Revoked") if r["revoked"] else t("过期","Expired") if r["expires"]<=time.time() else t("有效","Active")))
-        p.text.set(t("需开启鉴权并设置自定义主密钥。read 查询，request 申请执行和交接，upgrade 可提交升级。密钥只显示一次。",
-                     "Enable authentication with a custom primary key. read: query, request: approvals and handoffs, upgrade: request updates. Keys shown once."))
+        p.text.set(t("需开启鉴权并设置自定义主密钥。read 查询，request 申请执行和交接，upgrade 提交升级，disk 磁盘分析与申请清理（不限定任务）。密钥只显示一次。",
+                     "Enable authentication with a custom primary key. read: query, request: approvals and handoffs, upgrade: updates, disk: disk reports and cleanup requests (no task filter). Keys shown once."))
     def create():
         settings=core.read_api_server_launch_settings()
         if not settings.get("auth_enabled") or settings.get("api_key") in (None,"","change-me-in-production"):
             raise ValueError(t("请先在设置 → API / MCP 鉴权设置中启用鉴权并设置自定义主密钥。",
                                "First enable authentication and a custom primary key under Settings → API / MCP Authentication."))
-        fields=form(p.win,t("新建密钥","Create key"),[(t("名称","Name"),""),(t("角色","Role"),["read","request","upgrade"]),
+        fields=form(p.win,t("新建密钥","Create key"),[(t("名称","Name"),""),(t("角色","Role"),["read","request","upgrade","disk"]),
             (t("任务 ID（逗号分隔，留空全部）","Task IDs (CSV, empty = all)"),""),(t("有效天数","Days"),30)])
         if not fields:
             return
@@ -319,7 +319,7 @@ def nodes(app,core):
         if not selection:
             p.text.set(t("本组没有匹配节点。","No matching nodes in group."))
             return
-        if action in ("deploy","upgrade") and mode!="poll":
+        if action in ("deploy","upgrade","disk-request") and mode!="poll":
             details="\n".join(f'{r["name"]} · {r["endpoint"]} '+(f'#{r["task"]}' if action=="deploy" else "") for r in selection)
             for start in range(0,len(selection),12):
                 shown="\n".join(details.splitlines()[start:start+12])
@@ -353,6 +353,8 @@ def nodes(app,core):
         job=current["results"].get(p.one()["name"])
         if job:
             messagebox.showinfo(p.win.title(),job["endpoint"]+"\n"+job["state"]+"\n"+job["detail"],parent=p.win)
+    for label,action in [(t("磁盘巡检","Disks"),"disk"),(t("申请清理 C 盘","Request C: cleanup"),"disk-request")]:
+        ttk.Button(filters,text=label,command=lambda a=action:start(a)).pack(side="left",padx=2)
     group.bind("<<ComboboxSelected>>",lambda _:refresh())
     batches.bind("<<ComboboxSelected>>",lambda _:refresh(current["history"][batches.current()]["batch"]))
     p.view.bind("<Double-1>",lambda _:detail() if p.view.selection() else None)

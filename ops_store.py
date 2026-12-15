@@ -47,10 +47,12 @@ def rows(root, sql, params=()):
 
 
 def issue(root, name, role, tasks, days):
-    if role not in ("read", "request", "upgrade") or not name.strip() or len(name)>64:
+    if role not in ("read", "request", "upgrade", "disk") or not name.strip() or len(name)>64:
         raise ValueError("Invalid key name or role")
     if not 1 <= days <= 3650 or any(type(i) is not int or i<1 for i in tasks):
         raise ValueError("Check task IDs and validity")
+    if role=="disk" and tasks:
+        raise ValueError("Disk access is host-wide. Leave task IDs empty.")
     if role=="request" and not tasks:
         raise ValueError("Specify permitted task IDs")
     token = "wbsm_"+secrets.token_urlsafe(32)

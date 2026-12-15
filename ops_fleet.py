@@ -33,6 +33,8 @@ def save_node(root, name, url, credential, category, task):
 
 def request(node, route, body=None):
     variable=node["credential"]
+    if route.startswith("/disk/") and os.environ.get(variable+"_DISK"):
+        variable+="_DISK"
     if route=="/program/update" and body is not None and os.environ.get(variable+"_UPGRADE"):
         variable+="_UPGRADE"
     key=os.environ.get(variable)
@@ -59,6 +61,25 @@ def request(node, route, body=None):
 
 
 def operate(node, action, batch, previous=None):
+    if action=="disk":
+        drives=request(node,"/disk/status")["drives"]
+        return ("low" if any(d["low"] for d in drives) else "verified"),{
+            d["drive"]:dict(freeGiB=round(d["free"]/2**30,2),low=d["low"]) for d in drives}
+    if action=="disk-request":
+        if previous and previous.get("id"):
+            ident=previous["id"]
+            if not re.fullmatch("[a-f0-9]{32}",ident):
+                raise ValueError("Invalid plan ID")
+            plans=request(node,"/disk/history?id="+ident)["plans"]
+            if not plans:
+                return "unavailable",previous
+            data=plans[0]
+        else:
+            plan=request(node,"/disk/preview",{"drive":"C:"})
+            if not plan.get("id"):
+                return ("partial" if plan.get("partial") else "empty"),{}
+            data=request(node,"/disk/cleanup",{"id":plan["id"]})
+        return data["state"],{k:data.get(k) for k in ("id","size","deleted","net","skipped")}
     if action=="inspect":
         data=request(node,"/capabilities")
         return "verified", {"host":data["host"],"instance":data["instance"],"version":data["wbsmVersion"],

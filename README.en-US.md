@@ -81,20 +81,32 @@ Task management, SSH maintenance and the optional task MCP are separate entry po
 
 Schedules, queues, and follow-up tasks run while the desktop app is open. [Task management guide](docs/TASK_MANAGEMENT.md)
 
-## C: drive cleanup
-**Clean up C: drive** removes recognized `.tmp` / `.temp` files without an age limit, thumbnail caches, supported browser and shader caches, inactive task logs, and crash dumps. Results appear in the lower log pane. Protected application/task paths and running browser caches are skipped; the Recycle Bin is kept.
+## Disk space
 
-**Disk cleanup preview** lists recognized cache locations on local fixed drives for the current user, rather than scanning arbitrary folders. Items are unchecked by default. Optional entries include Prefetch, individual system restore points, and disabling hibernation. Review the deletion impact before confirming. Right-click an entry to show its file/folder or copy its path; these actions are unavailable for restore points. Hibernation requires administrator permissions and also disables Fast Startup. If Windows leaves `hiberfil.sys` behind, the app reports the failure without counting the space as reclaimed; it does not forcibly delete the file.
+**Clean up C: drive** scans recommended items and asks before permanently removing files. **Disk space** shows free space on local fixed drives with a warning below 15%. Ctrl-select within one tab. Right-click to open a folder or copy a path. Cancelling stops further processing and cannot undo deletions.
 
-To disable hibernation manually, right-click the hibernation item in **Disk cleanup preview** and select **Copy commands to disable hibernation**. Search for **Windows PowerShell** in Start, right-click it, select **Run as administrator**, then choose **Yes** at the prompt. In **Administrator: Windows PowerShell**, paste the three lines at the `PS>` prompt and press Enter.
+| Tab | Scope |
+| --- | --- |
+| Safe cleanup | User and system Temp .tmp / .temp files, thumbnails, shaders and inactive browser caches. Both creation and modification must be at least 7 days old. |
+| Developer & other caches | Opt in to pip HTTP (14 days) and Go build caches (30 days). npm logs and user WER archives require manual selection after 30 days. Rebuilds or downloads may follow. |
+| Usage | Filter the top 100 files by minimum MiB and age. The top 100 folders include descendants. Growth compares matching entries from the previous completed scan of that drive. |
+| System | Open Windows Disk Cleanup or Storage settings. Confirm DISM analysis or cleanup, restore point deletion, hibernation changes or DNS flush separately. Some actions require elevation and Windows components. Disabling hibernation disables Fast Startup. Copied commands use powercfg and verify the file in elevated PowerShell. |
+| History / Pending | Review 90 days of local plans, estimates, deleted bytes, skips and net free space. Concurrent writes may produce a negative delta. External maintenance tools are excluded. |
 
-```powershell
-powercfg.exe /hibernate off
-cmd.exe /d /c 'del /f /q /a "%SystemDrive%\hiberfil.sys"'
-Get-Item -Force -LiteralPath "$env:SystemDrive\hiberfil.sys"
-```
+Quick cleanup preserves task logs, dumps, recycle bin contents, runtimes and recent files. Cleanup rechecks file identity and skips protected tasks, links, locked and changed files. Dependencies, Docker data, models, downloads and usage rankings are read-only. Read-only estimates may overlap. Review paths before sharing AI reports. Scans reflect accessible files. Cancellation, timeout or the 50,000-candidate cap marks results partial.
 
-The first line disables hibernation and Fast Startup. The second tries to forcibly delete any remaining hibernation file. The third checks for the file. A path-not-found message means the file was removed.
+### Remote inspection and cleanup requests
+
+Enable API authentication with a custom primary key. An independent **disk** key grants host-wide inspection and requests (leave task IDs blank). Fleet supports group selection, inspection, C: requests and batch tracking. Append `_DISK` to the credential variable name to use a dedicated key. Remote plans cover safe categories only and cannot supply paths. Refresh **Disk space → Pending** on the target to approve or reject each request. Plans expire 15 minutes after preview and are single-use.
+
+| HTTP | MCP |
+| --- | --- |
+| GET /disk/status | get_disk_status |
+| GET /disk/scan?drive=C: | scan_disk_cache |
+| GET /disk/usage?drive=C:&minimum=100&days=7 | get_disk_usage |
+| POST /disk/preview `{"drive":"C:"}` | preview_disk_cleanup |
+| POST /disk/cleanup `{"id":"<preview-id>"}` | request_disk_cleanup |
+| GET /disk/history?id=<preview-id> | get_disk_cleanup_history |
 
 ## AI remote access
 
