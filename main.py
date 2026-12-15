@@ -30,6 +30,7 @@ import urllib.parse
 from html.parser import HTMLParser
 
 from version import __version__
+import ops_store
 import program_update
 from task_features import FEATURE_FIELDS, migrate_items, parse_codes, link_ids, validate_links, environment_vars, merge_task_items
 from task_feature_ui import TaskFeatureMixin
@@ -1749,7 +1750,20 @@ def load_config() -> list:
         return []
 
 
-def save_config(items: list) -> bool:
+def save_config(items: list, *, expected=None) -> bool:
+    import sqlite3
+    try:
+        CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        with ops_store.store(CONFIG_PATH.parent, True) as db:
+            if expected is not None and CONFIG_PATH.read_bytes() != expected:
+                return False
+            ops_store.snapshot(db, CONFIG_PATH, items)
+            return _write_task_config(items)
+    except (OSError, ValueError, sqlite3.Error):
+        return False
+
+
+def _write_task_config(items: list) -> bool:
     """保存脚本列表到 SCRIPT_LIST_CONFIG_FILENAME。先写临时文件再替换，避免写入中断损坏配置。成功返回 True，失败返回 False。"""
     try:
         CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
@@ -1874,6 +1888,7 @@ def read_execution_receipt(run_id, *, actor=None):
             "log_file": result.get("logFile"),
         })
         context["operationId"] = receipt["operationId"]
+        context["snapshot"] = result.get("snapshot")
         context["artifacts"] = result.get("artifacts", [])
         if result.get("artifactError"):
             context["artifactError"] = result["artifactError"]
@@ -1883,9 +1898,11 @@ def read_execution_receipt(run_id, *, actor=None):
     for item_id, records in load_history().items():
         for record in records:
             if isinstance(record, dict) and record.get("run_id") == run_id:
-                return build_ai_diagnostic_context({
+                context = build_ai_diagnostic_context({
                     "id": item_id, "name": record.get("task_name", ""), "script_type": record.get("task_type"),
                 }, record)
+                context["snapshot"] = record.get("snapshot")
+                return context
     raise LookupError("Run not found.")
 
 
@@ -6120,6 +6137,14 @@ class BatchManagerApp(TaskFeatureMixin):
             command=self._on_api_auth_settings,
         )
         
+        import ops_ui
+        self._operations_menu_items=[]
+        for zh,en,callback in (("独立 API 密钥","Independent API keys",ops_ui.keys),
+                               ("任务配置版本","Task versions",ops_ui.versions)):
+            self._settings_menu.add_command(label=self._task_text(zh,en),
+                command=lambda fn=callback:fn(self,sys.modules[__name__]))
+            self._operations_menu_items.append((self._settings_menu.index("end"),zh,en))
+
         # 开机/登录自启：Windows 注册表；Mac launchd；Linux systemd user
         self._startup_var = tk.BooleanVar(value=_is_startup_enabled())
         if sys.platform == "win32" or _PLATFORM:
@@ -6183,20 +6208,18 @@ class BatchManagerApp(TaskFeatureMixin):
         # 批量启停
         row1b = ttk.Frame(ops_block)
         row1b.pack(fill=tk.X, pady=(0, 3))
-        self.label_batch_ops = ttk.Label(row1b, text=self._lang["label_batch_ops"])
-        self.label_batch_ops.pack(side=tk.LEFT, padx=(0, 4))
-        self.btn_start_all = ttk.Button(row1b, text=self._lang["btn_start_all"], command=self._on_start_all)
-        self.btn_start_all.pack(side=tk.LEFT, padx=2)
-        ToolTip(self.btn_start_all, "F6")
-        self.btn_stop_all = ttk.Button(row1b, text=self._lang["btn_stop_all"], command=self._on_stop_all)
-        self.btn_stop_all.pack(side=tk.LEFT, padx=2)
-        ToolTip(self.btn_stop_all, "F7")
-        self.btn_start_stopped = ttk.Button(row1b, text=self._lang["btn_start_stopped"], command=self._on_start_stopped)
-        self.btn_start_stopped.pack(side=tk.LEFT, padx=2)
-        self.btn_stop_running = ttk.Button(row1b, text=self._lang["btn_stop_running"], command=self._on_stop_running)
-        self.btn_stop_running.pack(side=tk.LEFT, padx=2)
-        self.btn_restart_running = ttk.Button(row1b, text=self._lang["btn_restart_running"], command=self._on_restart_running)
-        self.btn_restart_running.pack(side=tk.LEFT, padx=2)
+        self.batch_button=ttk.Menubutton(row1b,text=self._task_text("批量操作 ▾","Batch actions ▾"))
+        self.batch_button.pack(side=tk.LEFT,padx=2)
+        self.batch_menu=tk.Menu(self.batch_button,tearoff=False)
+        self.batch_button.config(menu=self.batch_menu)
+        self.batch_actions=[("btn_start_all",self._on_start_all,"F6"),("btn_stop_all",self._on_stop_all,"F7"),
+                            ("btn_start_stopped",self._on_start_stopped,""),("btn_stop_running",self._on_stop_running,""),
+                            ("btn_restart_running",self._on_restart_running,"")]
+        for key,fn,shortcut in self.batch_actions:
+            self.batch_menu.add_command(label=self._lang[key],command=fn,accelerator=shortcut)
+        self.fleet_button=ttk.Button(row1b,text=self._task_text("多机管理","Fleet"),
+                                     command=lambda:ops_ui.nodes(self,sys.modules[__name__]))
+        self.fleet_button.pack(side=tk.LEFT,padx=2)
         if sys.platform == "win32":
             self.btn_stop_all_batch = ttk.Button(row1b, text=self._lang["btn_stop_all_batch"], command=self._on_stop_all_batch)
             self.btn_stop_all_batch.pack(side=tk.LEFT, padx=2)
@@ -6839,13 +6862,12 @@ class BatchManagerApp(TaskFeatureMixin):
         self.btn_restart.config(text=self._lang["btn_restart"])
         if getattr(self, "label_drop_line", None):
             self.label_drop_line.config(text=self._lang["label_drop_zone"] + " — " + self._lang["hint_drop_zone"])
-        if getattr(self, "label_batch_ops", None):
-            self.label_batch_ops.config(text=self._lang["label_batch_ops"])
-        self.btn_start_all.config(text=self._lang["btn_start_all"])
-        self.btn_stop_all.config(text=self._lang["btn_stop_all"])
-        self.btn_start_stopped.config(text=self._lang["btn_start_stopped"])
-        self.btn_restart_running.config(text=self._lang["btn_restart_running"])
-        self.btn_stop_running.config(text=self._lang["btn_stop_running"])
+        self.batch_button.config(text=self._task_text("批量操作 ▾","Batch actions ▾"))
+        self.fleet_button.config(text=self._task_text("多机管理","Fleet"))
+        for index,(key,_,_) in enumerate(self.batch_actions):
+            self.batch_menu.entryconfigure(index,label=self._lang[key])
+        for index,zh,en in self._operations_menu_items:
+            self._settings_menu.entryconfigure(index,label=self._task_text(zh,en))
         self.btn_scan_running.config(text=self._lang["btn_scan_running"])
         self.btn_scan_and_add.config(text=self._lang["btn_scan_and_add"])
         self.btn_scan_exe_add.config(text=self._lang["btn_scan_exe_add"])
@@ -7030,6 +7052,7 @@ class BatchManagerApp(TaskFeatureMixin):
         item = next((task for task in self.items if task.get("id") == item_id), {})
         self._execution_history[item_id].append({
             "run_id": uuid4().hex,
+            "snapshot": ops_store.execution_snapshot(item, None if _is_http_task_item(item) else resolve_script_file_path(item)),
             "task_name": item.get("name", ""),
             "task_type": item.get("script_type"),
             "start_time": time.time(),
@@ -10026,7 +10049,8 @@ class BatchManagerApp(TaskFeatureMixin):
             # 恢复前再备份当前文件
             if CONFIG_PATH.exists():
                 shutil.copy2(CONFIG_PATH, CONFIG_PATH.parent / (CONFIG_PATH.name + ".before_restore.bak"))
-            shutil.copy2(bak_path, CONFIG_PATH)
+            if not save_config(json.loads(bak_path.read_text(encoding="utf-8-sig"))):
+                raise OSError("Could not restore configuration")
             self._load_config()
             self._sync_tree()
             self.status_var.set(self._lang.get("msg_restore_bak_ok", "Restored"))
@@ -12318,7 +12342,7 @@ def execute_approved_task_operation(database, operation_id, item, current_pids, 
             if process is None:
                 result["error"] = "Task could not be started."
                 return
-            result.update(runId=run_id, pid=process.pid, logFile=Path(file).name if file else None, startedAt=time.time())
+            result.update(snapshot=ops_store.execution_snapshot(item,None if _is_http_task_item(item) else path), runId=run_id, pid=process.pid, logFile=Path(file).name if file else None, startedAt=time.time())
             try:
                 result["processCreatedAt"] = psutil.Process(process.pid).create_time()
             except psutil.Error:
@@ -12415,6 +12439,8 @@ def cli_main(argv=None) -> int:
     ap.add_argument("--stop-all", action="store_true")
     ap.add_argument("--restart-all", action="store_true")
     ap.add_argument("--restart-running", action="store_true")
+    ap.add_argument("--allowed-task-ids")
+    ap.add_argument("--operations-query")
     ap.add_argument("--capabilities", action="store_true")
     ap.add_argument("--task-runs", metavar="FILTERS")
     ap.add_argument("--host-diagnostics", action="store_true")
@@ -12506,6 +12532,29 @@ def cli_main(argv=None) -> int:
         print(json.dumps(output, ensure_ascii=False))
         return 0
 
+    allowed = json.loads(args.allowed_task_ids) if args.allowed_task_ids else None
+    if args.operations_query:
+        actor=args.task_operation_actor
+        if not actor or not re.fullmatch(r"api:[a-f0-9]{64}",actor):
+            return 1
+        try:
+            action, body=json.loads(args.operations_query)
+            if action=="diagnose_run":
+                data=ops_store.diagnose(sys.modules[__name__],body["run_id"],actor,allowed)
+            elif action=="list_handoffs":
+                data=ops_store.transfer(CONFIG_PATH.parent,actor,{"action":"list"})
+            elif action=="update_handoff":
+                if body.get("action")=="send":
+                    receipt=read_execution_receipt(body["run_id"],actor=actor)
+                    if allowed and receipt["task"]["id"] not in allowed:
+                        return 1
+                data=ops_store.transfer(CONFIG_PATH.parent,actor,body)
+            else:
+                return 1
+            print(json.dumps(data, ensure_ascii=False))
+            return 0
+        except (OSError,ValueError,LookupError,TypeError):
+            return 1
     if args.capabilities:
         from runtime_checks import inventory
         print(json.dumps(inventory(sys.modules[__name__]), ensure_ascii=False))
@@ -12519,7 +12568,10 @@ def cli_main(argv=None) -> int:
                 raise ValueError("Invalid filters")
             database = CONFIG_PATH.parent / "ai_operations.sqlite3"
             recover_ai_operations(database)
-            data = run_index(database, load_history(), actor=args.task_operation_actor, **filters)
+            history=load_history()
+            if allowed:
+                history={k:v for k,v in history.items() if k in allowed}
+            data = run_index(database, history, actor=args.task_operation_actor, **filters)
             names = {item["id"]: item.get("name") for item in items}
             for row in data["items"]:
                 if not row["task_name"]:
@@ -12589,6 +12641,8 @@ def cli_main(argv=None) -> int:
             result = read_operation(database, operation_id, actor=actor)
             if result is None:
                 raise LookupError("Operation not found.")
+            if result.get("result"):
+                result["result"].pop("snapshot",None)
         except OperationConflict as exc:
             result = {"statusCode": 409, "error": str(exc)}
         except ValueError as exc:
@@ -12601,7 +12655,11 @@ def cli_main(argv=None) -> int:
         try:
             if args.task_operation_actor and not re.fullmatch(r"api:[a-f0-9]{64}", args.task_operation_actor):
                 raise ValueError("Invalid actor.")
-            print(json.dumps(read_execution_receipt(args.task_run, actor=args.task_operation_actor), ensure_ascii=False))
+            receipt = read_execution_receipt(args.task_run, actor=args.task_operation_actor)
+            if allowed and receipt["task"]["id"] not in allowed:
+                raise LookupError("Run not found.")
+            receipt.pop("snapshot", None)
+            print(json.dumps(receipt, ensure_ascii=False))
         except (LookupError, OSError, ValueError) as exc:
             print(str(exc), file=sys.stderr)
             return 1

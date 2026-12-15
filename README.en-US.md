@@ -191,6 +191,24 @@ Enable authentication and set a custom API key. Clients sharing a key share one 
 
 Filter by `task_id`, `trigger`, `status`, `since`, `until` (Unix seconds), `limit` (1–200) and `offset`. Results include desktop history and operations owned by the current key. See [approvals and receipts](docs/WBSM_AI_OPERATIONS.md).
 
+### Team and fleet operations
+
+| Entry | Workflow |
+|---|---|
+| Settings → Independent API keys | Create expiring keys by role and task, review usage, revoke separately. New tokens are displayed once. |
+| Settings → Task versions | Compare changed field names and restore an entire task list. Up to 100 previous revisions are retained. |
+| Run history → Diagnose | Compare a run against the last visible success and inspect log hints. Missing snapshots remain unknown. |
+| Run history → Artifacts | Preview by age or size. Archive selected logs, screenshots and reports with a SHA-256 manifest. Removal requires confirmation and ZIP verification. |
+| Run history → Hand off | Share a summary and next step with a named key. Claim, finish or cancel pending work without transferring log or file permissions. |
+| Fleet | Group nodes, inspect, submit existing deployment tasks, check and request WBSM updates, track batches and retry transport errors. |
+| Batch actions | Start, stop or restart by state. F6 and F7 remain available. |
+
+Enable API authentication and configure a custom primary key on each target. Create independent keys for clients using the `X-API-Key` header. Choose `read` for queries, `request` for approvals and handoffs (requires task IDs), or `upgrade` for WBSM updates. All roles include queries. Task restrictions apply to desktop history and task requests. Revocation blocks new requests and leaves existing operations intact.
+
+**Example** Create deployment task #7 on the target. Establish an SSH tunnel to its API, then set `WBSM_NODE_A` in the controller environment before starting WBSM. In Fleet add `http://127.0.0.1:18765`, variable name `WBSM_NODE_A` and deployment task ID `7`. Verified HTTPS origins also work. Set `WBSM_NODE_A_UPGRADE` for a separate upgrade credential. Inspect before deployment and track the batch after local approval. Use distinct endpoints and variables per node.
+
+[Operations guide](docs/OPERATIONS_GUIDE.md)
+
 ## Documentation
 
 - [Maintenance mode and manual replacement](docs/USER_GUIDE.en-US.md#maintenance-mode-and-manual-replacement)

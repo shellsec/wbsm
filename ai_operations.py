@@ -515,7 +515,7 @@ def running_task_receipt(database, task_id):
 
 
 def run_index(database, history, *, actor=None, task_id=None, status=None, trigger=None,
-              since=None, until=None, offset=0, limit=100):
+              since=None, until=None, offset=0, limit=100, _all=False):
     """Merge desktop history and signed operations. Never include raw commands or log contents."""
     if type(limit) is not int or not 1 <= limit <= 200 or type(offset) is not int or offset < 0:
         raise ValueError("Invalid pagination")
@@ -563,4 +563,4 @@ def run_index(database, history, *, actor=None, task_id=None, status=None, trigg
                          stop_time=end, duration=end-start if start and end else None,
                          exit_code=result.get("exitCode"), artifact_count=len(result.get("artifacts", []))))
     rows.sort(key=lambda r: (r["start_time"] or 0, r["run_id"] or r["operation_id"] or ""), reverse=True)
-    return {"total": len(rows), "offset": offset, "items": rows[offset:offset+limit]}
+    return {"total": len(rows), "offset": offset, "items": rows if _all else rows[offset:offset+limit]}

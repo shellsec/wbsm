@@ -79,3 +79,6 @@ $RECYCLE.BIN/
 
 *.startup-tasks.json
 *.startup-tasks.json.tmp
+
+/operations-store.sqlite3*
+/run-archives/

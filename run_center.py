@@ -156,6 +156,8 @@ def show(app, core, legacy):
                 if row["operation_id"]:
                     data["operation"] = read_operation(db, row["operation_id"])
                     review.configure(state="normal")
+                    if data["operation"].get("result"):
+                        data["operation"]["result"].pop("snapshot",None)
                     for event in data["operation"]["events"]:
                         if event["actor"].startswith("api:"):
                             event["actor"] = event["actor"][:12]
@@ -163,6 +165,7 @@ def show(app, core, legacy):
                         data["operation"]["actor"] = data["operation"]["actor"][:12]
                 if row["run_id"]:
                     data["receipt"] = core.read_execution_receipt(row["run_id"])
+                    data["receipt"].pop("snapshot",None)
                     if row["artifact_count"]:
                         files.configure(state="normal")
                 receipt = data.get("receipt", {})
@@ -213,6 +216,21 @@ def show(app, core, legacy):
         widget.pack(side="left", padx=3)
         return widget
 
+    import ops_ui
+    def diagnose():
+        row=selected()
+        if not row.get("run_id"):
+            messagebox.showinfo(dialog.title(),tr("没有运行编号","No run ID"),parent=dialog)
+            return
+        try:
+            result=ops_ui.data.diagnose(core,row["run_id"])
+            detail.configure(state="normal")
+            detail.delete("1.0","end")
+            detail.insert("end",json.dumps(result,ensure_ascii=False,indent=2))
+            detail.configure(state="disabled")
+        except Exception as exc:
+            messagebox.showerror(dialog.title(),str(exc),parent=dialog)
+
     button(bar, tr("刷新", "Refresh"), refresh)
     prev = button(bar, "‹", lambda: refresh(max(0, page-50)))
     nxt = button(bar, "›", lambda: refresh(page+50))
@@ -223,6 +241,9 @@ def show(app, core, legacy):
     review = button(tools, tr("查看审批", "Review"), lambda: app._show_ai_operations(selected()["operation_id"]))
     files = button(tools, tr("打开产物目录", "Open artifacts"), open_files)
     retry = button(tools, tr("重新申请执行", "Request retry"), request_again)
+    button(bar,tr("产物管理","Artifacts"),lambda:ops_ui.artifacts(app,core))
+    button(tools,tr("失败诊断","Diagnose"),diagnose)
+    button(tools,tr("AI 交接","Hand off"),lambda:ops_ui.handoffs(app,core,selected().get("run_id")))
     table.bind("<<TreeviewSelect>>", select)
     refresh()
     return dialog

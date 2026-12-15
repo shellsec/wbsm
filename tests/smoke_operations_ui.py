@@ -9,6 +9,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import main
 import run_center
+import ops_ui
 import ai_operations as ops
 
 
@@ -62,12 +63,38 @@ def check(folder):
             combo.event_generate("<<ComboboxSelected>>")
             wait(root,lambda:len(table.get_children())==1)
             assert table.item(table.get_children()[0],"values")[3]=="失败"
+            panels=[fn(app,main) for fn in (ops_ui.keys,ops_ui.versions,ops_ui.handoffs,ops_ui.artifacts,ops_ui.nodes)]
+            for panel in panels:
+                panel.win.withdraw()
+            wait(root,lambda:not any(p.busy for p in panels))
             assert not errors, errors
             print("Tk approval selection, signed rejection note, legacy history and filter OK")
     finally:
         root.destroy()
 
 
+def desktop(folder):
+    with patch.multiple(main, CONFIG_PATH=folder/"tasks-ui.json", HISTORY_PATH=folder/"history-ui.json",
+                        APP_CONFIG_PATH=folder/"app.json", API_CONFIG_PATH=folder/"api_config.json",
+                        NOTIFICATION_CONFIG_PATH=folder/"notifications.json", LANGUAGE_CONFIG_PATH=folder/"language.json"), \
+            patch.multiple(main.BatchManagerApp, _start_adopt_scan=lambda _:None,
+                           _start_refresh_loop=lambda _:None, _start_schedule_check_loop=lambda _:None,
+                           _raise_window=lambda _:None):
+        app=main.BatchManagerApp(maintenance_cli=True)
+        app.root.withdraw()
+        try:
+            app.root.update_idletasks()
+            assert app.batch_menu.index("end")==4
+            assert app.batch_menu.entrycget(0,"accelerator")=="F6"
+            assert len(app._operations_menu_items)==2
+            app.fleet_button.invoke()
+            assert any(isinstance(w,tk.Toplevel) for w in app.root.winfo_children())
+            print("Main window construction, toolbar, shortcuts and fleet launcher OK")
+        finally:
+            app.root.destroy()
+
+
 if __name__=="__main__":
     with tempfile.TemporaryDirectory() as directory:
         check(Path(directory))
+        desktop(Path(directory))
