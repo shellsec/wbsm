@@ -1,5 +1,7 @@
 # WBSM · 把 Windows 机器安全、省事地接入 AI
 
+[安装 Codex / Claude Code 插件](docs/WBSM_AI_PLUGIN.md) · [申请审批与查询运行回执](docs/WBSM_AI_OPERATIONS.md)
+
 在 Windows 上打开 WBSM，选择 **远程运维 → 启用 → 复制 AI 接入信息**，交给开发机上的 Codex、Claude Code 或支持 SSH/SFTP 的 Cursor 工作流。AI 可以通过 SSH 执行 PowerShell、通过 SFTP 上传部署包或下载日志。远程会话使用专用 Windows 普通账号，文件访问受该账号的目录权限约束。
 
 需要巡检内网页面时，可按需启用浏览器自动化并通过 SFTP 取回截图。需要长期运行的脚本任务，则由 WBSM 提供定时、队列和进程守护，也可通过 HTTP API / MCP 查询或启停。
@@ -170,6 +172,24 @@ python WindowsBatchScriptManager_api_server.py --host 127.0.0.1 --port 8765 --ap
 ```
 
 MCP 提供只读工具 `get_task_logs`（日志查询）和 `get_task_result`（执行记录查询）。[查询方式与限制](docs/MCP_TASK_DIAGNOSTICS.md)
+
+### 从环境预检到查看运行结果
+
+1. **远程体检** 显示当前执行账号、工具文件版本、磁盘可用空间、浏览器和 SSH 服务。PATH 中找到程序只说明文件存在。远程账号的登录、SFTP 和授权目录仍须在实际会话中验证。
+2. **检测运行环境** 对比 API/MCP 脚本与内置文件。正常启动时，WBSM 会备份并更新已知旧版。更新正在运行的标准实例会短暂重启 API，健康检查失败时尝试恢复原脚本和服务。自定义或无法识别的脚本会保留。缺失时首次启动 API 自动释放，维护模式 `-m` 跳过启动同步。
+3. **设置 → AI 操作审批** 可查看入口文件 SHA-256，批准或拒绝时可填备注。审批后入口文件或配置发生变化需要重新申请。已批准的本地文件任务运行期间会锁定入口文件，修改前先停止任务。依赖、远端 HTTP 内容及通过 SSH 直接执行的命令不在此校验范围。
+4. **运行记录** 按任务、来源、状态和日期筛选。选中记录查看日志摘要、审批事件、产物名称和 SHA-256。失败任务可按当前配置重新提交审批。原统计、导出和清理功能在「按任务统计与导出」。旧记录缺少运行编号时只显示已有信息。
+
+启用 API 鉴权并配置自定义 Key 后，可通过以下只读入口恢复上下文。相同 Key 对应相同申请身份。请勿将 Key 写进聊天或审批备注。
+
+| 用途 | HTTP | MCP |
+|---|---|---|
+| 环境预检 | `GET /capabilities` | `get_capabilities` |
+| 筛选记录 | `GET /task-runs?task_id=1&status=failed&limit=20` | `list_task_runs` |
+| 查看某次运行 | `GET /task-runs/{run_id}` | `get_task_run` |
+| 查看审批过程 | `GET /task-operations/{operation_id}` | `get_task_operation` |
+
+记录查询支持 `task_id`、`trigger`、`status`、`since`、`until`（Unix 秒）、`limit`（1–200）和 `offset`。返回桌面历史及当前 Key 的审批记录。详见[审批与运行回执](docs/WBSM_AI_OPERATIONS.md)。
 
 ## 文档
 

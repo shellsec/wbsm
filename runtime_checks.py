@@ -1,0 +1,232 @@
+"""Read-only execution inventory and managed API component upgrades."""
+import getpass
+import hashlib
+from pathlib import Path
+import shutil
+import socket
+import tempfile
+import time
+
+# SHA-256 of LF-normalized, unmodified API scripts from project releases.
+RELEASES = {
+    "e3e2787827509e4dafad676587fb842a67df776bbc5a1b66c892222c66e5105a": "1.3.56",
+    "618af63463d4bec3f04ee2321325c3f60dd273ed7975cbd9ac3a72c8341dbbcc": "1.3.55",
+    "f27908629c9df3d7ccc2edc66efd1939e15420938a29f34e69b340d9050e30b5": "1.3.54",
+    "24f59282d7ada7dac9336acbfdc1c14a86b8b5a47e6839bcdc98bc7cde3b69da": "1.3.53",
+    "42be28fff0e1bc6f4c7be5858e55a37a3509eb4c3fd443dac1eb842126b257b9": "1.3.52",
+    "bcd9ae500f1a20d8960d21f423f8dfa346337e4649fd0b36d7fc5c06039747ff": "1.3.51",
+    "6e4dd8895bef0bed9aaaa1b7d227c0364a7f3f0cc5da9fa0245284c77f8e9676": "1.3.50",
+    "9d622299de072acd4f93971fba4b5c32c3df53f0f5840d387fe888948b1b491f": "1.3.49",
+    "5e4d61f064922088c4177e951008351e04d9215f9be1ba988aef22bfb94d6f58": "1.3.48",
+    "015ef8c64e54dbf5389a8b892932b33ea1b9ed7266f181604d8b0388c9edbcc4": "1.3.47",
+    "49ba2f8b3e28c4fcec3637b2bd7db96a3820ac67080d5483d133f0103ec1058d": "1.3.46",
+    "0069ad43990ac4d47340a23a09b3ef54b06569fbb3e032009679b76971817174": "1.3.45",
+    "cf0b0ffa77e164365de3e0bfeb5e50dfdaae8e952a99a13ebf5efbd5b4cd83ad": "1.3.44",
+    "b267c9ef3eafa84a3a80da3d31020645cf863c8249f0b333d4c66eedb379dadc": "1.3.43",
+    "d17120cb58f14895054c00a1ab50b1d7e22cf8db9a62c15acd154a3d6f212ea5": "1.3.42",
+    "fd0b41f62b4ac49532201321d87c4578f21ac250a737a4c842ea527100511193": "1.3.41",
+    "bce688f00ba957eb17e3fb92d9286aa00b0899add5afab03403270a79521a3cd": "1.3.40",
+    "e8266135158f21c8030ff4741594fd1590b571a8cb0f7b3f103f68c9513d4b73": "1.3.39",
+    "a487d3e5630c3f1f2d66f0cc88b5d9fb4dea974d246ec496834c01accee4b423": "1.3.38",
+    "aa2d4e99ed18c117a54a335c297d62b549583d4475b66b7bbfc53937f0ed90ca": "1.3.37",
+    "41017d3bc1e0fc393b06f8c1e438ce2a13dc7010bce669033d9ae8c426f4d0bc": "1.3.36",
+    "61d3ef11c1970b1062cb6484a93ede311d0b1242dd64ee7503c79dbcca73edf3": "1.3.35",
+    "d403973e45e83c9162cee5fd9db3621f137b4ff2da85fc1c45545d0f73dc0954": "1.3.34",
+    "ad652d98170a661f1bb82fef864757fb15bda5fad90b5e76ad1a1bfe915a1adc": "1.3.33",
+}
+
+
+def digest(data):
+    return hashlib.sha256(data.replace(b"\r\n", b"\n")).hexdigest()
+
+
+def component(target, bundled):
+    if not bundled.is_file():
+        return {"status": "unavailable"}
+    expected = digest(bundled.read_bytes())
+    result = {"bundledSha256": expected}
+    if target.is_symlink():
+        return dict(result, status="custom")
+    if not target.exists():
+        return dict(result, status="missing")
+    current = digest(target.read_bytes())
+    status = "current" if current == expected else "upgrade" if current in RELEASES else "custom"
+    return dict(result, status=status, sha256=current, release=RELEASES.get(current))
+
+
+def replace_bytes(target, data):
+    with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as stream:
+        tmp = Path(stream.name)
+    try:
+        tmp.write_bytes(data)
+        tmp.replace(target)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def synchronize(target, bundled, restore, *, running, stop, launch, healthy):
+    """Caller holds the instance upgrade lock. Never auto-replace an unknown script."""
+    before = component(target, bundled)
+    if before["status"] != "upgrade":
+        return before
+    original = target.read_bytes()
+    backup = None
+    process = None
+    stopped = False
+    try:
+        compile(bundled.read_bytes(), str(target), "exec")
+        if running:
+            stop()
+            stopped = True
+        if target.read_bytes() != original or component(target, bundled) != before:
+            raise RuntimeError("API script changed during update")
+        backup = restore(bundled.parent, target)
+        if not backup or backup.read_bytes() != original or component(target, bundled)["status"] != "current":
+            raise RuntimeError("API backup or update verification failed")
+        if running:
+            process = launch()
+            if not process or not healthy(process):
+                raise RuntimeError("New API failed health check")
+        return {"status": "updated", "backup": backup.name, "process": process}
+    except Exception as error:
+        if process and process.poll() is None:
+            process.terminate()
+            process.wait(timeout=5)
+        if backup and target.read_bytes() == bundled.read_bytes():
+            replace_bytes(target, backup.read_bytes())
+        if stopped and target.read_bytes() == original:
+            previous = launch()
+            if not previous or not healthy(previous):
+                raise RuntimeError("Check API process after rollback") from error
+        raise
+
+
+def windows_file_version(path):
+    """Read PE metadata without executing anything resolved from PATH."""
+    import ctypes
+    if not path or not hasattr(ctypes, "windll"):
+        return None
+    api = ctypes.windll.version
+    size = api.GetFileVersionInfoSizeW(str(path), None)
+    if not 0 < size < 4_194_304:
+        return None
+    data = ctypes.create_string_buffer(size)
+    result = ctypes.POINTER(ctypes.c_uint32)()
+    length = ctypes.c_uint()
+    if (api.GetFileVersionInfoW(str(path), 0, size, data)
+            and api.VerQueryValueW(data, "\\", ctypes.byref(result), ctypes.byref(length))
+            and length.value >= 16 and result[0] == 0xFEEF04BD):
+        return ".".join(str(x) for x in (result[2] >> 16, result[2] & 65535, result[3] >> 16, result[3] & 65535))
+    return None
+
+
+def inventory(core):
+    root = core.CONFIG_PATH.parent
+    runtime = Path(getattr(core.sys, "_MEIPASS", root))
+    tools = {}
+    for name in ("python", "pwsh", "powershell", "node", "git", "docker", "ssh", "sftp", "tailscale"):
+        file = shutil.which(name)
+        tools[name] = {"status": "detected" if file else "not-on-path", "version": windows_file_version(file)}
+    info = {"host": socket.gethostname(), "instance": root.name, "checkedAt": time.time(),
+            "executionAccount": getpass.getuser(), "tools": tools, "freeBytes": shutil.disk_usage(root).free,
+            "apiScript": component(root / core.API_SERVER_SCRIPT_NAME, runtime / core.API_SERVER_SCRIPT_NAME),
+            "ssh": {"status": "unknown"}, "browser": {"status": "unknown"}}
+    info["wbsmVersion"] = core.__version__
+    if core.sys.platform == "win32":
+        import remote_access
+        import browser_runtime
+        info["browsers"] = [{"name": file.name, "version": windows_file_version(file)}
+                            for file in browser_runtime.system_browsers()]
+        if core.HAS_PSUTIL:
+            info["executionAccount"] = core.psutil.Process().username()
+        connection = remote_access._load_connection_info() or {}
+        account = connection.get("account")
+        ssh = {"account": account, "ports": connection.get("ports", []),
+               "configuredDirectories": connection.get("directories", []),
+               "loginVerified": None, "sftpVerified": None, "effectivePermissions": "unverified"}
+        try:
+            ssh["service"] = core.psutil.win_service_get("sshd").status()
+        except Exception:
+            ssh["service"] = "unknown"
+        ssh["enabled"] = connection.get("enabled") is True
+        info["ssh"] = ssh
+        if account:
+            try:
+                handoff = remote_access._browser_handoff(account)
+                info["browser"] = {k: handoff[k] for k in ("status", "playwrightVersion") if k in handoff}
+            except (ValueError, OSError, KeyError):
+                pass
+    return info
+
+
+def describe(info, tr):
+    ssh = info["ssh"]
+    versions = [name + " " + (tool["version"] or "") for name, tool in info["tools"].items() if tool["status"] == "detected"]
+    missing = [name for name, tool in info["tools"].items() if tool["status"] != "detected"]
+    return "\n".join([
+        f'{info["host"]} · WBSM {info["wbsmVersion"]} · {info["instance"]}',
+        tr("执行账号", "Execution account") + f'  {info["executionAccount"]}    {info["freeBytes"] / 2**30:.1f} GiB ' + tr("可用", "free"),
+        tr("已发现", "Detected") + "  " + ", ".join(versions),
+        tr("PATH 未发现", "Not in PATH") + "  " + (", ".join(missing) or "—"),
+        f'SSH  {ssh.get("account") or "—"} · {ssh.get("service", "unknown")}    Playwright  {info["browser"]["status"]}',
+        tr("SSH 登录、SFTP 及远程账号实际权限需要单独验证。", "Verify SSH, SFTP and remote account permissions separately."),
+    ])
+
+
+def check_started(core, process, port):
+    import http.client
+    import json
+    deadline = time.monotonic() + 12
+    while process.poll() is None and time.monotonic() < deadline:
+        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=1)
+        try:
+            connection.request("GET", "/health")
+            response = connection.getresponse()
+            if response.status == 200 and json.loads(response.read(8192)).get("status") == "ok":
+                owned = {process.pid, *core.get_process_tree_pids(process.pid)}
+                if any(c.pid in owned and c.laddr.port == port and c.status == "LISTEN"
+                       for c in core.psutil.net_connections(kind="tcp")):
+                    return True
+        except (OSError, ValueError, http.client.HTTPException, core.psutil.Error):
+            pass
+        finally:
+            connection.close()
+        time.sleep(.25)
+    return False
+
+
+def update_api(core, owner, scope):
+    import sqlite3
+    from contextlib import closing
+    root = core.CONFIG_PATH.parent
+    target = root / core.API_SERVER_SCRIPT_NAME
+    bundle = Path(getattr(core.sys, "_MEIPASS", root)) / target.name
+    if component(target, bundle)["status"] != "upgrade":
+        return component(target, bundle)
+    with closing(sqlite3.connect(root / "api-sync.sqlite3", timeout=1)) as lock:
+        lock.execute("BEGIN IMMEDIATE")
+        pids = core.find_api_server_pids(owner)
+        if not core.HAS_PSUTIL or len(pids) > 1:
+            raise RuntimeError("Cannot identify a single API instance")
+        settings = core.read_api_server_launch_settings(str(target))
+        if pids:
+            cmd = core.psutil.Process(pids[0]).cmdline()
+            if (cmd[-3:] != ["--docs", "--host", core.API_BIND_HOSTS.get(scope)]
+                    and cmd[-4:] != ["--docs", "--host", core.API_BIND_HOSTS.get(scope), "--no-auth"]):
+                raise RuntimeError("Custom launch settings. Stop this API before syncing.")
+            if ("--no-auth" in cmd) == settings["auth_enabled"]:
+                raise RuntimeError("Authentication settings changed. Stop the API before syncing.")
+            if scope == "network" and (not settings["auth_enabled"] or len(settings["api_key"]) < 16
+                                       or settings["api_key"] == "change-me-in-production"):
+                raise RuntimeError("Check network API credentials before syncing.")
+
+        def stop():
+            if core.find_api_server_pids(owner) != pids:
+                raise RuntimeError("API process changed during update")
+            core.stop_api_server_processes(owner)
+            if core.find_api_server_pids(owner):
+                raise RuntimeError("Could not stop the API")
+
+        return synchronize(target, bundle, core.restore_bundled_api_server_script, running=bool(pids),
+                           stop=stop, launch=lambda: core.start_api_server(scope),
+                           healthy=lambda process: check_started(core, process, settings["port"]))

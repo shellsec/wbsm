@@ -8,6 +8,11 @@ __pycache__/
 build/
 develop-eggs/
 dist/
+/api-sync.sqlite3*
+/task-launch-locks/
+/ai_operations.sqlite3*
+/ai_operations.audit-key.sqlite3*
+/run-artifacts/
 downloads/
 eggs/
 .eggs/

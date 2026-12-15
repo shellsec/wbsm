@@ -1808,7 +1808,7 @@ def read_task_diagnostics(items, identifier, *, lines=100, result_only=False):
     if result_only:
         records = load_history().get(item['id'], [])
         record = records[-1] if isinstance(records, list) and records and isinstance(records[-1], dict) else None
-        fields = ('start_time', 'stop_time', 'duration', 'exit_code', 'status', 'trigger')
+        fields = ('run_id', 'start_time', 'stop_time', 'duration', 'exit_code', 'status', 'trigger')
         result.update(record={key: record.get(key) for key in fields} if record else None,
                       note='Latest recorded run only; missing records or exit codes do not imply success. A running record may be stale after an unclean shutdown.')
         return result
@@ -1851,8 +1851,46 @@ def read_saved_log_tail(path, lines):
     return '\n'.join(decoded[-lines:]), clipped or len(decoded) > lines
 
 
+def read_execution_receipt(run_id, *, actor=None):
+    if not re.fullmatch(r"[a-f0-9]{32}", run_id):
+        raise ValueError("Invalid run ID.")
+    from ai_operations import read_operation
+
+    database = CONFIG_PATH.parent / "ai_operations.sqlite3"
+    recover_ai_operations(database)
+    receipt = read_operation(database, actor=actor, run_id=run_id)
+    if receipt:
+        result = receipt["result"]
+        started = result.get("startedAt")
+        stopped = result.get("finishedAt")
+        status = {"executing": "running", "succeeded": "success", "failed": "failed",
+                  "interrupted": "interrupted"}[receipt["status"]]
+        context = build_ai_diagnostic_context({
+            "id": result["taskId"], "name": result.get("taskName", ""), "script_type": result.get("taskType"),
+        }, {
+            "run_id": run_id, "start_time": started, "stop_time": stopped,
+            "duration": stopped - started if stopped is not None and started is not None else None,
+            "exit_code": result.get("exitCode"), "status": status, "trigger": "ai-approval",
+            "log_file": result.get("logFile"),
+        })
+        context["operationId"] = receipt["operationId"]
+        context["artifacts"] = result.get("artifacts", [])
+        if result.get("artifactError"):
+            context["artifactError"] = result["artifactError"]
+        if result.get("artifactsTruncated"):
+            context["artifactsTruncated"] = True
+        return context
+    for item_id, records in load_history().items():
+        for record in records:
+            if isinstance(record, dict) and record.get("run_id") == run_id:
+                return build_ai_diagnostic_context({
+                    "id": item_id, "name": record.get("task_name", ""), "script_type": record.get("task_type"),
+                }, record)
+    raise LookupError("Run not found.")
+
+
 def build_ai_diagnostic_context(item, record):
-    fields = ("start_time", "stop_time", "duration", "exit_code", "status", "trigger")
+    fields = ("run_id", "start_time", "stop_time", "duration", "exit_code", "status", "trigger")
     context = {
         "host": socket.gethostname(),
         "instance": Path(get_app_path()).parent.name,
@@ -6065,6 +6103,9 @@ class BatchManagerApp(TaskFeatureMixin):
         self._schedule_pause_menu_index = int(self._settings_menu.index("end"))
         self._settings_menu.add_command(label=self._maintenance_menu_label(), command=self._on_maintenance_action)
         self._maintenance_menu_index = int(self._settings_menu.index("end"))
+        self._settings_menu.add_command(
+            label=self._task_text("AI 操作审批", "AI operation approvals"), command=self._show_ai_operations,
+        )
         self._settings_menu.add_separator()
         self._settings_menu.add_command(label=self._lang.get("menu_restore_bak", "从上次备份恢复配置"), command=self._on_restore_config_bak)
         self._settings_menu.add_command(label=self._lang.get("menu_global_hotkeys", "快捷键说明"), command=self._on_show_hotkeys)
@@ -6264,7 +6305,7 @@ class BatchManagerApp(TaskFeatureMixin):
         self.btn_import = ttk.Button(row3, text=self._lang["btn_import"], command=self._on_import_config)
         self.btn_import.pack(side=tk.LEFT, padx=2)
         ttk.Separator(row3, orient=tk.VERTICAL).pack(side=tk.LEFT, fill=tk.Y, padx=4)
-        self.btn_history = ttk.Button(row3, text=self._lang["btn_history"], command=self._on_show_history)
+        self.btn_history = ttk.Button(row3, text=self._task_text("运行记录", "Run history"), command=self._on_show_history)
         self.btn_history.pack(side=tk.LEFT, padx=2)
         self.btn_schedule_overview = ttk.Button(row3, text=self._lang.get("btn_schedule_overview", "定时总览"), command=self._on_schedule_overview)
         self.btn_schedule_overview.pack(side=tk.LEFT, padx=2)
@@ -6815,7 +6856,7 @@ class BatchManagerApp(TaskFeatureMixin):
         self.btn_visit.config(text=self._lang["btn_visit"])
         self.btn_export.config(text=self._lang["btn_export"])
         self.btn_import.config(text=self._lang["btn_import"])
-        self.btn_history.config(text=self._lang["btn_history"])
+        self.btn_history.config(text=self._task_text("运行记录", "Run history"))
         if getattr(self, "btn_schedule_overview", None):
             self.btn_schedule_overview.config(text=self._lang.get("btn_schedule_overview", "定时总览"))
         self.btn_batch_edit.config(text=self._lang["btn_batch_edit"])
@@ -6984,7 +7025,13 @@ class BatchManagerApp(TaskFeatureMixin):
         """记录脚本启动时间。trigger: 'manual' 或 'schedule'。"""
         if item_id not in self._execution_history:
             self._execution_history[item_id] = []
+        from uuid import uuid4
+
+        item = next((task for task in self.items if task.get("id") == item_id), {})
         self._execution_history[item_id].append({
+            "run_id": uuid4().hex,
+            "task_name": item.get("name", ""),
+            "task_type": item.get("script_type"),
             "start_time": time.time(),
             "stop_time": None,
             "duration": None,
@@ -7988,7 +8035,7 @@ class BatchManagerApp(TaskFeatureMixin):
         return list(self._api_status_cached_pids)
 
     def _update_api_status_label(self, force_scan: bool = False):
-        if not getattr(self, "label_api_status", None):
+        if getattr(self, "_sync_busy", False) or not getattr(self, "label_api_status", None):
             return
         api_ok = self._api_script_available()
         if getattr(self, "btn_start_api", None):
@@ -8035,7 +8082,53 @@ class BatchManagerApp(TaskFeatureMixin):
             self._set_api_call_status_hint(call)
         self._update_api_status_label(force_scan=True)
 
+    def _sync_api_component(self, then=None):
+        from runtime_checks import update_api
+        if getattr(self, "_sync_busy", False):
+            return
+        self._sync_busy = True
+        scope = self._api_config.get("access_scope", "local")
+        owner = self._api_server_popen
+        results = queue.Queue()
+        buttons = (self.btn_start_api, self.btn_stop_api, self.btn_restart_api, self.btn_check_api_env)
+        for button in buttons:
+            button.state(["disabled"])
+
+        def work():
+            try:
+                results.put(update_api(sys.modules[__name__], owner, scope))
+            except Exception as exc:
+                results.put(exc)
+
+        def finish():
+            try:
+                result = results.get_nowait()
+            except queue.Empty:
+                self.root.after(120, finish)
+                return
+            self._sync_busy = False
+            for button in buttons:
+                button.state(["!disabled"])
+            if isinstance(result, Exception):
+                self._update_api_status_label(force_scan=True)
+                messagebox.showwarning("API / MCP", self._task_text("同步失败，请检查 API 状态。", "Sync failed. Check API status.") + "\n" + str(result), parent=self.root)
+                return
+            if result.get("process"):
+                self._apply_api_start_result(result["process"], set_status=False)
+            if result["status"] == "updated":
+                self.status_var.set(self._task_text("API 已更新，备份 ", "API updated. Backup ") + result["backup"])
+            if result["status"] == "custom":
+                self.status_var.set(self._task_text("已保留自定义 API 脚本，请在检测运行环境中核对版本。", "Custom API script preserved. Check its version in environment diagnostics."))
+            if then:
+                then()
+
+        threading.Thread(target=work, daemon=True).start()
+        self.root.after(120, finish)
+
     def _do_launch_api_on_start(self):
+        self._sync_api_component(self._launch_api_after_sync)
+
+    def _launch_api_after_sync(self):
         """启动本工具时自动启动 API（若已勾选且未在运行）。"""
         if not self._api_config.get("launch_on_app_start"):
             return
@@ -8092,6 +8185,23 @@ class BatchManagerApp(TaskFeatureMixin):
                 offer_download(f"{message}\n{executable}\n{error}")
                 return
             message = f"Python {info['version']}\n{info['executable']}"
+            from runtime_checks import component
+            target = CONFIG_PATH.parent / API_SERVER_SCRIPT_NAME
+            source = Path(getattr(sys, "_MEIPASS", target.parent)) / target.name
+            try:
+                state = component(target, source)
+            except OSError as exc:
+                messagebox.showerror(title, str(exc), parent=self.root)
+                return
+            labels = {"current": ("与内置版本一致", "Matches bundle"), "custom": ("自定义或未知版本，保留原文件", "Custom or unknown, preserved"),
+                      "upgrade": ("有可用更新", "Update available"), "missing": ("启动时释放", "Installed on start"),
+                      "unavailable": ("未内置", "No bundle")}
+            message += "\nAPI / MCP  " + self._task_text(*labels[state["status"]])
+            message += "\n" + str(state.get("release") or state.get("sha256", "")[:12]) + "  →  " + state.get("bundledSha256", "")[:12]
+            if state["status"] == "upgrade" and not info["missing"]:
+                if messagebox.askyesno(title, message + "\n" + self._task_text("立即备份并更新？运行中的 API 将重启。", "Back up and update? A running API will restart."), parent=self.root):
+                    self._sync_api_component()
+                return
             api_path = get_api_server_script_path()
             if not api_path:
                 message += "\n\n" + ("缺少 API 服务脚本。" if chinese else "API server script is missing.")
@@ -8111,6 +8221,9 @@ class BatchManagerApp(TaskFeatureMixin):
         self.root.after(100, show_result)
 
     def _on_restore_bundled_api_script(self):
+        if getattr(self, "_sync_busy", False):
+            messagebox.showinfo("API / MCP", self._task_text("正在同步，请稍后重试。", "Sync in progress. Try again later."), parent=self.root)
+            return
         title = self._task_text("恢复内置 MCP/API 脚本", "Restore bundled MCP/API script")
         bundle = getattr(sys, "_MEIPASS", None)
         if not bundle:
@@ -10846,8 +10959,9 @@ class BatchManagerApp(TaskFeatureMixin):
 
         def worker():
             try:
-                report = _collect_host_diagnostics(items)
-                results.put(json.dumps(report, ensure_ascii=False, indent=2))
+                from runtime_checks import inventory
+                report = {"capabilities": inventory(sys.modules[__name__]), **_collect_host_diagnostics(items)}
+                results.put((report["capabilities"], json.dumps(report, ensure_ascii=False, indent=2)))
             except Exception as exc:
                 results.put(exc)
 
@@ -10865,7 +10979,10 @@ class BatchManagerApp(TaskFeatureMixin):
             dialog = tk.Toplevel(self.root)
             dialog.title(title)
             dialog.transient(self.root)
-            body = tk.Text(dialog, width=88, height=26, wrap="word")
+            from runtime_checks import describe
+            info, result = result
+            ttk.Label(dialog, text=describe(info, self._task_text), wraplength=670, justify="left").pack(anchor="w", padx=8, pady=6)
+            body = tk.Text(dialog, width=88, height=22, wrap="word")
             body.pack(fill="both", expand=True, padx=8, pady=8)
             body.insert("1.0", result)
             body.configure(state="disabled")
@@ -11043,9 +11160,227 @@ class BatchManagerApp(TaskFeatureMixin):
             pass
         self.status_var.set("已加入: " + name + (" (接管运行中)" if adopt_pid else ""))
 
+    def _show_ai_operations(self, initial=None):
+        import getpass
+        import sqlite3
+        from ai_operations import OperationConflict, list_reviewable_operations, read_operation, transition_operation
+
+        database = CONFIG_PATH.parent / "ai_operations.sqlite3"
+        window = tk.Toplevel(self.root)
+        window.title(self._task_text("AI 操作审批", "AI operation approvals"))
+        window.geometry("800x570")
+        ttk.Label(window, text=self._task_text(
+            "核对任务、操作和有效期，再批准或拒绝。批准后会尝试执行。",
+            "Review the task, action and deadline. Approval attempts execution.",
+        )).pack(anchor="w", padx=8, pady=(8, 0))
+        actions = {
+            "start": self._task_text("启动", "Start"), "stop": self._task_text("停止", "Stop"),
+            "restart": self._task_text("重启", "Restart"),
+        }
+        states = {
+            "reserved": self._task_text("登记中", "Reserved"),
+            "pending_approval": self._task_text("待审批", "Pending approval"),
+            "approved": self._task_text("已批准", "Approved"),
+            "rejected": self._task_text("已拒绝", "Rejected"),
+            "invalidated": self._task_text("需重新申请", "Resubmit required"),
+            "expired": self._task_text("已过期", "Expired"),
+            "executing": self._task_text("执行中", "Executing"),
+            "succeeded": self._task_text("成功", "Succeeded"),
+            "failed": self._task_text("失败", "Failed"),
+            "interrupted": self._task_text("已中断", "Interrupted"),
+        }
+        table = ttk.Treeview(window, columns=("action", "target", "state"), show="headings", height=9, selectmode="browse")
+        for column, label in (("action", "操作 / Action"), ("target", "任务 ID / Task ID"), ("state", "状态 / Status")):
+            table.heading(column, text=label)
+        table.pack(fill="both", expand=True, padx=8, pady=8)
+        detail = tk.Text(window, height=9, wrap="word", state="disabled")
+        detail.pack(fill="both", expand=True, padx=8)
+        controls = ttk.Frame(window)
+        controls.pack(fill="x", padx=8, pady=8)
+
+        note = tk.StringVar(window)
+        note_row = ttk.Frame(window)
+        note_row.pack(fill="x", padx=8, pady=4)
+        ttk.Label(note_row, text=self._task_text("审批备注（可选，勿填密钥）", "Review note (optional, no secrets)")).pack(side="left")
+        ttk.Entry(note_row, textvariable=note).pack(side="left", expand=True, fill="x")
+
+        def operation_summary(receipt):
+            target = next((entry for entry in self.items if str(entry["id"]) == receipt["target"]), None)
+            task_name = (target or {}).get("name") or self._task_text("任务不可用", "Task unavailable")
+            deadline = next((event.get("expires_at") for event in receipt["events"] if event["event"] == "request_approval"), None)
+            created = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(receipt["created_at"]))
+            actor = receipt["actor"]
+            if actor.startswith("api:"):
+                actor = self._task_text("API / MCP 凭据", "API / MCP credential") + " · " + actor[4:12]
+            lines = [
+                f'{actions.get(receipt["action"], receipt["action"])} · #{receipt["target"]} {task_name}',
+                self._task_text("任务路径  ", "Task path  ") + str((target or {}).get("path", "—")),
+                self._task_text("状态  ", "Status  ") + states.get(receipt["status"], receipt["status"]),
+                self._task_text("申请来源  ", "Requested by  ") + actor,
+                self._task_text("申请时间  ", "Requested at  ") + created,
+                self._task_text("操作编号  ", "Operation ID  ") + receipt["operationId"],
+            ]
+            if receipt.get("entrySha256"):
+                lines.append("SHA-256  " + receipt["entrySha256"])
+            if deadline is not None:
+                lines.append(self._task_text("审批有效至  ", "Approval expires  ") + time.strftime(
+                    "%Y-%m-%d %H:%M:%S", time.localtime(deadline),
+                ))
+            result = receipt.get("result", {})
+            if result.get("runId"):
+                lines.append(self._task_text("运行编号  ", "Run ID  ") + result["runId"])
+            if result.get("exitCode") is not None:
+                lines.append(self._task_text("退出码  ", "Exit code  ") + str(result["exitCode"]))
+            if result.get("logFile"):
+                lines.append(self._task_text("日志文件  ", "Log file  ") + result["logFile"])
+            for file in result.get("artifacts", []):
+                lines.append(self._task_text("产物  ", "Artifact  ") + f'{file["name"]} ({file["size"]} B)')
+            if result.get("artifactError"):
+                lines.append(result["artifactError"])
+            if result.get("error"):
+                lines.append(str(result["error"]))
+            if receipt["events"]:
+                lines.append(self._task_text("\n操作记录", "\nOperation timeline"))
+                for event in receipt["events"]:
+                    timestamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(event["recorded_at"]))
+                    event_actor = event["actor"]
+                    if event.get("note") and event["event"] != "request_approval":
+                        lines.append(event["note"])
+                    if event_actor.startswith("api:"):
+                        event_actor = "API / MCP · " + event_actor[4:12]
+                    lines.append(f'{timestamp}  {event["event"]}  {event_actor}')
+            return "\n".join(lines)
+
+        def display(event=None):
+            if event:
+                note.set("")
+            selection = table.selection()
+            detail.configure(state="normal")
+            detail.delete("1.0", "end")
+            state = None
+            if selection:
+                try:
+                    receipt = read_operation(database, selection[0])
+                    if receipt:
+                        detail.insert("end", operation_summary(receipt))
+                        state = receipt["status"]
+                except (OSError, sqlite3.Error, OperationConflict) as exc:
+                    detail.insert("end", str(exc))
+            detail.configure(state="disabled")
+            for button in (approve_button, reject_button):
+                button.configure(state="normal" if state == "pending_approval" else "disabled")
+            execute_button.configure(state="normal" if state == "approved" else "disabled")
+
+        def refresh(selected=None):
+            recover_ai_operations(database)
+            table.delete(*table.get_children())
+            for receipt in list_reviewable_operations(database):
+                table.insert("", "end", iid=receipt["operationId"],
+                             values=(actions.get(receipt["action"], receipt["action"]), receipt["target"],
+                                     states.get(receipt["status"], receipt["status"])))
+            if selected and not table.exists(selected):
+                older = read_operation(database, selected)
+                if older:
+                    table.insert("", 0, iid=selected, values=(actions.get(older["action"], older["action"]),
+                                 older["target"], states.get(older["status"], older["status"])))
+            if selected and table.exists(selected):
+                table.selection_set(selected)
+                table.see(selected)
+            display()
+
+        def decide(event):
+            selection = table.selection()
+            if not selection:
+                return
+            operation_id = selection[0]
+            try:
+                receipt = read_operation(database, operation_id)
+                if not receipt or receipt["status"] != "pending_approval":
+                    refresh(operation_id)
+                    return
+                item = next((row for row in load_cli_task_items() if str(row["id"]) == receipt["target"]), None)
+                if event == "approve":
+                    if not item:
+                        raise OperationConflict("Task is no longer available.")
+                    prompt = f'{receipt["action"]} · #{receipt["target"]} · {item["name"]}\n{item.get("path", "")}'
+                    if receipt.get("entrySha256"):
+                        prompt += "\nSHA-256  " + receipt["entrySha256"]
+                    if not messagebox.askyesno(window.title(), prompt, parent=window, default=messagebox.NO):
+                        return
+                    item = next((row for row in load_cli_task_items() if str(row["id"]) == receipt["target"]), None)
+                    if not item:
+                        raise OperationConflict("Task is no longer available.")
+                status = transition_operation(database, operation_id, actor="desktop:" + getpass.getuser(),
+                                              event=event, parameters=item if event == "approve" else None,
+                                              note=note.get().strip()[:500])
+                note.set("")
+                if status == "approved":
+                    execute_selected()
+                refresh(operation_id)
+            except (OSError, sqlite3.Error, OperationConflict) as exc:
+                messagebox.showerror(window.title(), str(exc), parent=window)
+
+        def execute_selected():
+            selection = table.selection()
+            if not selection:
+                return
+            operation_id = selection[0]
+            try:
+                receipt = read_operation(database, operation_id)
+                if not receipt or receipt["status"] != "approved":
+                    refresh(operation_id)
+                    return
+                item = next((entry for entry in self.items if str(entry["id"]) == receipt["target"]), None)
+                if item and item.get("_queued"):
+                    messagebox.showinfo(window.title(), self._task_text(
+                        "任务已在桌面队列中。请等待队列处理后再执行批准的操作。",
+                        "This task is in the desktop queue. Run the approved operation after the queue processes it.",
+                    ), parent=window)
+                    return
+                executable = get_app_path()
+                command = [executable] if getattr(sys, "frozen", False) else [sys.executable, executable]
+                launch_child_process(
+                    [*command, "--execute-approved-task-operation", operation_id],
+                    cwd=str(CONFIG_PATH.parent), stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+                def monitor(attempt=0):
+                    if table.selection() != (operation_id,):
+                        return
+                    refresh(operation_id)
+                    current = read_operation(database, operation_id)
+                    if current and current["status"] in {"approved", "executing"} and attempt < 8:
+                        window.after(1200, lambda: monitor(attempt + 1))
+                window.after(750, monitor)
+            except (OSError, sqlite3.Error, OperationConflict) as exc:
+                messagebox.showerror(window.title(), str(exc), parent=window)
+
+        enforce = tk.BooleanVar(window, value=load_api_config().get("require_task_approval") is True)
+
+        def save_policy():
+            config = load_api_config()
+            previous = config.get("require_task_approval") is True
+            config["require_task_approval"] = enforce.get()
+            if not save_api_config(config):
+                enforce.set(previous)
+                messagebox.showerror(window.title(), self._task_text("无法保存审批设置。", "Could not save approval policy."), parent=window)
+
+        ttk.Checkbutton(controls, text="远程变更须审批 / Require approval for remote changes",
+                        variable=enforce, command=save_policy).pack(side="right")
+
+        approve_button = ttk.Button(controls, text="批准 / Approve", command=lambda: decide("approve"))
+        reject_button = ttk.Button(controls, text="拒绝 / Reject", command=lambda: decide("reject"))
+        execute_button = ttk.Button(controls, text="执行已批准 / Execute approved", command=execute_selected)
+        for button in (approve_button, reject_button, execute_button, ttk.Button(controls, text="刷新 / Refresh", command=refresh)):
+            button.pack(side="left", padx=(0, 6))
+        table.bind("<<TreeviewSelect>>", display)
+        refresh(initial)
+
     def _on_show_history(self):
         """显示执行历史记录窗口。"""
-        HistoryDialog(self.root, self)
+        from run_center import show
+        show(self, sys.modules[__name__], lambda: HistoryDialog(self.root, self))
 
     def _on_batch_edit(self):
         """批量编辑选中项。"""
@@ -11877,23 +12212,139 @@ def _collect_host_diagnostics(items):
     return collect(task_statuses, ports=ports)
 
 
+def load_cli_task_items():
+    raw = load_config()
+    out = []
+    for i, r in enumerate(migrate_items(raw)):
+        path = r.get("path", "")
+        stype = r.get("script_type") or ("python" if r.get("is_python") else (get_script_type(path) or "batch"))
+        interp = r.get("interpreter") or r.get("python_exe") or ""
+        item = config_item_to_save(r)
+        item.update(id=r["id"], name=r.get("name", "未命名"), script_type=stype,
+                    interpreter=interp, is_python=stype == "python",
+                    python_exe=interp if stype == "python" else "")
+        out.append(item)
+    return out
+
+
+def recover_ai_operations(database):
+    if not HAS_PSUTIL:
+        return 0
+    from ai_operations import recover_interrupted_operations
+
+    def worker_is_running(pid, created_at):
+        try:
+            worker = psutil.Process(pid)
+            return worker.create_time() == created_at and worker.is_running()
+        except psutil.NoSuchProcess:
+            return False
+        except psutil.Error:
+            return None
+
+    return recover_interrupted_operations(database, worker_is_running)
+
+
+def scan_task_operation_pids():
+    paths = {}
+    for entry in scan_running_script_processes() + scan_running_exe_processes():
+        path = os.path.normcase(os.path.abspath(entry["script_path"]))
+        paths.setdefault(path, set()).add(entry["pid"])
+    return paths
+
+
+def execute_approved_task_operation(database, operation_id, item, current_pids, log_path):
+    """Execute one approved operation against the task configuration that was reviewed."""
+    from ai_operations import (reviewed_entry, collect_run_artifacts, create_artifact_directory, read_operation,
+                               record_running_operation, transition_operation)
+    from contextlib import ExitStack
+    from ai_operations import task_launch_guard
+    from uuid import uuid4
+
+    receipt = read_operation(database, operation_id)
+    if not receipt or receipt["target"] != str(item["id"]):
+        return
+    actor = receipt["actor"]
+    with ExitStack() as files, ExitStack() as guard:
+        if not guard.enter_context(task_launch_guard(Path(database).parent, item["id"])):
+            return
+        recover_ai_operations(database)
+        if receipt["action"] in {"start", "restart"} and not _is_http_task_item(item):
+            files.enter_context(reviewed_entry(resolve_script_file_path(item)))
+        worker = psutil.Process()
+        if transition_operation(database, operation_id, actor=actor, event="claim", parameters=item,
+                                worker=(worker.pid, worker.create_time())) != "executing":
+            return
+        result = {"taskId": item["id"], "taskName": item.get("name", ""), "taskType": item.get("script_type")}
+        status = "fail"
+        try:
+            path = os.path.normcase(os.path.abspath(resolve_script_file_path(item)))
+            pids = current_pids().get(path, set())
+            if len(pids) > 1:
+                result["error"] = "Multiple processes match the reviewed task path."
+                return
+            pid = next(iter(pids), None)
+            action = receipt["action"]
+            if action in {"stop", "restart"} and pid:
+                previous = psutil.Process(pid)
+                if pid not in current_pids().get(path, set()) or not previous.is_running():
+                    result["error"] = "The matching process changed while checking the task."
+                    return
+                targets = [*reversed(previous.children(recursive=True)), previous]
+                for process in targets:
+                    try:
+                        process.kill()
+                    except psutil.NoSuchProcess:
+                        continue
+                _, still_running = psutil.wait_procs(targets, timeout=3)
+                if still_running:
+                    result["error"] = "The previous process could not be confirmed stopped."
+                    return
+            if action == "stop" or (action == "start" and pid):
+                result["outcome"] = "stopped" if action == "stop" and pid else "already_stopped" if not pid else "already_running"
+                status = "succeed"
+                return
+            file = log_path(item)
+            run_id = uuid4().hex
+            artifacts = create_artifact_directory(Path(database).parent, run_id)
+            environment = "\n".join((environment_vars(item) or "", f"WBSM_RUN_ID={run_id}",
+                                     f"WBSM_ARTIFACT_DIR={artifacts.resolve()}"))
+            process = start_script(
+                item["path"] if _is_http_task_item(item) else resolve_script_file_path(item),
+                effective_work_dir(item), item.get("script_type", "batch"),
+                item.get("interpreter") or None, log_path=file, extra_args=item.get("args") or None,
+                env_vars=environment, http_method=item.get("http_method"),
+                http_headers=item.get("http_headers"), hide_console=item.get("hide_console", False),
+            )
+            if process is None:
+                result["error"] = "Task could not be started."
+                return
+            result.update(runId=run_id, pid=process.pid, logFile=Path(file).name if file else None, startedAt=time.time())
+            try:
+                result["processCreatedAt"] = psutil.Process(process.pid).create_time()
+            except psutil.Error:
+                pass
+            record_running_operation(database, operation_id, result)
+            guard.close()
+            exit_code = process.wait()
+            result.update(exitCode=exit_code, finishedAt=time.time())
+            try:
+                entries = collect_run_artifacts(artifacts)
+                result["artifacts"] = entries[:100]
+                if len(entries) > 100:
+                    result["artifactsTruncated"] = True
+            except (OSError, ValueError):
+                result["artifactError"] = "Could not list this run's artifacts."
+            if exit_code in parse_codes(item.get("success_exit_codes", [0])):
+                status = "succeed"
+        except (OSError, ValueError, psutil.Error):
+            result["error"] = "Task execution could not be completed."
+        finally:
+            transition_operation(database, operation_id, actor=actor, event=status, result=result)
+
+
 def cli_main(argv=None) -> int:
     """CLI 入口：见 WindowsBatchScriptManager_api_server 或 命令行 --list --start 等。
     argv 为参数列表（不含程序名）；None 时用 sys.argv。供 API 进程内调用。"""
-    def _items():
-        raw = load_config()
-        out = []
-        for i, r in enumerate(migrate_items(raw)):
-            path = r.get("path", "")
-            stype = r.get("script_type") or ("python" if r.get("is_python") else (get_script_type(path) or "batch"))
-            interp = r.get("interpreter") or r.get("python_exe") or ""
-            item = config_item_to_save(r)
-            item.update(id=r["id"], name=r.get("name", "未命名"), script_type=stype,
-                        interpreter=interp, is_python=stype == "python",
-                        python_exe=interp if stype == "python" else "")
-            out.append(item)
-        return out
-
     def _running_map(force=False):
         now = time.time()
         cache = getattr(cli_main, "_run_map", None)
@@ -11938,7 +12389,7 @@ def cli_main(argv=None) -> int:
         log_dir = CONFIG_PATH.parent / "logs"
         log_dir.mkdir(parents=True, exist_ok=True)
         base = "".join(c if c.isalnum() or c in "._-" else "_" for c in (it.get("name") or "out"))[:50]
-        return str(log_dir / f"{base}_{int(time.time())}.log")
+        return str(log_dir / f"{base}_{time.time_ns()}.log")
 
     def _to_save(items):
         return [config_item_to_save(it) for it in items]
@@ -11951,6 +12402,11 @@ def cli_main(argv=None) -> int:
     ap.add_argument("--status", metavar="ID", nargs="?", const="")
     ap.add_argument("--task-log", metavar="ID")
     ap.add_argument("--task-result", metavar="ID")
+    ap.add_argument("--task-run", metavar="RUN_ID")
+    ap.add_argument("--request-task-operation", metavar="JSON")
+    ap.add_argument("--get-task-operation", metavar="OPERATION_ID")
+    ap.add_argument("--task-operation-actor", metavar="ACTOR")
+    ap.add_argument("--execute-approved-task-operation", metavar="OPERATION_ID")
     ap.add_argument("--log-lines", type=int, default=100)
     ap.add_argument("--start", metavar="ID")
     ap.add_argument("--stop", metavar="ID")
@@ -11959,6 +12415,8 @@ def cli_main(argv=None) -> int:
     ap.add_argument("--stop-all", action="store_true")
     ap.add_argument("--restart-all", action="store_true")
     ap.add_argument("--restart-running", action="store_true")
+    ap.add_argument("--capabilities", action="store_true")
+    ap.add_argument("--task-runs", metavar="FILTERS")
     ap.add_argument("--host-diagnostics", action="store_true")
     ap.add_argument("--import-ssh-public-key", metavar="REQUEST", help=argparse.SUPPRESS)
     ap.add_argument("--check-program-update", action="store_true")
@@ -12048,7 +12506,106 @@ def cli_main(argv=None) -> int:
         print(json.dumps(output, ensure_ascii=False))
         return 0
 
-    items = _items()
+    if args.capabilities:
+        from runtime_checks import inventory
+        print(json.dumps(inventory(sys.modules[__name__]), ensure_ascii=False))
+        return 0
+    items = load_cli_task_items()
+    if args.task_runs is not None:
+        from ai_operations import run_index
+        try:
+            filters = json.loads(args.task_runs)
+            if not isinstance(filters, dict) or set(filters) - {"task_id", "trigger", "status", "since", "until", "offset", "limit"}:
+                raise ValueError("Invalid filters")
+            database = CONFIG_PATH.parent / "ai_operations.sqlite3"
+            recover_ai_operations(database)
+            data = run_index(database, load_history(), actor=args.task_operation_actor, **filters)
+            names = {item["id"]: item.get("name") for item in items}
+            for row in data["items"]:
+                if not row["task_name"]:
+                    row["task_name"] = names.get(row["task_id"])
+            print(json.dumps(data, ensure_ascii=False))
+        except (ValueError, OSError) as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        return 0
+    if args.execute_approved_task_operation is not None:
+        from ai_operations import OperationConflict, read_operation
+
+        database = CONFIG_PATH.parent / "ai_operations.sqlite3"
+        operation_id = args.execute_approved_task_operation
+        if not re.fullmatch(r"[a-f0-9]{32}", operation_id) or not HAS_PSUTIL:
+            return 1
+        receipt = read_operation(database, operation_id)
+        if not receipt or receipt["status"] != "approved":
+            return 1
+        item = next((entry for entry in items if str(entry["id"]) == receipt["target"]), None)
+        if not item or item.get("system_api_action") or is_system_power_task(item):
+            from ai_operations import transition_operation
+            transition_operation(database, operation_id, actor=receipt["actor"], event="invalidate",
+                                 note="Task no longer available for approval")
+            return 1
+        try:
+            execute_approved_task_operation(database, operation_id, item, scan_task_operation_pids, _log_path)
+        except (OperationConflict, OSError):
+            from ai_operations import transition_operation
+            transition_operation(database, operation_id, actor=receipt["actor"], event="invalidate",
+                                 note="Check the task file, configuration and launch permissions, then resubmit.")
+            return 1
+        return 0
+    if args.request_task_operation is not None or args.get_task_operation is not None:
+        from ai_operations import OperationConflict, read_operation, reserve_operation, transition_operation
+
+        database = CONFIG_PATH.parent / "ai_operations.sqlite3"
+        recover_ai_operations(database)
+        actor = args.task_operation_actor or "api:shared"
+        if args.task_operation_actor and not re.fullmatch(r"api:[a-f0-9]{64}", actor):
+            return 1
+        try:
+            if args.request_task_operation is not None:
+                operation = json.loads(args.request_task_operation)
+                if not isinstance(operation, dict) or set(operation) != {"task_id", "action", "request_key"}:
+                    raise ValueError("Provide task_id, action and request_key.")
+                task_id = operation["task_id"]
+                action = operation["action"]
+                request_key = operation["request_key"]
+                if (type(task_id) is not int or task_id < 1 or action not in ("start", "stop", "restart")
+                        or not isinstance(request_key, str) or not re.fullmatch(r"[a-zA-Z0-9_.:-]{1,128}", request_key)):
+                    raise ValueError("Invalid task operation.")
+                item = next((entry for entry in items if entry["id"] == task_id), None)
+                if not item or item.get("system_api_action") or is_system_power_task(item):
+                    raise LookupError("Eligible task not found.")
+                receipt, _ = reserve_operation(
+                    database, actor=actor, request_key=request_key, action=action, target=str(task_id),
+                    parameters=item,
+                )
+                operation_id = receipt["operationId"]
+                transition_operation(database, operation_id, actor=actor, event="request_approval",
+                                     expires_at=time.time() + 900)
+            else:
+                operation_id = args.get_task_operation
+                if not re.fullmatch(r"[a-f0-9]{32}", operation_id):
+                    raise ValueError("Invalid operation ID.")
+            result = read_operation(database, operation_id, actor=actor)
+            if result is None:
+                raise LookupError("Operation not found.")
+        except OperationConflict as exc:
+            result = {"statusCode": 409, "error": str(exc)}
+        except ValueError as exc:
+            result = {"statusCode": 400, "error": str(exc)}
+        except LookupError as exc:
+            result = {"statusCode": 404, "error": str(exc)}
+        print(json.dumps(result, ensure_ascii=False))
+        return 0
+    if args.task_run is not None:
+        try:
+            if args.task_operation_actor and not re.fullmatch(r"api:[a-f0-9]{64}", args.task_operation_actor):
+                raise ValueError("Invalid actor.")
+            print(json.dumps(read_execution_receipt(args.task_run, actor=args.task_operation_actor), ensure_ascii=False))
+        except (LookupError, OSError, ValueError) as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        return 0
     if args.task_log is not None or args.task_result is not None:
         try:
             output = read_task_diagnostics(items, args.task_log if args.task_log is not None else args.task_result,

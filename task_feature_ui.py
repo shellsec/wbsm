@@ -338,16 +338,31 @@ class TaskFeatureMixin:
                 self._task_queue.cancel(ident);self._task_requests.pop(ident,None)
             elif ident in active and ident not in self._task_active:
                 self._task_queue.cancel(ident);self._task_requests.pop(ident,None);by_id[ident].pop('_queued',None)
+        from ai_operations import running_task_receipt, task_launch_guard
+
         for ident in self._task_queue.take(self._task_limit,active,ready):
-            item=by_id[ident];request=self._task_requests.pop(ident);item.pop('_queued',None);item.pop('_deps_ready_at',None)
-            process=self._launch_single_script(item,request['trigger'])
-            if process:
-                self._task_active[ident]=dict(process=process,item=item,start=time.time(),trail=request['trail'],trigger=request['trigger'],cancelled=False,path=item.get('path'))
-                self._show_http_response(item, self._task_text('请求中，等待远端返回', 'Request in progress'))
-            else:
-                error = core.get_last_start_error()
-                self._set_execution_status(f"{item.get('name','')}: {error}")
-                self._show_http_response(item, self._task_text('启动失败', 'Start failed') + f': {error}')
+            with task_launch_guard(core.CONFIG_PATH.parent, ident) as acquired:
+                if not acquired:
+                    self._task_queue.submit(ident)
+                    continue
+                receipt = running_task_receipt(core.CONFIG_PATH.parent / "ai_operations.sqlite3", ident)
+                if receipt and core.HAS_PSUTIL and receipt.get("processCreatedAt") is not None:
+                    try:
+                        process = core.psutil.Process(receipt["pid"])
+                        if process.create_time() == receipt["processCreatedAt"] and process.is_running():
+                            self._task_queue.submit(ident)
+                            continue
+                    except core.psutil.Error:
+                        pass
+                item=by_id[ident];request=self._task_requests.pop(ident);item.pop('_queued',None);item.pop('_deps_ready_at',None)
+                process=self._launch_single_script(item,request['trigger'])
+                if process:
+                    self._task_active[ident]=dict(process=process,item=item,start=time.time(),trail=request['trail'],trigger=request['trigger'],cancelled=False,path=item.get('path'))
+                    self._show_http_response(item, self._task_text('请求中，等待远端返回', 'Request in progress'))
+                else:
+                    error = core.get_last_start_error()
+                    self._set_execution_status(f"{item.get('name','')}: {error}")
+                    self._show_http_response(item, self._task_text('启动失败', 'Start failed') + f': {error}')
 
     def _task_tick(self):
         import main as core

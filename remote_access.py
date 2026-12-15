@@ -355,7 +355,7 @@ def _connection_handoff(connection, detected_public_ip=None, *, tailscale=None, 
             "文件操作权限不足时，报告具体路径和所需权限，请操作者在 WBSM 授权。"
             "\n\naccessStatus 中的 OpenSSH 是目标机服务状态，SSH 登录和 SFTP 仍需从控制端验证。"
             "WBSM 托管 SSH 账号禁止端口转发。"
-            "\n\n仅在用户明确要求登记、启动或查询 WBSM 任务时使用 taskApi。"
+            "\n\n仅在用户明确要求登记、启动或查询 WBSM 任务时使用 taskApi。若已启用且有权限，先用 get_capabilities 核对环境，SSH 账号权限需另验。用 list_task_runs 查找历史，再按编号查询，避免重复启动。"
             "如果状态是 process-running，请通过 SSH 在目标机请求 targetLocalBaseUrl 的 /health 验证服务，"
             "再根据 API 文档操作。目标机的 127.0.0.1 不能在开发机直接访问。"
             "启用鉴权时使用操作者提供的 API Key，报告中省略密钥。"

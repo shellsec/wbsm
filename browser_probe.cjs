@@ -64,10 +64,16 @@ async function visit(page, url, screenshot) {
 }
 
 async function artifact(prefix, extension) {
-    const folder = path.join(os.homedir(), "WBSM-Screenshots");
+    const runId = process.env.WBSM_RUN_ID;
+    const runFolder = process.env.WBSM_ARTIFACT_DIR;
+    const associated = Boolean(runId && /^[a-f0-9]{32}$/.test(runId) && runFolder
+        && path.isAbsolute(runFolder) && path.basename(runFolder) === runId);
+    const folder = associated ? runFolder : path.join(os.homedir(), "WBSM-Screenshots");
     await fs.mkdir(folder, { recursive: true });
     const filename = prefix + "-" + randomUUID() + extension;
-    return { path: path.join(folder, filename), sftpPath: "WBSM-Screenshots/" + filename };
+    const output = path.join(folder, filename);
+    const sftpPath = associated ? output.split(path.sep).join("/") : "WBSM-Screenshots/" + filename;
+    return { path: output, sftpPath };
 }
 
 async function saveScreenshot(page) {

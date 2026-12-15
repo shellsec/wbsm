@@ -1,5 +1,7 @@
 # WBSM · A simple, secure way to connect Windows to AI agents
 
+[Install the Codex / Claude Code plugin](docs/WBSM_AI_PLUGIN.md) · [Request approval and track a task run](docs/WBSM_AI_OPERATIONS.md)
+
 On the Windows target, open WBSM and select **Remote Access → Enable → Copy AI Connection**. Share the connection details with Codex, Claude Code, or an SSH/SFTP-capable Cursor workflow on your development machine. The agent can run PowerShell over SSH, upload release files, and retrieve logs over SFTP. Remote sessions use a dedicated standard Windows account, and its directory permissions govern file access.
 
 Enable browser automation on demand to inspect internal sites and retrieve screenshots over SFTP. For persistent script workloads, WBSM provides scheduling, queues, and process supervision. Use HTTP API or MCP to inspect, start, or stop configured tasks.
@@ -170,6 +172,24 @@ python WindowsBatchScriptManager_api_server.py --host 127.0.0.1 --port 8765 --ap
 ```
 
 MCP provides read-only tools `get_task_logs` and `get_task_result`. [Task diagnostics and limitations](docs/MCP_TASK_DIAGNOSTICS.md)
+
+### From preflight to run results
+
+1. **Host Diagnostics** shows the execution account, tool file versions, free space, browsers and SSH service. A PATH match only indicates discovery. Verify SSH login, SFTP and effective permissions in the remote session.
+2. **Check environment** compares the API/MCP script with the bundle. Normal startup backs up and replaces recognized older scripts. A running standard API briefly restarts. Failed health checks trigger an attempt to restore the prior script and service. Custom and unknown copies are preserved. Starting the API installs a missing script. Maintenance mode (`-m`) skips startup sync.
+3. **Settings → AI operation approvals** shows the entry file SHA-256 and accepts review notes. Changed entry files or task configuration require a fresh request. Stop an approved file task before editing its locked entry file. Dependencies, remote HTTP contents and direct SSH commands are outside this check.
+4. **Run history** filters by task, source, status and date. Select a row to inspect the log excerpt, approval events and artifact hashes. Request a fresh approval to retry a failed task using current settings. Existing statistics, export and cleanup remain under **Task stats and export**. Legacy rows without IDs retain available details only.
+
+Enable authentication and set a custom API key. Clients sharing a key share one requester identity. Keep keys out of chats and review notes.
+
+| Purpose | HTTP | MCP |
+|---|---|---|
+| Preflight | `GET /capabilities` | `get_capabilities` |
+| Find runs | `GET /task-runs?task_id=1&status=failed&limit=20` | `list_task_runs` |
+| Run details | `GET /task-runs/{run_id}` | `get_task_run` |
+| Review timeline | `GET /task-operations/{operation_id}` | `get_task_operation` |
+
+Filter by `task_id`, `trigger`, `status`, `since`, `until` (Unix seconds), `limit` (1–200) and `offset`. Results include desktop history and operations owned by the current key. See [approvals and receipts](docs/WBSM_AI_OPERATIONS.md).
 
 ## Documentation
 
