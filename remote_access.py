@@ -291,16 +291,6 @@ _TAILSCALE_SETUP = (
 )
 
 
-def _forward_ports(text):
-    fields = re.split(r"[,，]", text.strip())
-    if not 1 <= len(fields) <= 32 or any(not re.fullmatch(r"[0-9]{1,5}", p.strip()) for p in fields):
-        raise ValueError("请用逗号分隔，最多 32 个端口 / Enter up to 32 comma-separated ports.")
-    ports = sorted({int(p) for p in fields})
-    if not 1 <= ports[0] <= ports[-1] <= 65535:
-        raise ValueError("端口范围 / Port range 1–65535")
-    return ports
-
-
 def _forward_status(info):
     policy = info.get("forwarding") or {"mode":"disabled","ports":[]}
     try:
@@ -315,10 +305,12 @@ def _forward_status(info):
     lines = [line.strip().lower() for line in matches[0].splitlines() if line.strip()]
     if "disableforwarding yes" in lines:
         return {"mode":"disabled","ports":[],"share":policy.get("share",True)}
+    targets = (policy.get("targets") or []) if policy.get("mode")=="approved" else [
+        f"127.0.0.1:{p}" for p in policy.get("ports",[])]
     expected = ["disableforwarding no","allowtcpforwarding local","allowagentforwarding no",
                 "allowstreamlocalforwarding no","x11forwarding no",
-                "permitopen "+" ".join(f"127.0.0.1:{p}" for p in policy.get("ports",[]))]
-    if policy.get("mode") in ("api","custom") and lines[-6:] == expected:
+                "permitopen "+" ".join(targets).lower()]
+    if policy.get("mode") in ("api","custom","approved") and targets and lines[-6:] == expected:
         return policy
     return unknown
 
@@ -328,6 +320,10 @@ def _forward_handoff(connection):
     mode = policy.get("mode","disabled")
     if mode=="disabled":
         return "disabled", {}, "WBSM 托管 SSH 账号禁止端口转发。"
+    if mode=="approved" and policy.get("targets") and policy.get("share"):
+        return mode, {"sshForwarding":{"mode":mode,"targets":policy["targets"],
+                       "source":policy.get("source","configuration")}}, (
+            "SSH 转发仅限管理员已授权的 sshForwarding.targets，按用户明确要求使用，先核对主机身份和目标授权。")
     ports = policy.get("ports")
     if (mode not in ("api","custom") or not ports or not policy.get("share") or
             any(type(p) is not int or not 1 <= p <= 65535 for p in ports)):
@@ -507,7 +503,7 @@ def _pick_grant_directories(parent):
     return selected
 
 
-def show_remote_access(parent, get_public_ip=lambda: None, *, get_task_api=None, get_api_port=None):
+def show_remote_access(parent, get_public_ip=lambda: None, *, get_task_api=None):
     dialog = tk.Toplevel(parent)
     dialog.title("远程运维 / Remote Access")
     dialog.transient(parent)
@@ -919,11 +915,15 @@ def show_remote_access(parent, get_public_ip=lambda: None, *, get_task_api=None,
         port_status.set("SSH/SFTP: " + (", ".join(map(str, ports)) if ports else "22 (default)" if status == "Missing" else "—"))
         change_port.state(["!disabled"] if status == "Running" and len(ports) == 1 else ["disabled"])
         policy = connection.get("forwarding") or {}
-        label = {"disabled":"关闭","api":"API","custom":"自定义"}.get(policy.get("mode","disabled"),"待核对")
+        active = policy.get("mode") in ("approved","api","custom")
+        forward_enabled.set(active)
+        label = "待核对" if policy.get("mode")=="unknown" else ""
         if policy.get("source")=="saved":
             label += "*"
-        forward_button.configure(text=f"SSH 转发 / Forward · {label}")
+        forward_button.configure(text=f"启用 SSH 转发 / Enable forwarding {label}".rstrip())
         forward_button.state(["!disabled"] if status=="Running" and connection else ["disabled"])
+        if action=="forwarding" and "No approved destinations" in result.get("error",""):
+            result["error"]="尚无管理员授权的转发目标，请先由管理员配置 OpenSSH 的 PermitOpen 范围。\n"+result["error"]
         if action in ("forwarding", "port", "grant-directory", "grant-directories", "revoke-directory", "revoke-all-directories") and result.get("error"):
             messagebox.showerror(dialog.title(), result["error"], parent=dialog)
         copy_button.state(["!disabled"] if connection else ["disabled"])
@@ -1201,55 +1201,15 @@ def show_remote_access(parent, get_public_ip=lambda: None, *, get_task_api=None,
         ttk.Button(actions, text="返回 / Back", command=cancel_edit).pack(side="left", padx=6)
 
     def edit_forwarding():
-        window = tk.Toplevel(dialog)
-        window.title("SSH 转发 / SSH forwarding")
-        window.transient(dialog)
-        window.grab_set()
-        policy = connection.get("forwarding") or {}
-        api = get_task_api() if get_task_api else {}
-        api_port = int(api.get("port") or (get_api_port() if get_api_port else 8765))
-        mode = tk.StringVar(window,policy.get("mode","disabled"))
-        custom = tk.StringVar(window,", ".join(map(str,policy.get("ports") or [api_port])))
-        share = tk.BooleanVar(window,policy.get("share",True))
-        frame = ttk.Frame(window,padding=14)
-        frame.pack(fill="both",expand=True)
-        ttk.Label(frame,text=f'{connection["account"]}  ·  仅目标机 / Target only 127.0.0.1').pack(anchor="w")
-        entry = ttk.Entry(frame,textvariable=custom,width=45)
-        def toggle():
-            entry.configure(state="normal" if mode.get()=="custom" else "disabled")
-        for key,label in (("disabled","禁用转发 / Disabled"),
-                          ("api",f"仅 API / MCP · TCP {api_port}"),
-                          ("custom","自定义端口，逗号分隔 / Custom TCP ports")):
-            ttk.Radiobutton(frame,text=label,value=key,variable=mode,command=toggle).pack(anchor="w",pady=4)
-        entry.pack(fill="x")
-        toggle()
-        ttk.Checkbutton(frame,text="同步到 AI 接入信息 / Include in AI handoff",variable=share).pack(anchor="w",pady=6)
-        note = "此账号所有公钥共用。仅限制 SSH 转发，不能限制 PowerShell 本身的网络访问。\nAll keys share this policy. Shell access is separate."
-        if policy.get("source")=="saved":
-            note += "\n* 当前显示保存值 / Saved settings only"
-        if policy.get("mode")=="api" and policy.get("ports") != [api_port]:
-            note += "\n已授权端口 / Previously allowed: "+str(policy.get("ports"))
-        if api.get("status")!="process-running":
-            note += "\nAPI 未确认运行，请核对端口 / Verify API port before enabling."
-        ttk.Label(frame,text=note,wraplength=470).pack(anchor="w")
-        def save_policy():
-            try:
-                selected = mode.get()
-                if selected not in ("api","custom","disabled"):
-                    raise ValueError("请选择模式 / Select a mode")
-                values = _forward_ports(custom.get()) if selected=="custom" else [api_port] if selected=="api" else []
-            except ValueError as exc:
-                messagebox.showwarning(window.title(),str(exc),parent=window)
-                return
-            if not messagebox.askyesno(window.title(),
-                    f"{connection['account']} · {selected} {values}\n将重启 SSH 服务，可能中断连接。已有会话需重新连接。\nRestart SSH? Reconnect existing sessions.",
-                    parent=window,default="no"):
-                return
-            sync = share.get()
-            window.destroy()
-            start("forwarding",account=connection["account"],mode=selected,ports=values,share=sync)
-        ttk.Button(frame,text="保存并生效 / Apply",command=save_policy).pack(side="right",pady=8)
-        ttk.Button(frame,text="取消 / Cancel",command=window.destroy).pack(side="right",padx=6)
+        enabled = forward_enabled.get()
+        forward_enabled.set(not enabled)
+        action = "启用 / Enable" if enabled else "关闭 / Disable"
+        if messagebox.askyesno(dialog.title(),
+                f"{action} SSH · {connection['account']}\n仅使用管理员已授权范围，同一账号的所有公钥共用。"
+                "\n将重启 SSH 服务，可能中断连接。已有会话请重新连接。"
+                "\nUse the approved scope for all keys on this account. Restart SSH and reconnect?",
+                parent=dialog,default="no"):
+            start("forwarding",account=connection["account"],enabled=enabled)
 
     def edit_port():
         ports = connection.get("ports") or []
@@ -1556,7 +1516,9 @@ def show_remote_access(parent, get_public_ip=lambda: None, *, get_task_api=None,
     change_port = ttk.Button(service_bar, text="修改端口 / Change Port", command=edit_port)
     change_port.state(["disabled"])
     change_port.pack(side="left", padx=(0, 4))
-    forward_button = ttk.Button(service_bar, text="SSH 转发 / Forward", command=edit_forwarding)
+    forward_enabled = tk.BooleanVar(dialog,False)
+    forward_button = ttk.Checkbutton(service_bar, text="启用 SSH 转发 / Enable forwarding",
+                                     variable=forward_enabled,command=edit_forwarding)
     forward_button.pack(side="left", padx=(0,4))
     forward_button.state(["disabled"])
     for button in (start_service, stop_service, restart_service, refresh_service, ssh_audit_button):

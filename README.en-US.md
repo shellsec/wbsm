@@ -129,11 +129,11 @@ For an internet connection, include the verified external endpoint when the gene
 
 For production work, use **Remote Access → Copy Production Approval**, next to **Remove Remote Access**, and paste the instructions separately into the AI session. Read-only checks can proceed directly. Production changes require an operation plan and explicit approval. High-risk actions require an additional confirmation. The clipboard contains only the approval instructions; enforcement depends on the AI client and Windows permissions.
 
-### SSH local forwarding
+### SSH forwarding
 
-In **Remote Access → SSH Forward** (next to Change Port), choose Disabled (default), API/MCP only, or up to 32 comma-separated TCP ports on the target's `127.0.0.1`. Check the displayed port when switching instances or changing API ports. Saving validates the configuration and restarts OpenSSH. Reconnect existing sessions. All keys for the managed account share this setting. A star indicates saved settings only. Review changes in SSH/SFTP Logs.
+Use **Remote Access → Enable forwarding** next to Change Port. No target entry is required in WBSM. The toggle is off by default. It uses the administrator's explicit global OpenSSH `PermitOpen` list (up to 32 DNS name or IPv4 host and TCP port pairs). Where the global setting is unrestricted, WBSM only restores previously approved local ports. Without an approved scope the switch stays off.
 
-With AI handoff enabled, the copied instructions include the permitted ports. For API port 8765, after checking the host key, use `ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:18765:127.0.0.1:8765 -p 22 user@host` with your actual SSH details. Test `http://127.0.0.1:18765/health` and use the configured API authentication. Close the tunnel when finished. Forwarding does not start the API, change its listening address or restrict shell networking.
+All keys on this account share the scope. Apply changes to the administrator list by switching off and back on. Saving validates the configuration, restarts SSH and records the change in SSH/SFTP Logs. Reconnect existing sessions. AI handoff includes the approved scope unless previously opted out for legacy ports. A star indicates saved settings only. Shell networking and API authentication remain separate.
 
 ### Keys and directory access
 

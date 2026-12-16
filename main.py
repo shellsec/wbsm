@@ -6623,10 +6623,6 @@ class BatchManagerApp(TaskFeatureMixin):
                     return arg.partition("=")[2]
         return None
 
-    def _forwarding_api_port(self):
-        script = get_api_server_script_path()
-        return read_api_server_launch_settings(script)["port"] if script else _API_DEFAULT_PORT
-
     def _api_connection_handoff(self):
         """Describe this installation's API without copying its credentials."""
         pids = self._get_api_server_pids_for_ui()

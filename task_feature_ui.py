@@ -87,7 +87,7 @@ class TaskFeatureMixin:
                     label=remote_label,
                     command=lambda: show_remote_access(
                         self.root, lambda: getattr(self, "_detected_public_ip", None),
-                        get_task_api=self._api_connection_handoff, get_api_port=self._forwarding_api_port,
+                        get_task_api=self._api_connection_handoff,
                     ),
                 )
                 self._remote_access_menu_index = menubar.index('end')

@@ -11,11 +11,12 @@ class ForwardPolicy(unittest.TestCase):
         self.ra=remote_access
         self.info=dict(host="test",account="wbsm-test",addresses=["127.0.0.1"],ports=[5020],enabled=True)
 
-    def test_validation(self):
-        self.assertEqual(self.ra._forward_ports("8765， 443,443"),[443,8765])
-        for value in ("","0","65536","-1","80,","*:80","80\nAllowTcpForwarding yes",",".join(["80"]*33)):
-            with self.assertRaises(ValueError):
-                self.ra._forward_ports(value)
+    def test_approved_handoff(self):
+        self.info["forwarding"]=dict(mode="approved",targets=["localhost:8765"],share=True)
+        mode,data,hint=self.ra._forward_handoff(self.info)
+        self.assertEqual(mode,"approved")
+        self.assertEqual(data["sshForwarding"]["targets"],["localhost:8765"])
+        self.assertIn("sshForwarding.targets",hint)
 
     def test_handoff(self):
         with patch.object(self.ra,"_browser_handoff",return_value={"status":"not-ready"}):

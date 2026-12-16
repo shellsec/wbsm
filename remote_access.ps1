@@ -114,20 +114,51 @@ function New-ForwardPolicy($Mode, $Ports, $Share) {
     return @{ mode=$Mode; ports=@($values | Sort-Object -Unique); share=$Share }
 }
 
+function Get-ApprovedForwarding($Program, $Config, $Saved) {
+    # Only consume a finite administrator policy. Never accept destinations from the UI.
+    $globalSettings = Invoke-Checked $Program @('-T','-f',$Config)
+    $rules = @($globalSettings | Where-Object { $_ -match '^permitopen\s+' })
+    if ($rules.Count -ne 1) { throw 'No forwarding policy. Ask the administrator to check PermitOpen.' }
+    $value = ($rules[0] -replace '^permitopen\s+', '').Trim()
+    if ($value -eq 'any') {
+        if ($Saved) {
+            $prior = Read-WbsmJson $Saved 'Forwarding'
+            if ($prior.mode -in 'api','custom') {
+                return New-ForwardPolicy $prior.mode $prior.ports $prior.share
+            }
+        }
+        throw 'No approved destinations. Ask the administrator to configure a restricted PermitOpen policy.'
+    }
+    $targets = @($value -split '\s+')
+    if (!$targets.Count -or $targets.Count -gt 32) { throw 'Invalid PermitOpen policy.' }
+    foreach ($target in $targets) {
+        if ($target -notmatch '^([a-zA-Z0-9][a-zA-Z0-9.-]{0,252}):([1-9][0-9]{0,4})$' -or [int]$Matches[2] -gt 65535) {
+            throw 'PermitOpen must specify individual hosts and ports. Wildcards and unrestricted forwarding are not supported.'
+        }
+    }
+    return @{ mode='approved'; targets=$targets; share=$true }
+}
+
 function Get-ForwardLines($Policy) {
     if ($Policy.mode -eq 'disabled') { return '    DisableForwarding yes' }
-    $targets = @($Policy.ports | ForEach-Object { "127.0.0.1:$_" }) -join ' '
+    $targets = if ($Policy.mode -eq 'approved') { $Policy.targets -join ' ' }
+               else { @($Policy.ports | ForEach-Object { "127.0.0.1:$_" }) -join ' ' }
     return @('    DisableForwarding no','    AllowTcpForwarding local','    AllowAgentForwarding no',
         '    AllowStreamLocalForwarding no','    X11Forwarding no',"    PermitOpen $targets") -join [Environment]::NewLine
 }
 
-function Get-ForwardPolicy($Block) {
+function Get-ForwardPolicy($Block, $sshd, $config) {
     $default = New-ForwardPolicy 'disabled' @() $true
     if (!$Block) { return $default }
     $raw = (Get-ItemProperty -LiteralPath $registry -Name Forwarding -ErrorAction SilentlyContinue).Forwarding
     if (!$raw) { return $default }
     $saved = Read-WbsmJson $raw 'Forwarding'
-    $policy = New-ForwardPolicy $saved.mode $saved.ports $saved.share
+    if ($saved.mode -eq 'approved') {
+        if ($Block -match '(?im)^ +DisableForwarding yes\r?$') { return $default }
+        $policy = Get-ApprovedForwarding $sshd $config $raw
+    } else {
+        $policy = New-ForwardPolicy $saved.mode $saved.ports $saved.share
+    }
     if (!$Block.Replace("`r`n","`n").Contains((Get-ForwardLines $policy).Replace("`r`n","`n"))) { return $default }
     return $policy
 }
@@ -140,7 +171,7 @@ function Assert-ForwardPolicy($Effective, $Policy) {
 }
 
 function Set-WbsmForwarding($Request, $Account) {
-    $policy = New-ForwardPolicy $Request.mode $Request.ports $Request.share
+    if ($Request.enabled -isnot [bool]) { throw 'Expected a forwarding toggle.' }
     $service = Get-CimInstance Win32_Service -Filter "Name='sshd'"
     if ($service.State -ne 'Running' -or $service.PathName -notmatch '^\s*"?(.+?sshd\.exe)"?\s*$') {
         throw 'Start standard OpenSSH first.'
@@ -154,6 +185,8 @@ function Set-WbsmForwarding($Request, $Account) {
     $settings = [IO.File]::ReadAllText($config)
     $blocks = [regex]::Matches($settings,$managedBlock)
     if ($blocks.Count -ne 1 -or $settings -match '(?im)^\s*Include\s') { throw 'Expected one managed block without Include.' }
+    $policy = if ($Request.enabled) { Get-ApprovedForwarding $sshd $config $saved.Forwarding }
+              else { New-ForwardPolicy 'disabled' @() $true }
     $old = $blocks[0].Value
     $userPattern = [regex]::Escape($Account)
     if ($old -notmatch "(?im)^Match User $userPattern\r?$" -or [regex]::Matches($old,'(?im)^\s*Match\s').Count -ne 1) {
@@ -165,7 +198,7 @@ function Set-WbsmForwarding($Request, $Account) {
     $candidate = $settings.Replace($old,$new)
     $restart = $false
     $audit = Join-Path $sshData 'wbsm-forwarding.log'
-    $event = "{0:o} {1} account={2} mode={3} ports={4} share={5}" -f [DateTime]::UtcNow,[Security.Principal.WindowsIdentity]::GetCurrent().Name,$Account,$policy.mode,($policy.ports -join ','),$policy.share
+    $event = "{0:o} {1} account={2} mode={3} scope={4} share={5}" -f [DateTime]::UtcNow,[Security.Principal.WindowsIdentity]::GetCurrent().Name,$Account,$policy.mode,(@($policy.ports + @($policy.targets)) -join ','),$policy.share
     Add-Content -LiteralPath $audit -Encoding UTF8 -Value "$event requested"
     if ([IO.File]::ReadAllText($config) -cne $settings) { throw 'Configuration changed. Refresh and retry.' }
     [IO.File]::WriteAllBytes((Join-Path $sshData 'wbsm-forwarding.bak'),$original)
@@ -180,7 +213,9 @@ function Set-WbsmForwarding($Request, $Account) {
         $out = @{}
         foreach ($property in $info.PSObject.Properties) { $out[$property.Name] = $property.Value }
         $out.forwarding = $policy
-        New-ItemProperty -LiteralPath $registry -Name Forwarding -PropertyType String -Force -Value ($policy | ConvertTo-Json -Compress) | Out-Null
+        if ($Request.enabled) {
+            New-ItemProperty -LiteralPath $registry -Name Forwarding -PropertyType String -Force -Value ($policy | ConvertTo-Json -Compress) | Out-Null
+        }
         Save-ConnectionInfo $out
         Add-Content -LiteralPath $audit -Encoding UTF8 -Value "$event applied"
         return $out
@@ -1084,7 +1119,7 @@ try {
     if ($matchesFound.Count -gt 1 -or ($settings.Contains($marker) -and $matchesFound.Count -ne 1)) {
         throw 'The existing remote access block could not be identified safely.'
     }
-    $policy = Get-ForwardPolicy ($matchesFound[0].Value)
+    $policy = Get-ForwardPolicy ($matchesFound[0].Value) $sshd $config
     $forwardLines = Get-ForwardLines $policy
     $block = @"
 $marker
