@@ -131,9 +131,11 @@ For production work, use **Remote Access → Copy Production Approval**, next to
 
 ### SSH forwarding
 
-Use **Remote Access → Enable forwarding** next to Change Port. No target entry is required in WBSM. The toggle is off by default. It uses the administrator's explicit global OpenSSH `PermitOpen` list (up to 32 DNS name or IPv4 host and TCP port pairs). Where the global setting is unrestricted, WBSM only restores previously approved local ports. Without an approved scope the switch stays off.
+1. In **Remote Access**, check **Enable forwarding**. If no destinations are saved, enter the target IPv4 address or DNS name and TCP port (default 22). Select **Apply** and confirm the SSH restart and Windows administrator prompt.
+2. Use **Targets** to add, edit or remove up to 32 destinations. Saving a nonempty list enables forwarding. Saving an empty list removes all destinations and disables forwarding. Unchecking the switch alone preserves the list.
+3. Reconnect existing sessions. The destinations apply to all keys of this managed account. AI handoff includes the list unless previously opted out. Existing global OpenSSH restrictions still apply. Wildcards and unspecified addresses are rejected. Use the same host spelling as the saved entry.
 
-All keys on this account share the scope. Apply changes to the administrator list by switching off and back on. Saving validates the configuration, restarts SSH and records the change in SSH/SFTP Logs. Reconnect existing sessions. AI handoff includes the approved scope unless previously opted out for legacy ports. A star indicates saved settings only. Shell networking and API authentication remain separate.
+Changes are logged in SSH/SFTP Logs. A star indicates saved settings only. SSH forwarding does not grant Linux login credentials or change shell networking and API authentication.
 
 ### Keys and directory access
 

@@ -11,6 +11,13 @@ class ForwardPolicy(unittest.TestCase):
         self.ra=remote_access
         self.info=dict(host="test",account="wbsm-test",addresses=["127.0.0.1"],ports=[5020],enabled=True)
 
+    def test_host_port_validation(self):
+        self.assertEqual(self.ra._forward_target(" example.org ","22"),"example.org:22")
+        for host,port in [("*","22"),("0.0.0.0","22"),("localhost","*"),("localhost","65536"),
+                          ("127.1","22"),("bad host","22"),("host:22","22"),("a\\nb","22")]:
+            with self.assertRaises(ValueError):
+                self.ra._forward_target(host,port)
+
     def test_approved_handoff(self):
         self.info["forwarding"]=dict(mode="approved",targets=["localhost:8765"],share=True)
         mode,data,hint=self.ra._forward_handoff(self.info)

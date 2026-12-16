@@ -53,6 +53,38 @@ try {
         catch { if ($_.Exception.Message -ne 'Simulated restart error') { throw } }
         if ($current -cne [IO.File]::ReadAllText($config)) { throw 'Rollback failed' }
     }
+    [IO.File]::WriteAllText($config,$base)
+    $script:saved.Forwarding=$null
+    $req=Read-WbsmJson '{"enabled":true,"targets":["localhost:22"],"previous":[]}' 'test'
+    $req | Add-Member NoteProperty account $account
+    $result=Set-WbsmForwarding $req $account
+    if ($result.forwarding.targets[0] -ne 'localhost:22') { throw 'First save failed' }
+    try { Set-WbsmForwarding $req $account; throw 'Expected stale edit refusal' }
+    catch { if ($_.Exception.Message -notlike 'Targets changed*') { throw } }
+    $req.previous=@('localhost:22')
+    $req.targets=@('127.0.0.1:8765','localhost:2222')
+    $result=Set-WbsmForwarding $req $account
+    $null=Set-WbsmForwarding $disable $account
+    $result=Set-WbsmForwarding $enable $account
+    if ($result.forwarding.targets.Count -ne 2) { throw 'Targets lost' }
+    $req.previous=$req.targets
+    $req.targets=@()
+    $req.enabled=$false
+    $result=Set-WbsmForwarding $req $account
+    if ($result.forwarding.mode -ne 'disabled') { throw 'Clearing list failed' }
+    try { Set-WbsmForwarding $enable $account; throw 'Expected cleared list refusal' }
+    catch { if ($_.Exception.Message -notmatch 'No approved destinations') { throw } }
+    foreach ($bad in @('*:22','0.0.0.0:22','localhost:*','localhost:0','127.1:22','a:65536','a:22 b:22','-o:22')) {
+        try { Assert-ForwardTargets @($bad); throw 'Accepted invalid target' }
+        catch { if ($_.Exception.Message -eq 'Accepted invalid target') { throw } }
+    }
+    [IO.File]::WriteAllText($config,('PermitOpen localhost:443'+[Environment]::NewLine+$base))
+    $req.previous=@()
+    $req.enabled=$true
+    $req.targets=@('localhost:22')
+    try { Set-WbsmForwarding $req $account; throw 'Expected global restriction' }
+    catch { if ($_.Exception.Message -notmatch 'Target denied by global') { throw } }
+    Write-Host 'CRUD and global restrictions verified'
     foreach ($bad in @('any','-1','127.0.0.1:22',0,65536,$true)) {
         try { New-ForwardPolicy 'custom' @($bad) $true; throw 'Accepted invalid port' }
         catch { if ($_.Exception.Message -notlike 'Invalid forwarding*') { throw } }

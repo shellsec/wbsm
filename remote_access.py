@@ -291,6 +291,36 @@ _TAILSCALE_SETUP = (
 )
 
 
+def _forward_target(host, port):
+    host = host.strip().lower()
+    port = port.strip()
+    if not re.fullmatch(r"[0-9]{1,5}",port) or not 1 <= int(port) <= 65535:
+        raise ValueError("端口范围 / Port range 1–65535")
+    valid = len(host) <= 253 and host not in ("any","none","0.0.0.0")
+    if re.fullmatch(r"[0-9.]+",host):
+        try:
+            ipaddress.IPv4Address(host)
+        except ValueError:
+            valid = False
+    elif not all(re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?",p) for p in host.split(".")):
+        valid = False
+    if not valid:
+        raise ValueError("请输入具体的 IPv4 地址或主机名 / Enter a specific IPv4 address or hostname")
+    return f"{host}:{int(port)}"
+
+
+def _saved_targets():
+    with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,r"SOFTWARE\WindowsBatchScriptManager\RemoteAccess",
+                        access=winreg.KEY_READ | winreg.KEY_WOW64_64KEY) as key:
+        try:
+            policy = json.loads(winreg.QueryValueEx(key,"Forwarding")[0])
+        except FileNotFoundError:
+            return []
+    if policy.get("mode") in ("api","custom"):
+        return [f"127.0.0.1:{p}" for p in policy["ports"]]
+    return list(policy.get("targets") or [])
+
+
 def _forward_status(info):
     policy = info.get("forwarding") or {"mode":"disabled","ports":[]}
     try:
@@ -922,8 +952,9 @@ def show_remote_access(parent, get_public_ip=lambda: None, *, get_task_api=None)
             label += "*"
         forward_button.configure(text=f"启用 SSH 转发 / Enable forwarding {label}".rstrip())
         forward_button.state(["!disabled"] if status=="Running" and connection else ["disabled"])
-        if action=="forwarding" and "No approved destinations" in result.get("error",""):
-            result["error"]="尚无管理员授权的转发目标，请先由管理员配置 OpenSSH 的 PermitOpen 范围。\n"+result["error"]
+        target_button.state(["!disabled"] if status=="Running" and connection else ["disabled"])
+        if action=="forwarding" and "Target denied by global" in result.get("error",""):
+            result["error"]="目标超出系统 PermitOpen 限制，请核对管理员策略。\n"+result["error"]
         if action in ("forwarding", "port", "grant-directory", "grant-directories", "revoke-directory", "revoke-all-directories") and result.get("error"):
             messagebox.showerror(dialog.title(), result["error"], parent=dialog)
         copy_button.state(["!disabled"] if connection else ["disabled"])
@@ -951,7 +982,7 @@ def show_remote_access(parent, get_public_ip=lambda: None, *, get_task_api=None)
             enable, disable, change_account, change_password, import_key,
             copy_button, copy_account, copy_password, copy_ssh, startup,
             start_service, stop_service, restart_service, refresh_service, ssh_audit_button,
-            uninstall_ssh, change_port, forward_button, grant_directory, browser_button, browser_zip_button, browser_remove_button,
+            uninstall_ssh, change_port, forward_button, target_button, grant_directory, browser_button, browser_zip_button, browser_remove_button,
             browser_toggle_button,
         ):
             control.state(["disabled"])
@@ -1200,9 +1231,116 @@ def show_remote_access(parent, get_public_ip=lambda: None, *, get_task_api=None)
         apply_button.state(["!disabled"] if paths.size() else ["disabled"])
         ttk.Button(actions, text="返回 / Back", command=cancel_edit).pack(side="left", padx=6)
 
+    def manage_targets():
+        try:
+            original = _saved_targets()
+        except (OSError, ValueError) as exc:
+            messagebox.showerror(dialog.title(),str(exc),parent=dialog)
+            return
+        targets = list(original)
+        window = tk.Toplevel(dialog)
+        window.title("SSH 转发授权 / Forwarding targets")
+        window.transient(dialog)
+        window.grab_set()
+        box = ttk.Frame(window,padding=12)
+        box.pack(fill="both",expand=True)
+        ttk.Label(box,text=f"{connection['account']} · 最多 32 个目标 / Up to 32 destinations").pack(anchor="w")
+        table = ttk.Frame(box)
+        table.pack(fill="both",expand=True,pady=6)
+        view = ttk.Treeview(table,columns=("host","port"),show="headings",height=7,selectmode="browse")
+        view.heading("host",text="目标 IP 或主机名 / Host")
+        view.heading("port",text="端口 / Port")
+        view.column("host",width=332)
+        view.column("port",width=90)
+        scrollbar = ttk.Scrollbar(table,command=view.yview)
+        view.configure(yscrollcommand=scrollbar.set)
+        scrollbar.pack(side="right",fill="y")
+        view.pack(fill="both",expand=True)
+        form = ttk.Frame(box)
+        form.pack(fill="x")
+        host = tk.StringVar(window)
+        port = tk.StringVar(window,"22")
+        ttk.Label(form,text="主机 / Host").pack(side="left",padx=(0,4))
+        field = ttk.Entry(form,textvariable=host,width=31)
+        field.pack(side="left",fill="x",expand=True)
+        ttk.Label(form,text="端口 / Port").pack(side="left",padx=(5,0))
+        ttk.Entry(form,textvariable=port,width=9).pack(side="left",padx=4)
+        status = tk.StringVar(window)
+        ttk.Label(box,textvariable=status,wraplength=480).pack(anchor="w",pady=5)
+        actions = ttk.Frame(box)
+        actions.pack(fill="x")
+        def render():
+            view.delete(*view.get_children())
+            for i,target in enumerate(targets):
+                view.insert("","end",iid=str(i),values=target.rsplit(":",1))
+            host.set("")
+            port.set("22")
+            status.set("保存后启用，清空后保存将关闭转发 / Saving an empty list disables forwarding")
+            field.focus_set()
+        def select(_):
+            if view.selection():
+                h,p=targets[int(view.selection()[0])].rsplit(":",1)
+                host.set(h)
+                port.set(p)
+        def change(action):
+            idx = int(view.selection()[0]) if view.selection() else None
+            if action!="add" and idx is None:
+                status.set("请先选择目标 / Select a destination")
+                return False
+            if action=="remove":
+                targets.pop(idx)
+            else:
+                try:
+                    value = _forward_target(host.get(),port.get())
+                except ValueError as exc:
+                    status.set(str(exc))
+                    return False
+                if value in targets and (action=="add" or targets[idx]!=value):
+                    status.set("目标已存在 / Already listed")
+                    return False
+                if action=="add":
+                    if len(targets)>=32:
+                        status.set("最多 32 个目标 / Limit 32")
+                        return False
+                    targets.append(value)
+                else:
+                    targets[idx]=value
+            render()
+            return True
+        def save():
+            if host.get().strip() and not change("edit" if view.selection() else "add"):
+                return
+            if not targets and not original:
+                status.set("请输入授权目标 / Enter a destination")
+                return
+            summary = (f"保存并启用 {len(targets)} 个授权目标 / Enable {len(targets)} destinations"
+                       if targets else "移除全部目标并关闭转发 / Remove all and disable")
+            if targets:
+                summary += "\n" + "\n".join(targets[:8]) + ("\n…" if len(targets)>8 else "")
+            if not messagebox.askyesno(window.title(),summary+
+                    "\n此账号所有公钥共用，将重启 SSH，已有会话请重新连接。\nAll keys share this policy. Restart SSH and reconnect?",
+                    parent=window,default="no"):
+                return
+            window.destroy()
+            start("forwarding",account=connection["account"],enabled=bool(targets),targets=targets,previous=original)
+        view.bind("<<TreeviewSelect>>",select)
+        for text,action in [("添加 / Add","add"),("修改 / Edit","edit"),("删除 / Remove","remove")]:
+            ttk.Button(actions,text=text,command=lambda a=action:change(a)).pack(side="left",padx=2)
+        ttk.Button(actions,text="保存并生效 / Apply",command=save).pack(side="right")
+        ttk.Button(actions,text="取消 / Cancel",command=window.destroy).pack(side="right",padx=3)
+        render()
+
     def edit_forwarding():
         enabled = forward_enabled.get()
         forward_enabled.set(not enabled)
+        if enabled:
+            try:
+                if not _saved_targets():
+                    manage_targets()
+                    return
+            except (ValueError,OSError) as exc:
+                messagebox.showerror(dialog.title(),str(exc),parent=dialog)
+                return
         action = "启用 / Enable" if enabled else "关闭 / Disable"
         if messagebox.askyesno(dialog.title(),
                 f"{action} SSH · {connection['account']}\n仅使用管理员已授权范围，同一账号的所有公钥共用。"
@@ -1521,6 +1659,9 @@ def show_remote_access(parent, get_public_ip=lambda: None, *, get_task_api=None)
                                      variable=forward_enabled,command=edit_forwarding)
     forward_button.pack(side="left", padx=(0,4))
     forward_button.state(["disabled"])
+    target_button = ttk.Button(service_bar,text="管理授权 / Targets",command=manage_targets)
+    target_button.pack(side="left",padx=(0,4))
+    target_button.state(["disabled"])
     for button in (start_service, stop_service, restart_service, refresh_service, ssh_audit_button):
         button.pack(side="left", padx=4)
     help_text = ttk.Label(

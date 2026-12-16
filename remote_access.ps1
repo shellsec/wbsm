@@ -114,28 +114,52 @@ function New-ForwardPolicy($Mode, $Ports, $Share) {
     return @{ mode=$Mode; ports=@($values | Sort-Object -Unique); share=$Share }
 }
 
-function Get-ApprovedForwarding($Program, $Config, $Saved) {
-    # Only consume a finite administrator policy. Never accept destinations from the UI.
-    $globalSettings = Invoke-Checked $Program @('-T','-f',$Config)
-    $rules = @($globalSettings | Where-Object { $_ -match '^permitopen\s+' })
-    if ($rules.Count -ne 1) { throw 'No forwarding policy. Ask the administrator to check PermitOpen.' }
-    $value = ($rules[0] -replace '^permitopen\s+', '').Trim()
-    if ($value -eq 'any') {
-        if ($Saved) {
-            $prior = Read-WbsmJson $Saved 'Forwarding'
-            if ($prior.mode -in 'api','custom') {
-                return New-ForwardPolicy $prior.mode $prior.ports $prior.share
+function Assert-ForwardTargets($Targets) {
+    if ($Targets -isnot [array] -or !$Targets.Count -or $Targets.Count -gt 32) { throw 'Invalid PermitOpen policy.' }
+    $seen = @{}
+    foreach ($target in $Targets) {
+        if ($target -isnot [string] -or $target -cnotmatch '\A([a-zA-Z0-9.-]{1,253}):([1-9][0-9]{0,4})\z' -or [int]$Matches[2] -gt 65535) {
+            throw 'PermitOpen must specify individual hosts and ports.'
+        }
+        $name = $Matches[1]
+        if ($seen.ContainsKey($target) -or $name -in 'any','none') { throw 'Invalid or duplicate forwarding target.' }
+        $seen[$target] = $true
+        if ($name -match '^[0-9.]+$') {
+            $ip = $null
+            if (![Net.IPAddress]::TryParse($name,[ref]$ip) -or $ip.ToString() -cne $name -or $name -eq '0.0.0.0') {
+                throw 'Invalid destination IPv4 address.'
+            }
+        } else {
+            foreach ($label in $name.Split('.')) {
+                if ($label -notmatch '^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$') { throw 'Invalid destination host.' }
             }
         }
-        throw 'No approved destinations. Ask the administrator to configure a restricted PermitOpen policy.'
+    }
+}
+
+function Get-ApprovedForwarding($Program, $Config, $Saved) {
+    $globalSettings = Invoke-Checked $Program @('-T','-f',$Config)
+    $rules = @($globalSettings | Where-Object { $_ -match '^permitopen\s+' })
+    if ($rules.Count -ne 1) { throw 'No forwarding policy. Check PermitOpen.' }
+    $value = ($rules[0] -replace '^permitopen\s+', '').Trim()
+    $prior = if ($Saved) { Read-WbsmJson $Saved 'Forwarding' }
+    if ($prior.managed -eq $true) {
+        if (!$prior.targets.Count) { throw 'No approved destinations.' }
+        Assert-ForwardTargets $prior.targets
+        if ($value -ne 'any') {
+            $limit = @($value -split '\s+')
+            foreach ($target in $prior.targets) {
+                if ($limit -cnotcontains $target) { throw 'Target denied by global PermitOpen policy.' }
+            }
+        }
+        return @{ mode='approved'; managed=$true; targets=@($prior.targets); share=[bool]$prior.share }
+    }
+    if ($value -eq 'any') {
+        if ($prior.mode -in 'api','custom') { return New-ForwardPolicy $prior.mode $prior.ports $prior.share }
+        throw 'No approved destinations.'
     }
     $targets = @($value -split '\s+')
-    if (!$targets.Count -or $targets.Count -gt 32) { throw 'Invalid PermitOpen policy.' }
-    foreach ($target in $targets) {
-        if ($target -notmatch '^([a-zA-Z0-9][a-zA-Z0-9.-]{0,252}):([1-9][0-9]{0,4})$' -or [int]$Matches[2] -gt 65535) {
-            throw 'PermitOpen must specify individual hosts and ports. Wildcards and unrestricted forwarding are not supported.'
-        }
-    }
+    Assert-ForwardTargets $targets
     return @{ mode='approved'; targets=$targets; share=$true }
 }
 
@@ -185,7 +209,17 @@ function Set-WbsmForwarding($Request, $Account) {
     $settings = [IO.File]::ReadAllText($config)
     $blocks = [regex]::Matches($settings,$managedBlock)
     if ($blocks.Count -ne 1 -or $settings -match '(?im)^\s*Include\s') { throw 'Expected one managed block without Include.' }
-    $policy = if ($Request.enabled) { Get-ApprovedForwarding $sshd $config $saved.Forwarding }
+    $record = $saved.Forwarding
+    $editing = $null -ne $Request.targets
+    if ($editing) {
+        if ($Request.targets -isnot [array] -or $Request.enabled -ne [bool]$Request.targets.Count) { throw 'Invalid target selection.' }
+        $prior = if ($record) { Read-WbsmJson $record 'Forwarding' }
+        $existing = if ($prior.mode -in 'api','custom') { $prior.ports | ForEach-Object { "127.0.0.1:$_" } }
+                    else { $prior.targets }
+        if (($existing -join ',') -cne ($Request.previous -join ',')) { throw 'Targets changed. Refresh before editing.' }
+        $record = @{ managed=$true; mode='approved'; targets=@($Request.targets); share=($prior.share -ne $false) } | ConvertTo-Json -Compress
+    }
+    $policy = if ($Request.enabled) { Get-ApprovedForwarding $sshd $config $record }
               else { New-ForwardPolicy 'disabled' @() $true }
     $old = $blocks[0].Value
     $userPattern = [regex]::Escape($Account)
@@ -213,8 +247,9 @@ function Set-WbsmForwarding($Request, $Account) {
         $out = @{}
         foreach ($property in $info.PSObject.Properties) { $out[$property.Name] = $property.Value }
         $out.forwarding = $policy
-        if ($Request.enabled) {
-            New-ItemProperty -LiteralPath $registry -Name Forwarding -PropertyType String -Force -Value ($policy | ConvertTo-Json -Compress) | Out-Null
+        if ($Request.enabled -or $editing) {
+            if (!$editing) { $record = $policy | ConvertTo-Json -Compress }
+            New-ItemProperty -LiteralPath $registry -Name Forwarding -PropertyType String -Force -Value $record | Out-Null
         }
         Save-ConnectionInfo $out
         Add-Content -LiteralPath $audit -Encoding UTF8 -Value "$event applied"
