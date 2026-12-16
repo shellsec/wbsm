@@ -46,6 +46,8 @@ function Get-SshAudit {
                 @{ name = $_.Name; lines = @(Get-Content -LiteralPath $_.FullName -Tail 80) }
             })
     }
+    $audit = Join-Path $sshData 'wbsm-forwarding.log'
+    if (Test-Path -LiteralPath $audit) { $events = @((Get-Content -LiteralPath $audit -Encoding UTF8 -Tail 30)) + @($events) }
     return @{ sftpAudit = [bool]$enabled; events = $events; eventError = $eventError; files = $files; logDirectory = $logDir }
 }
 
@@ -96,6 +98,101 @@ function Set-SftpAudit([bool]$Enabled) {
             throw "$failure (Configuration rollback failed: $($_.Exception.Message))"
         }
         throw $failure
+    }
+}
+
+function New-ForwardPolicy($Mode, $Ports, $Share) {
+    if ($Mode -isnot [string] -or $Mode -cnotin 'disabled','api','custom' -or $Share -isnot [bool]) { throw 'Invalid forwarding policy.' }
+    $values = @($Ports | Where-Object { $null -ne $_ })
+    if ($values.Count -gt 32 -or ($Mode -eq 'disabled' -and $values.Count) -or
+        ($Mode -eq 'api' -and $values.Count -ne 1) -or ($Mode -eq 'custom' -and !$values.Count)) {
+        throw 'Invalid forwarding port count.'
+    }
+    foreach ($p in $values) {
+        if (($p -isnot [int] -and $p -isnot [long]) -or $p -lt 1 -or $p -gt 65535) { throw 'Invalid forwarding port.' }
+    }
+    return @{ mode=$Mode; ports=@($values | Sort-Object -Unique); share=$Share }
+}
+
+function Get-ForwardLines($Policy) {
+    if ($Policy.mode -eq 'disabled') { return '    DisableForwarding yes' }
+    $targets = @($Policy.ports | ForEach-Object { "127.0.0.1:$_" }) -join ' '
+    return @('    DisableForwarding no','    AllowTcpForwarding local','    AllowAgentForwarding no',
+        '    AllowStreamLocalForwarding no','    X11Forwarding no',"    PermitOpen $targets") -join [Environment]::NewLine
+}
+
+function Get-ForwardPolicy($Block) {
+    $default = New-ForwardPolicy 'disabled' @() $true
+    if (!$Block) { return $default }
+    $raw = (Get-ItemProperty -LiteralPath $registry -Name Forwarding -ErrorAction SilentlyContinue).Forwarding
+    if (!$raw) { return $default }
+    $saved = Read-WbsmJson $raw 'Forwarding'
+    $policy = New-ForwardPolicy $saved.mode $saved.ports $saved.share
+    if (!$Block.Replace("`r`n","`n").Contains((Get-ForwardLines $policy).Replace("`r`n","`n"))) { return $default }
+    return $policy
+}
+
+function Assert-ForwardPolicy($Effective, $Policy) {
+    foreach ($line in ((Get-ForwardLines $Policy) -split '\r?\n')) {
+        $pattern = [regex]::Escape($line.Trim())
+        if ($Effective -notmatch "(?im)^$pattern\r?$") { throw "OpenSSH forwarding conflict: $line" }
+    }
+}
+
+function Set-WbsmForwarding($Request, $Account) {
+    $policy = New-ForwardPolicy $Request.mode $Request.ports $Request.share
+    $service = Get-CimInstance Win32_Service -Filter "Name='sshd'"
+    if ($service.State -ne 'Running' -or $service.PathName -notmatch '^\s*"?(.+?sshd\.exe)"?\s*$') {
+        throw 'Start standard OpenSSH first.'
+    }
+    $sshd = [Environment]::ExpandEnvironmentVariables($Matches[1])
+    $saved = Get-ItemProperty -LiteralPath $registry
+    $info = Read-WbsmJson $saved.ConnectionInfo 'ConnectionInfo'
+    if (!$info.enabled -or $info.account -ne $Account -or $Request.account -ne $Account) { throw 'Refresh the managed account first.' }
+    $config = Join-Path $sshData 'sshd_config'
+    $original = [IO.File]::ReadAllBytes($config)
+    $settings = [IO.File]::ReadAllText($config)
+    $blocks = [regex]::Matches($settings,$managedBlock)
+    if ($blocks.Count -ne 1 -or $settings -match '(?im)^\s*Include\s') { throw 'Expected one managed block without Include.' }
+    $old = $blocks[0].Value
+    $userPattern = [regex]::Escape($Account)
+    if ($old -notmatch "(?im)^Match User $userPattern\r?$" -or [regex]::Matches($old,'(?im)^\s*Match\s').Count -ne 1) {
+        throw 'Unexpected managed account block.'
+    }
+    $pattern = '(?im)^[ \t]*(?:DisableForwarding|AllowTcpForwarding|AllowAgentForwarding|AllowStreamLocalForwarding|X11Forwarding|PermitOpen)[ \t]+[^\r\n]*\r?\n'
+    $clean = [regex]::Replace($old,$pattern,'')
+    $new = $clean.Replace($endMarker, ((Get-ForwardLines $policy) + [Environment]::NewLine + $endMarker))
+    $candidate = $settings.Replace($old,$new)
+    $restart = $false
+    $audit = Join-Path $sshData 'wbsm-forwarding.log'
+    $event = "{0:o} {1} account={2} mode={3} ports={4} share={5}" -f [DateTime]::UtcNow,[Security.Principal.WindowsIdentity]::GetCurrent().Name,$Account,$policy.mode,($policy.ports -join ','),$policy.share
+    Add-Content -LiteralPath $audit -Encoding UTF8 -Value "$event requested"
+    if ([IO.File]::ReadAllText($config) -cne $settings) { throw 'Configuration changed. Refresh and retry.' }
+    [IO.File]::WriteAllBytes((Join-Path $sshData 'wbsm-forwarding.bak'),$original)
+    try {
+        [IO.File]::WriteAllText($config,$candidate)
+        Invoke-Checked $sshd @('-t','-f',$config) | Out-Null
+        $effective = (Invoke-Checked $sshd @('-T','-f',$config,'-C',"user=$Account,host=localhost,addr=127.0.0.1")) -join "`n"
+        Assert-ForwardPolicy $effective $policy
+        $restart = $true
+        Restart-Service sshd -ErrorAction Stop
+        if ((Get-Service sshd).Status -ne 'Running') { throw 'OpenSSH did not start.' }
+        $out = @{}
+        foreach ($property in $info.PSObject.Properties) { $out[$property.Name] = $property.Value }
+        $out.forwarding = $policy
+        New-ItemProperty -LiteralPath $registry -Name Forwarding -PropertyType String -Force -Value ($policy | ConvertTo-Json -Compress) | Out-Null
+        Save-ConnectionInfo $out
+        Add-Content -LiteralPath $audit -Encoding UTF8 -Value "$event applied"
+        return $out
+    } catch {
+        $reason = $_.Exception.Message
+        [IO.File]::WriteAllBytes($config,$original)
+        if ($restart) { Restart-Service sshd -ErrorAction Stop }
+        Set-ItemProperty -LiteralPath $registry -Name ConnectionInfo -Value $saved.ConnectionInfo
+        if ($saved.Forwarding) { Set-ItemProperty -LiteralPath $registry -Name Forwarding -Value $saved.Forwarding }
+        else { Remove-ItemProperty -LiteralPath $registry -Name Forwarding -ErrorAction SilentlyContinue }
+        Add-Content -LiteralPath $audit -Encoding UTF8 -Value "$event rolled-back"
+        throw $reason
     }
 }
 
@@ -208,7 +305,7 @@ function Write-Result($Value) {
 }
 
 function Save-ConnectionInfo([hashtable]$Info) {
-    New-Item -Path $registry -Force | Out-Null
+    if (!(Test-Path -LiteralPath $registry)) { New-Item -Path $registry -Force | Out-Null }
     New-ItemProperty -LiteralPath $registry -Name ConnectionInfo -PropertyType String -Force `
         -Value ($Info | ConvertTo-Json -Depth 5 -Compress) | Out-Null
 }
@@ -798,6 +895,11 @@ try {
     if ($managed.Count -gt 1) { throw 'More than one managed deployment account exists.' }
     $user = $managed | Select-Object -First 1
     if ($user) { $account = $user.Name }
+    if ($request.action -eq 'forwarding') {
+        if (!$user) { throw 'Enable remote access first.' }
+        Write-Result (Set-WbsmForwarding $request $account)
+        exit 0
+    }
     if ($request.action -eq 'browser-probe') {
         if (-not $user -or $user.Disabled -or $request.account -ne $account) { throw 'Enable or refresh the WBSM remote account first.' }
         Write-Result (Invoke-WbsmBrowserProbe $request $user)
@@ -937,7 +1039,9 @@ try {
             $computer = New-Object System.DirectoryServices.DirectoryEntry -ArgumentList "WinNT://$env:COMPUTERNAME,computer"
             $computer.Children.Remove($entry)
         }
-        Remove-ItemProperty -LiteralPath $registry -Name OpenSshOwnership,ConnectionInfo,DirectoryGrants -ErrorAction SilentlyContinue
+        $backup = Join-Path $sshData 'wbsm-forwarding.bak'
+        if (Test-Path -LiteralPath $backup -PathType Leaf) { Remove-Item -LiteralPath $backup -Force }
+        Remove-ItemProperty -LiteralPath $registry -Name OpenSshOwnership,ConnectionInfo,DirectoryGrants,Forwarding -ErrorAction SilentlyContinue
         Write-Result @{ enabled = $false; restartRequired = $restartRequired }
         exit 0
     }
@@ -980,13 +1084,15 @@ try {
     if ($matchesFound.Count -gt 1 -or ($settings.Contains($marker) -and $matchesFound.Count -ne 1)) {
         throw 'The existing remote access block could not be identified safely.'
     }
+    $policy = Get-ForwardPolicy ($matchesFound[0].Value)
+    $forwardLines = Get-ForwardLines $policy
     $block = @"
 $marker
 Match User $account
     AuthenticationMethods publickey password
     PasswordAuthentication yes
     AuthorizedKeysFile __PROGRAMDATA__/ssh/wbsm-deploy_authorized_keys
-    DisableForwarding yes
+$forwardLines
 $endMarker
 "@
     $newSettings = if ($matchesFound.Count) {
@@ -1039,7 +1145,7 @@ $endMarker
         $identity = New-Object Security.Principal.NTAccount -ArgumentList $env:COMPUTERNAME,$account
         $sid = $identity.Translate([Security.Principal.SecurityIdentifier]).Value
         $patterns = @('authenticationmethods publickey password', 'passwordauthentication yes',
-            'authorizedkeysfile __PROGRAMDATA__/ssh/wbsm-deploy_authorized_keys', 'disableforwarding yes', 'subsystem sftp .+')
+            'authorizedkeysfile __PROGRAMDATA__/ssh/wbsm-deploy_authorized_keys', 'subsystem sftp .+')
         $verification = 'Check SSH login and SFTP from the development machine.'
         try {
             $effective = (Invoke-Checked $sshd @('-T', '-f', $config, '-C', "user=$account,host=localhost,addr=127.0.0.1")) -join "`n"
@@ -1050,6 +1156,7 @@ $endMarker
             $patterns = @('subsystem sftp .+')
             $verification = 'SSH syntax and the account SID passed. User-specific authentication still needs a real SSH login test.'
         }
+        if ($patterns.Count -gt 1 -or $policy.mode -ne 'disabled') { Assert-ForwardPolicy $effective $policy }
         foreach ($pattern in $patterns) {
             if ($effective -notmatch "(?m)^$pattern\r?$") { throw "Existing SSH settings conflict with enrollment: $pattern" }
         }
@@ -1079,7 +1186,7 @@ $endMarker
             Set-Service sshd -StartupType Manual
         }
         Set-AccountDisabled $entry $false
-        $connectionInfo = @{ enabled = $true; host = $env:COMPUTERNAME; addresses = $addresses; account = $account;
+        $connectionInfo = @{ forwarding = $policy; enabled = $true; host = $env:COMPUTERNAME; addresses = $addresses; account = $account;
             ports = $ports; hostKeyFingerprints = $fingerprints; verification = $verification;
             directories = @($grants.directories | Where-Object { $_ }) + @(Get-DirectoryGrants $sid | Select-Object path, permission); services = @($grants.services | Where-Object { $_ }) }
         Save-ConnectionInfo $connectionInfo

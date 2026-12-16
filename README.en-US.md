@@ -129,6 +129,12 @@ For an internet connection, include the verified external endpoint when the gene
 
 For production work, use **Remote Access → Copy Production Approval**, next to **Remove Remote Access**, and paste the instructions separately into the AI session. Read-only checks can proceed directly. Production changes require an operation plan and explicit approval. High-risk actions require an additional confirmation. The clipboard contains only the approval instructions; enforcement depends on the AI client and Windows permissions.
 
+### SSH local forwarding
+
+In **Remote Access → SSH Forward** (next to Change Port), choose Disabled (default), API/MCP only, or up to 32 comma-separated TCP ports on the target's `127.0.0.1`. Check the displayed port when switching instances or changing API ports. Saving validates the configuration and restarts OpenSSH. Reconnect existing sessions. All keys for the managed account share this setting. A star indicates saved settings only. Review changes in SSH/SFTP Logs.
+
+With AI handoff enabled, the copied instructions include the permitted ports. For API port 8765, after checking the host key, use `ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:18765:127.0.0.1:8765 -p 22 user@host` with your actual SSH details. Test `http://127.0.0.1:18765/health` and use the configured API authentication. Close the tunnel when finished. Forwarding does not start the API, change its listening address or restrict shell networking.
+
 ### Keys and directory access
 
 In **Manage Keys**, view fingerprints, import public keys, or revoke keys for future logins. Private keys stay on the development machine.

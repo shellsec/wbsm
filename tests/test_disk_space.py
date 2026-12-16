@@ -30,6 +30,10 @@ class Space(unittest.TestCase):
             self.addCleanup(mock.stop)
         self.file=self.folder/"old.tmp"
         self.file.write_bytes(b"a"*40000)
+        # Windows creation timestamps may lead the Python wall clock by one tick.
+        clock=patch.object(ds.time,"time",return_value=time.time()+1)
+        clock.start()
+        self.addCleanup(clock.stop)
         self.actor="api:"+"0"*64
 
     def plan(self):
