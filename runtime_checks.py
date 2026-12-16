@@ -9,6 +9,7 @@ import time
 
 # SHA-256 of LF-normalized, unmodified API scripts from project releases.
 RELEASES = {
+    "653dcd54e48fa7f24446dc2d34ffd60d71130a209702011b6873fa0a9e95ef89": "1.3.60",
     "d4808d0ab7256fc60f82564621ebbc4c430036be67d7a57a3b1ca8d461019732": "1.3.59",
     "bdd0ae81fd34afce37d409b08f73a66484f2faf190534132e648dc5d7f4d680b": "1.3.58",
     "6983905b3e21bdc6c045dc131ea0c927f4d6f3e220b33940c0ec694ecec19997": "1.3.57",
@@ -220,7 +221,7 @@ def update_api(core, owner, scope):
             if ("--no-auth" in cmd) == settings["auth_enabled"]:
                 raise RuntimeError("Authentication settings changed. Stop the API before syncing.")
             if scope == "network" and (not settings["auth_enabled"] or len(settings["api_key"]) < 16
-                                       or settings["api_key"] == "change-me-in-production"):
+                                       or (settings["api_key"] == "change-me-in-production" and not settings.get("default_key_confirmed"))):
                 raise RuntimeError("Check network API credentials before syncing.")
 
         def stop():

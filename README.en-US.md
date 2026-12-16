@@ -169,7 +169,7 @@ Copy AI Connection includes the task API process status, access scope, port, and
 
 1. Click **Start API / MCP** in the main window. WBSM extracts its bundled script on first use. The service requires Python, FastAPI, and Uvicorn.
 2. **Access scope** defaults to **Local only** at `http://127.0.0.1:8765/mcp`. Use **Copy MCP URL** or **Open API Page**.
-3. To connect directly from another machine, set a dedicated API key, change the access scope, and restart the API. Send the key in the `X-API-Key` HTTP header.
+3. For network access, enable authentication, save a key, change the scope and restart API/MCP. Send the key in `X-API-Key`. A unique, randomly generated key is recommended. The public default `change-me-in-production` requires explicit confirmation in Authentication settings. Anyone who can reach the service knows this key and may control tasks. Use it only for isolated tests. Disk operations and program updates still require a custom primary key.
 
 Authenticated `GET /program/update` checks for updates. Send `POST /program/update` with no body and a custom API key to queue an update to the latest official release. The running Windows single-file desktop app checks the official release, waits for queued tasks and workflows, then installs and restarts if a newer release is available. HTTP 202 means the request is queued.
 **Host Diagnostics**, beside **Ports/Processes**, collects CPU, available memory, disk space, boot time, RDP and OpenSSH service status, local TCP listeners, and task process status. Use the desktop report, authenticated `GET /host/diagnostics`, or MCP `get_host_diagnostics` with API authentication enabled. The report reflects the target host. Check client reachability and login from the development machine.

@@ -30,6 +30,18 @@ class ApiAccessScopeTests(unittest.TestCase):
             main.start_api_server("local")
             self.assertIn("--no-auth", launch.call_args.kwargs["extra_args"])
 
+    def test_explicit_default_key_consent(self):
+        config={"auth":{"enabled":True,"key":"change-me-in-production","default_key_confirmed":True}}
+        with patch.object(main,"get_api_server_script_path",return_value="api.py"), patch.object(
+                main,"load_api_config",return_value=config), patch.object(main,"start_script") as launch:
+            main.start_api_server("network")
+            self.assertIn("--allow-default-key",launch.call_args.kwargs["extra_args"])
+            self.assertNotIn("--no-auth",launch.call_args.kwargs["extra_args"])
+            config["auth"]["default_key_confirmed"]=False
+            launch.reset_mock()
+            main.start_api_server("network")
+            launch.assert_not_called()
+
     def test_legacy_saved_lan_address_does_not_override_local_scope(self):
         existing = {"call": {"base_url": "http://192.0.2.10:8765"}}
         with patch.object(main, "load_api_config", return_value=existing), patch.object(

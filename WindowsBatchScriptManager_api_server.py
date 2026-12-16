@@ -95,7 +95,7 @@ from pathlib import Path
 try:
     from version import __version__
 except ImportError:
-    __version__ = "1.3.60"
+    __version__ = "1.3.61"
 
 ROOT = Path(__file__).resolve().parent
 # 主程序：有 main.py 时用当前 Python 跑 CLI，避免拉起需 UAC 的 GUI exe（WinError 740）
@@ -1970,6 +1970,7 @@ def main():
     p.add_argument("--host", default="127.0.0.1", help="Bind host (default 127.0.0.1=local only; use 0.0.0.0 for external access)")
     p.add_argument("--port", type=int, default=8765, help="Port")
     p.add_argument("--api-key", default=None, help="API key (override env API_KEY)")
+    p.add_argument("--allow-default-key", action="store_true", help="Explicitly allow the public default key for network access")
     p.add_argument("--no-auth", action="store_true", help="Disable authentication; all endpoints (list/start/stop/etc.) can be called without X-API-Key")
     p.add_argument("--docs", action="store_true", help="Enable HTML API/MCP docs page at / (default: on)")
     p.add_argument("--no-docs", action="store_true", help="Disable HTML docs page; / returns JSON only")
@@ -1984,7 +1985,7 @@ def main():
         loopback = ipaddress.ip_address(a.host).is_loopback
     except ValueError:
         loopback = a.host.lower() == "localhost"
-    if not loopback and (DISABLE_AUTH or len(API_KEY) < 16 or API_KEY == "change-me-in-production"
+    if not loopback and (DISABLE_AUTH or len(API_KEY) < 16 or (API_KEY == "change-me-in-production" and not a.allow_default_key)
                          or any(char.isspace() for char in API_KEY)):
         p.error("Network access requires authentication and a custom API key of at least 16 characters with no whitespace.")
     global ENABLE_DOCS

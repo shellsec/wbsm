@@ -2667,10 +2667,14 @@ def start_api_server(access_scope="local") -> Optional[subprocess.Popen]:
     settings = read_api_server_launch_settings(path)
     key = settings["api_key"]
     enabled = settings["auth_enabled"]
-    if host == "0.0.0.0" and (not enabled or len(key) < 16 or key == "change-me-in-production"):
+    confirmed = key == "change-me-in-production" and settings.get("default_key_confirmed") is True
+    if host == "0.0.0.0" and (not enabled or len(key) < 16 or any(c.isspace() for c in key)
+                              or (key == "change-me-in-production" and not confirmed)):
         _set_start_error("Network access requires authentication and a custom API Key of at least 16 characters.")
         return None
     args = f"--docs --host {host}" + ("" if enabled else " --no-auth")
+    if host == "0.0.0.0" and confirmed:
+        args += " --allow-default-key"
     return start_script(path, work_dir, "python", detach_on_windows=True, extra_args=args,
                         env_vars=f"API_KEY={key}" if key else None)
 
@@ -2739,6 +2743,7 @@ def read_api_server_launch_settings(script_path: Optional[str] = None) -> dict:
     return {
         "port": port,
         "api_key": api_key,
+        "default_key_confirmed": saved_key == "change-me-in-production" and auth.get("default_key_confirmed") is True,
         "auth_enabled": not disable_auth and auth.get("enabled", True) is not False,
         "auth_header": _API_AUTH_HEADER,
     }
@@ -6582,12 +6587,13 @@ class BatchManagerApp(TaskFeatureMixin):
         if scope == "network":
             settings = read_api_server_launch_settings()
             key = settings["api_key"]
-            if not settings["auth_enabled"] or len(key) < 16 or key == "change-me-in-production":
+            if (not settings["auth_enabled"] or len(key) < 16 or any(c.isspace() for c in key)
+                    or (key == "change-me-in-production" and not settings.get("default_key_confirmed"))):
                 self._refresh_api_scope_picker()
                 messagebox.showwarning(
                     self._task_text("API / MCP 鉴权设置", "API / MCP Authentication"),
-                    self._task_text("请先开启鉴权并设置至少 16 字符的自定义 API Key。",
-                                    "Enable authentication and set a custom API key of at least 16 characters first."),
+                    self._task_text("请先在鉴权设置中开启鉴权，保存并确认 API Key。",
+                                    "Enable authentication and confirm your API key in authentication settings first."),
                     parent=self.root,
                 )
                 return
@@ -8205,7 +8211,7 @@ class BatchManagerApp(TaskFeatureMixin):
 
         def save():
             value = key.get().strip()
-            if enabled.get() and (len(value) < 16 or value == "change-me-in-production"
+            if enabled.get() and (len(value) < 16
                                   or any(char.isspace() for char in value)):
                 messagebox.showwarning(title, self._task_text(
                     "请输入至少 16 个字符且不含空白的自定义 API Key，或点击随机生成。",
@@ -8218,7 +8224,14 @@ class BatchManagerApp(TaskFeatureMixin):
                     "Network access requires authentication. Set access scope to Local only first."),
                     parent=dialog)
                 return
-            config = {**self._api_config, "auth": {"enabled": enabled.get(), "key": value}}
+            confirmed = enabled.get() and value == "change-me-in-production"
+            if confirmed and not messagebox.askyesno(title, self._task_text(
+                    "这是公开的默认密钥。允许其他机器访问时，任何能连接到 API 的人都可能控制任务。仍要保存并允许使用此密钥吗？",
+                    "This default key is public. Anyone who can reach the API may control tasks when network access is enabled. Save and allow this key?"),
+                    parent=dialog, default="no"):
+                return
+            config = {**self._api_config, "auth": {"enabled": enabled.get(), "key": value,
+                                                    "default_key_confirmed": confirmed}}
             if not save_api_config(config):
                 messagebox.showerror(title, self._task_text("保存鉴权设置失败。", "Could not save authentication settings."),
                                      parent=dialog)

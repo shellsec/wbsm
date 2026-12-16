@@ -175,7 +175,7 @@ ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:18765:127.0.0.1:8765 -p 22 user@
 
 1. 在主界面 **API / MCP** 区域点击 **启动 API / MCP**。首次启动会释放内置脚本。服务需要系统 Python、FastAPI 和 Uvicorn。
 2. 「访问范围」默认是「仅本机」，MCP 地址为 `http://127.0.0.1:8765/mcp`。可点「复制 MCP 地址」或「打开 API 页面」。
-3. 需要其他机器直连时，先配置专用 API Key，再切换访问范围并重启 API。HTTP 请求带上 `X-API-Key`。
+3. 其他机器直连时，启用鉴权并保存密钥，再切换访问范围、重启 API/MCP。请求携带 `X-API-Key`。推荐随机生成专用密钥。默认值 `change-me-in-production` 可在「API / MCP 鉴权设置」中确认风险后保存。该值公开，任何能访问接口的人都可能控制任务，仅建议在隔离测试环境使用。磁盘管理和程序升级等接口仍要求配置自定义主密钥。
 
 通过鉴权的 `GET /program/update` 检查更新。直接调用 `POST /program/update` 即可排队升级到最新正式版，提交自定义 API Key 即可，请求体可省略。正在运行的 Windows 单文件桌面版会检查官方发布，发现新版后等待队列和任务串联完成，再安装并重启。HTTP 202 表示请求已排队。
 「端口／进程」旁的「远程体检」可查看 CPU、可用内存、磁盘空间、开机时间、RDP 和 OpenSSH 服务状态、本机 TCP 监听端口及任务进程状态。启用 API 鉴权后，可通过 `GET /host/diagnostics` 或 MCP `get_host_diagnostics` 读取同一份只读报告。客户端连通性和登录结果需从开发机验证。
