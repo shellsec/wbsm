@@ -68,6 +68,7 @@ Task management, SSH maintenance and the optional task MCP are separate entry po
 
 ## What you can do
 
+- Right-click selected tasks to move to the top (Alt+Home), bottom (Alt+End), or a specific position. Alt+↑/↓ moves each selection one row. Positions start at 1 in the visible list. Hidden tasks keep their slots and the order is saved automatically.
 - Start, stop, and restart tasks in groups. View ports, logs, and execution history.
 - When multiple WBSM installations run side by side, API controls match the service process to the current installation.
 - API status checks also cache empty results. OpenSSH status is read directly from the Windows service manager.

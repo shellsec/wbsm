@@ -598,6 +598,10 @@ LANGUAGES = {
         "msg_template_deleted": "模板「%s」已删除",
         "title_template_manager": "模板管理",
         "label_template_name": "模板名称:",
+        "menu_move_top": "移到顶部 (Alt+Home)",
+        "menu_move_bottom": "移到底部 (Alt+End)",
+        "menu_move_position": "移动到指定位置…",
+        "menu_move_prompt": "选中任务在当前可见列表中的起始位置（1–%d）",
         "menu_move_up": "上移 (Alt+↑)",
         "menu_move_down": "下移 (Alt+↓)",
         "status_crash_loop": "频繁崩溃",
@@ -1162,6 +1166,10 @@ LANGUAGES = {
         "msg_template_deleted": "Template '%s' deleted",
         "title_template_manager": "Template Manager",
         "label_template_name": "Template Name:",
+        "menu_move_top": "Move to Top (Alt+Home)",
+        "menu_move_bottom": "Move to Bottom (Alt+End)",
+        "menu_move_position": "Move to Position…",
+        "menu_move_prompt": "First selected row in the visible list (1–%d)",
         "menu_move_up": "Move Up (Alt+↑)",
         "menu_move_down": "Move Down (Alt+↓)",
         "status_crash_loop": "Crash Loop",
@@ -5626,6 +5634,29 @@ class TailLogDialog(tk.Toplevel):
 # GUI
 # ---------------------------------------------------------------------------
 
+def _task_move_order(visible, selected, action, position=None):
+    """Return source indices in destination order, leaving hidden slots untouched."""
+    picked = [i for i in visible if i in selected]
+    rest = [i for i in visible if i not in selected]
+    if not picked or not rest:
+        return visible
+    if action in (-1, 1):
+        order = list(visible)
+        steps = range(1, len(order)) if action == -1 else range(len(order)-2, -1, -1)
+        for i in steps:
+            j = i + action
+            if order[i] in selected and order[j] not in selected:
+                order[i], order[j] = order[j], order[i]
+        return order
+    if action == "top":
+        return picked + rest
+    if action == "bottom":
+        return rest + picked
+    if action == "position" and position is not None and 1 <= position <= len(rest)+1:
+        return rest[:position-1] + picked + rest[position-1:]
+    return visible
+
+
 class BatchManagerApp(TaskFeatureMixin):
     def __init__(self, start_minimized_cli: bool = False, maintenance_cli: bool = False):
         self._start_minimized_cli = bool(start_minimized_cli)
@@ -6431,9 +6462,7 @@ class BatchManagerApp(TaskFeatureMixin):
         self.root.bind("<F6>", lambda e: self._on_start_all())
         self.root.bind("<F7>", lambda e: self._on_stop_all())
         self.root.bind("<Control-f>", lambda e: self._focus_search())
-        # Alt+Up/Down：移动选中行上下排序
-        self.tree.bind("<Alt-Up>", lambda e: self._on_move_row(-1))
-        self.tree.bind("<Alt-Down>", lambda e: self._on_move_row(1))
+        self._bind_move_keys()
 
         # 详情
         self.detail_frame = ttk.LabelFrame(pan, text=self._lang["detail_label"])
@@ -7673,31 +7702,61 @@ class BatchManagerApp(TaskFeatureMixin):
             self._drag_in_progress = False
         self._drag_start_item = None
 
-    def _on_move_row(self, direction: int):
-        """Alt+Up/Down 移动选中行的顺序。direction=-1 上移，+1 下移。筛选时与相邻可见项交换。"""
-        rows = self._get_selected_rows()
-        if not rows:
-            return
-        idx = rows[0]
-        visible_indices = [i for i, _it in self._iter_visible_items()]
+    def _bind_move_keys(self):
+        self.tree.bind("<Alt-Home>", lambda e: self._on_move_row("top"))
+        self.tree.bind("<Alt-End>", lambda e: self._on_move_row("bottom"))
+        self.tree.bind("<Alt-Up>", lambda e: self._on_move_row(-1))
+        self.tree.bind("<Alt-Down>", lambda e: self._on_move_row(1))
+
+    def _on_move_row(self, action):
+        from tkinter import simpledialog
+
+        def snapshot():
+            ids = {self._item_id_from_tree_iid(iid) for iid in self.tree.selection()}
+            visible = [i for i, _ in self._iter_visible_items()]
+            return visible, {i for i in visible if self.items[i]["id"] in ids}
+
+        visible, selected = snapshot()
+        if not selected or len(selected) == len(visible):
+            return "break"
+        position = None
+        if action == "position":
+            limit = len(visible) - len(selected) + 1
+            original = [it["id"] for it in self.items]
+            position = simpledialog.askinteger(
+                self._lang["menu_move_position"], self._lang["menu_move_prompt"] % limit,
+                minvalue=1, maxvalue=limit, initialvalue=visible.index(min(selected))+1, parent=self.root)
+            if position is None or original != [it["id"] for it in self.items] or snapshot() != (visible, selected):
+                return "break"
+        order = _task_move_order(visible, selected, action, position)
+        if order == visible:
+            return "break"
+        updated = self.items.copy()
+        for dest, src in zip(visible, order):
+            updated[dest] = self.items[src]
         try:
-            pos = visible_indices.index(idx)
-        except ValueError:
-            return
-        new_pos = pos + direction
-        if new_pos < 0 or new_pos >= len(visible_indices):
-            return
-        other = visible_indices[new_pos]
-        self.items[idx], self.items[other] = self.items[other], self.items[idx]
+            expected = CONFIG_PATH.read_bytes()
+            if CONFIG_PATH.stat().st_mtime != self._config_mtime:
+                self._check_config_changed()
+                self.status_var.set(self._lang["status_config_save_failed"])
+                return "break"
+        except OSError:
+            self.status_var.set(self._lang["status_config_save_failed"])
+            return "break"
+        if not save_config([config_item_to_save(it) for it in updated], expected=expected):
+            self.status_var.set(self._lang["status_config_save_failed"])
+            return "break"
+        self.items[:] = updated
+        try:
+            self._config_mtime = CONFIG_PATH.stat().st_mtime
+        except OSError:
+            pass
         self._sync_tree(force_rebuild=True)
-        self._save_config()
-        moved_id = self.items[other].get("id")
-        for child in self.tree.get_children():
-            if self._item_id_from_tree_iid(child) == moved_id:
-                self.tree.selection_set(child)
-                self.tree.focus(child)
-                self.tree.see(child)
-                break
+        moved = self.tree.selection()
+        if moved:
+            focus = moved[-1] if action in ("bottom", 1) else moved[0]
+            self.tree.focus(focus)
+            self.tree.see(focus)
         return "break"
 
     def _on_tree_right_click(self, event):
@@ -7731,8 +7790,17 @@ class BatchManagerApp(TaskFeatureMixin):
         ctx.add_command(label=self._lang["menu_manage_templates"], command=self._on_manage_templates)
         # 移动排序
         if it:
-            ctx.add_command(label=self._lang["menu_move_up"], command=lambda: self._on_move_row(-1))
-            ctx.add_command(label=self._lang["menu_move_down"], command=lambda: self._on_move_row(1))
+            visible = [i for i, _ in self._iter_visible_items()]
+            selected = set(rows).intersection(visible)
+            ctx.add_separator()
+            for key, action in (("top","top"), ("up",-1), ("down",1),
+                                ("bottom","bottom"), ("position","position")):
+                enabled = (0 < len(selected) < len(visible) if action == "position"
+                           else _task_move_order(visible, selected, action) != visible)
+                ctx.add_command(label=self._lang["menu_move_" + key],
+                                state=tk.NORMAL if enabled else tk.DISABLED,
+                                command=lambda move=action: self._on_move_row(move))
+            ctx.add_separator()
         # 复制菜单
         if it:
             copy_menu = tk.Menu(ctx, tearoff=0)
