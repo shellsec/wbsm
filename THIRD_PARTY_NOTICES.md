@@ -2,6 +2,16 @@
 
 WBSM is licensed under **Apache-2.0**. Third-party components retain their original licenses. Attribution notices for incorporated code are kept in `third_party_licenses/historical/`.
 
+## Winapp2 cache data
+
+[Winapp2](https://github.com/MoscaDotTo/Winapp2) contributors license their data under
+[CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/).
+The separate dataset in winapp2_cache_data.py retains this license. It is derived from
+[Winapp2.ini v251109 distributed with WindowsCleaner v6.6.4](https://github.com/darkmatter2048/WindowsCleaner/blob/v6.6.4/src-tauri/resources/Winapp2.ini).
+WBSM filters cache directory entries, normalizes paths, removes duplicates and omits commands
+and registry operations. Run `python build_cache_catalog.py path/to/Winapp2.ini` to regenerate the data.
+The executable includes the generated data and this notice.
+
 ## Review scope and result
 
 Repository commit authors at this review were shellsec (two email identities). No other commit authors appeared in the available Git history. This checks recorded provenance, not a guarantee that every historical line's origin can be established. The original MIT notice is retained. No dependency licensing conflict was identified in the components reviewed below. Optional components installed separately must still be reviewed for the versions actually deployed.

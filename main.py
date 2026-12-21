@@ -376,8 +376,7 @@ LANGUAGES = {
         "btn_notification": "通知配置",
         "btn_stop_all_batch": "停止软件外所有批处理",
         "btn_open_tool_folder": "打开工具目录",
-        "btn_disk_cleanup": "一键清理 C 盘",
-        "btn_scan_caches": "磁盘空间管理",
+        "btn_disk_cleanup": "一键垃圾清理",
         "msg_clear_invalid_confirm": "发现 %d 个路径失效或无效的项（脚本不存在或路径为空），是否一键删除？",
         "msg_no_invalid": "未发现路径失效或无效的项。",
         "status_cleared_invalid": "已清除 %d 个无效项",
@@ -946,8 +945,7 @@ LANGUAGES = {
         "btn_notification": "Notifications",
         "btn_stop_all_batch": "Stop All Batch",
         "btn_open_tool_folder": "Open tool folder",
-        "btn_disk_cleanup": "Clean up C: drive",
-        "btn_scan_caches": "Disk space",
+        "btn_disk_cleanup": "One-click cleanup (C:)",
         "msg_clear_invalid_confirm": "Found %d items with missing or invalid script path (file not found or path empty). Delete them?",
         "msg_no_invalid": "No invalid items found.",
         "status_cleared_invalid": "Cleared %d invalid items",
@@ -6110,6 +6108,10 @@ class BatchManagerApp(TaskFeatureMixin):
         self._settings_menu.add_command(
             label=self._task_text("AI 操作审批", "AI operation approvals"), command=self._show_ai_operations,
         )
+        if sys.platform == "win32":
+            self._settings_menu.add_command(label=self._task_text("远程清理审批", "Remote cleanup approvals"),
+                                            command=self._review_cleanup_requests)
+            self._cleanup_review_index = self._settings_menu.index("end")
         self._settings_menu.add_separator()
         self._settings_menu.add_command(label=self._lang.get("menu_restore_bak", "从上次备份恢复配置"), command=self._on_restore_config_bak)
         self._settings_menu.add_command(label=self._lang.get("menu_global_hotkeys", "快捷键说明"), command=self._on_show_hotkeys)
@@ -6215,16 +6217,11 @@ class BatchManagerApp(TaskFeatureMixin):
         self.btn_open_tool_folder = ttk.Button(row1b, text=self._lang["btn_open_tool_folder"], command=self._on_open_tool_folder)
         self.btn_open_tool_folder.pack(side=tk.LEFT, padx=2)
         self.btn_disk_cleanup = None
-        self.btn_scan_caches = None
         if sys.platform == "win32":
             self.btn_disk_cleanup = ttk.Button(
                 row1b, text=self._cleanup_button_text(), command=self._on_disk_cleanup
             )
             self.btn_disk_cleanup.pack(side=tk.LEFT, padx=2)
-            self.btn_scan_caches = ttk.Button(
-                row1b, text=self._lang["btn_scan_caches"], command=self._on_scan_caches,
-            )
-            self.btn_scan_caches.pack(side=tk.LEFT, padx=2)
         # API 服务（独立管理，默认 WindowsBatchScriptManager_api_server.py，不加入任务列表）
         row_api = ttk.Frame(ops_block)
         row_api.pack(fill=tk.X, pady=(0, 3))
@@ -6598,7 +6595,7 @@ class BatchManagerApp(TaskFeatureMixin):
                     heading += " · " + time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(response_at))
                 sections.append(f"{heading}\n{it['_http_response']}")
         if self._disk_cleanup_log:
-            heading = self._task_text("C 盘清理日志", "C: drive cleanup log")
+            heading = self._task_text("垃圾清理日志", "Cleanup log")
             sections.append("\n".join([heading, *self._disk_cleanup_log]))
             height = 8
         if len(sections) > 1 or self._disk_cleanup_log:
@@ -6879,7 +6876,6 @@ class BatchManagerApp(TaskFeatureMixin):
         self.btn_open_tool_folder.config(text=self._lang["btn_open_tool_folder"])
         if self.btn_disk_cleanup is not None:
             self.btn_disk_cleanup.config(text=self._cleanup_button_text())
-            self.btn_scan_caches.config(text=self._lang["btn_scan_caches"])
         if getattr(self, "btn_restart_self", None):
             self.btn_restart_self.config(text=self._lang["btn_restart_self"])
         if getattr(self, "btn_shutdown", None):
@@ -6983,6 +6979,9 @@ class BatchManagerApp(TaskFeatureMixin):
                         menubar.entryconfig(i, label=self._lang.get("menu_settings", "设置"))
                         if getattr(self, "_settings_menu", None):
                             self._settings_menu.entryconfig(0, label=self._lang.get("menu_refresh_interval", "刷新间隔"))
+                            if hasattr(self, "_cleanup_review_index"):
+                                self._settings_menu.entryconfig(self._cleanup_review_index,
+                                    label=self._task_text("远程清理审批", "Remote cleanup approvals"))
                             if hasattr(self, "_restore_api_script_menu_index"):
                                 self._settings_menu.entryconfig(
                                     self._restore_api_script_menu_index,
@@ -9565,7 +9564,7 @@ class BatchManagerApp(TaskFeatureMixin):
                 traceback.print_exc(file=f)
             messagebox.showerror("Error", str(e), parent=self.root)
 
-    def _do_add_manual(self, cleanup_drive=None):
+    def _do_add_manual(self):
         """直接打开编辑对话框，支持手动输入路径/URL/进程名。"""
         initial = {
             "name": "",
@@ -9578,10 +9577,6 @@ class BatchManagerApp(TaskFeatureMixin):
             "auto_restart": False,
             "log_output": False,
         }
-        if cleanup_drive:
-            import disk_automation
-            initial.update(script_type="disk_cleanup", cleanup_policy=disk_automation.one_click(cleanup_drive),
-                           schedule_enabled=True, schedule_type="weekly",schedule_weekday=6,schedule_time="03:00")
         # 对话框打开期间暂停主窗口刷新，避免扫描进程卡顿输入
         was_paused = self._refresh_paused
         if not was_paused:
@@ -10678,9 +10673,9 @@ class BatchManagerApp(TaskFeatureMixin):
         self._on_select(None)
         self.detail_text.see(tk.END)
 
-    def _on_scan_caches(self):
+    def _review_cleanup_requests(self):
         import disk_ui
-        return disk_ui.show(self, sys.modules[__name__])
+        return disk_ui.review_requests(self, sys.modules[__name__])
 
     def _cleanup_button_text(self):
         if "quick" in getattr(self,"_disk_jobs",{}):

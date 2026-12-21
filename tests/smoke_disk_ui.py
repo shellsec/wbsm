@@ -11,53 +11,45 @@ import main
 import disk_space as ds
 
 
-def wait(panel):
-    deadline=time.monotonic()+15
-    while panel.busy:
-        assert time.monotonic()<deadline
-        panel.win.update()
-        time.sleep(.02)
-    panel.win.update()
-
-
 def check(folder):
     root=tk.Tk()
     root.withdraw()
-    errors=[]
-    root.report_callback_exception=lambda *args:errors.append(args)
-    app=main.BatchManagerApp.__new__(main.BatchManagerApp)
-    app.root=root
-    app._current_language="zh-CN"
-    logs=[]
-    app._append_disk_cleanup_log=logs.append
-    cache=folder/"dummy"
-    cache.mkdir()
-    test=cache/"a.tmp"
-    test.write_bytes(b"x"*1000000)
-    with patch.object(main,"CONFIG_PATH",folder/"test.json"),patch.object(ds,"catalog",lambda:[ds.Rule("Temp",cache,days=0)]),patch.object(ds,"protected",return_value=()),patch("disk_ui.messagebox.askyesno",return_value=True):
-        panel=app._on_scan_caches()
-        wait(panel)
-        if folder.drive!=panel.drive.get():
-            panel.drive.set(folder.drive)
-            panel.scan()
-            wait(panel)
-        panel.recommend()
-        panel.clean()
-        wait(panel)
-        assert not test.exists(),(logs,errors,panel.status.get())
-        test.write_bytes(b"abc")
-        plan=ds.query(main,"api:"+"a"*64,"preview_disk_cleanup",{"drive":folder.drive})
-        ds.query(main,plan["actor"],"request_disk_cleanup",{"id":plan["id"]})
-        panel.book.select(5)
-        root.update()
-        panel.tables[5].selection_set(panel.tables[5].get_children())
-        panel.approve()
-        wait(panel)
-        assert not test.exists() and not errors,(logs,errors)
-        assert len(logs)==2
-        print(logs)
-        panel.close()
-    root.destroy()
+    try:
+        app=main.BatchManagerApp.__new__(main.BatchManagerApp)
+        app.root=root
+        app._current_language="zh-CN"
+        app._disk_jobs={}
+        logs=[]
+        app._append_disk_cleanup_log=logs.append
+        app._set_execution_status=lambda message: None
+        cache=folder/"dummy"
+        cache.mkdir()
+        sample=cache/"a.tmp"
+        sample.write_bytes(b"abc")
+        assert not hasattr(app,"_on_scan_caches")
+        with patch.object(main,"CONFIG_PATH",folder/"test.json"), \
+             patch.object(ds,"catalog",lambda:[ds.Rule("Temp",cache,days=0)]), \
+             patch.object(ds,"extra_rules",return_value=[]),patch.object(ds,"protected",return_value=()), \
+             patch("disk_ui.messagebox.askyesnocancel",side_effect=[None,False,True]):
+            def request():
+                plan=ds.query(main,"api:"+"a"*64,"preview_disk_cleanup",{"drive":folder.drive})
+                ds.query(main,plan["actor"],"request_disk_cleanup",{"id":plan["id"]})
+            request()
+            app._review_cleanup_requests()
+            assert sample.exists() and len(ds.history(main,pending=True))==1
+            app._review_cleanup_requests()
+            assert sample.exists() and not ds.history(main,pending=True)
+            request()
+            app._review_cleanup_requests()
+            deadline=time.monotonic()+10
+            while app._disk_jobs:
+                assert time.monotonic()<deadline
+                root.update()
+                time.sleep(.02)
+            assert not sample.exists() and len(logs)==1,logs
+            print("Remote cleanup cancel, reject, approval OK")
+    finally:
+        root.destroy()
 
 
 if __name__=="__main__":

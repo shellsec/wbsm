@@ -36,6 +36,7 @@ RECOMMENDED = tuple(LABELS)[:6]
 
 def one_click(drive="C:"):
     p = defaults(drive)
+    p["days"] = 0
     p["categories"] = [*RECOMMENDED,"extended","dev","wps"]
     if drive == Path(os.environ["SystemRoot"]).drive:
         p["categories"].append("hibernate")
@@ -59,6 +60,21 @@ def category(rule):
             "WER":"reports", "WER system":"reports", "Crash dumps":"dumps"}.get(rule.name)
 
 
+def report_category(rule):
+    if rule.report:
+        return rule.report
+    key = category(rule)
+    if key == "extended":
+        if rule.name in ("Old prefetch","CBS archives","Delivery cache","Update cache"):
+            return "system"
+        if rule.name in ("Opera","Opera GX","Internet cache"):
+            return "browser"
+        if rule.name.startswith(("Intel ","NVIDIA ","DirectX ")):
+            return "graphics"
+        return "apps"
+    return key or "extended"
+
+
 def defaults(drive="C:"):
     return dict(drive=drive, days=7, categories=list(RECOMMENDED), low=15, alert=5,
                 monitor=False, only_low=False, cooldown=24)
@@ -68,7 +84,7 @@ def validate(p):
     if not isinstance(p, dict) or set(p) != set(defaults()) or not re.fullmatch("[A-Z]:",str(p["drive"])):
         raise ValueError("Invalid policy")
     for k, limit in (("days",3650), ("low",1000000), ("alert",1000000), ("cooldown",720)):
-        if type(p[k]) is not int or not (7 if k=="days" else 1) <= p[k] <= limit:
+        if type(p[k]) is not int or not (0 if k=="days" else 1) <= p[k] <= limit:
             raise ValueError(k)
     if p["alert"] > p["low"] or any(type(p[k]) is not bool for k in ("only_low","monitor")):
         raise ValueError("alert")
@@ -217,10 +233,10 @@ def summary(app,r):
     if r.get("freeAfter") is not None:
         msg += " · "+r["drive"]+t(" 剩余 "," free ")+size(r["freeAfter"])
     msg += "\n"+t("已删除 ","Deleted ")+str(r["deleted"])+t(" 个文件"," files")+" ("+size(r["logical"])+")"
-    wps = r.get("breakdown",{}).get("WPS backups")
-    if wps is not None:
-        msg += t("\nWPS 旧备份 ","\nOld WPS backups ")+size(wps)
-    elif any(row["name"]=="WPS backups" for row in r["rows"]):
+    labels = dict(LABELS,system=("系统缓存","System caches"))
+    for key,total in sorted(r.get("byCategory",{}).items(),key=lambda pair:-pair[1]["bytes"]):
+        msg += "\n"+t(*labels[key])+f' ×{total["files"]} · '+size(total["bytes"])
+    if "WPS backups" not in r.get("breakdown",{}) and any(row["name"]=="WPS backups" for row in r["rows"]):
         msg += t("\nWPS 备份未删除","\nWPS backups untouched")
     if r.get("hibernation"):
         msg += "\n"+power_text(t,r["hibernation"])
@@ -228,8 +244,10 @@ def summary(app,r):
         msg += t(" · 跳过 "," · Skipped ")+str(r["skipped"])
     if r.get("busyCategories") or r.get("protectedCategories"):
         msg += t(" · 占用或保护目录 "," · Busy/protected folders ")+str(r.get("busyCategories",0)+r.get("protectedCategories",0))
+    if r["state"]=="partial":
+        msg = t("部分完成 · ","Partial · ")+msg
     if r["state"]=="cancelled":
-        msg += t("\n扫描不完整或已取消","\nIncomplete or cancelled")
+        msg = t("扫描不完整或已取消 · ","Incomplete or cancelled · ")+msg
     if r["state"]=="empty":
         msg += t("\n暂无符合条件的过期缓存","\nNo eligible old caches")
     return msg
@@ -237,7 +255,6 @@ def summary(app,r):
 
 def quick(app,core):
     # Local desktop toolbar only. Never manufacture an approved scheduled task.
-    from tkinter import messagebox
     if app._maintenance_active or getattr(app,"_task_closing",False) or getattr(app,"_update_busy",False):
         app._set_execution_status(app._task_text("维护或更新中","Maintenance or update in progress"))
         return
@@ -273,15 +290,14 @@ def quick(app,core):
             return
         jobs.pop("quick",None)
         app.btn_disk_cleanup.configure(text=app._cleanup_button_text())
-        error = isinstance(r,Exception)
-        message = str(r) if error else summary(app,r)
+        if isinstance(r,ds.DriveBusy):
+            message = app._task_text("C 盘正在清理，已跳过","C: cleanup already running, skipped")
+        elif isinstance(r,Exception):
+            message = app._task_text("垃圾清理失败 · ","Cleanup failed · ")+str(r)
+        else:
+            message = summary(app,r)
         app._set_execution_status(message.replace("\n"," · "))
         app._append_disk_cleanup_log(message.replace("\n"," · "))
-        panel = getattr(app,"disk_window",None)
-        if panel and panel.win.winfo_exists() and not panel.busy:
-            panel.update_capacity()
-            panel.refresh()
-        (messagebox.showerror if error else messagebox.showinfo)(app._task_text("一键清理 C 盘","Clean up C:"),message,parent=app.root)
 
     threading.Thread(target=work,daemon=False).start()
     app.root.after(200,finish)
@@ -386,17 +402,9 @@ def start(app,core,item,trigger):
         app._set_execution_status(message)
         app._append_disk_cleanup_log(message)
         app._sync_tree()
-        panel = getattr(app,"disk_window",None)
-        if panel and panel.win.winfo_exists() and not panel.busy:
-            panel.update_capacity()
-            panel.refresh()
     threading.Thread(target=work,daemon=False).start()
     app.root.after(200,finish)
 
 
 def manual(app,core,item):
-    from tkinter import messagebox
-    if not approved(core,item):
-        messagebox.showwarning("WBSM",app._task_text("请重新编辑并确认清理设置","Confirm cleanup settings locally"),parent=app.root)
-        return
     start(app,core,item,"manual")

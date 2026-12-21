@@ -211,9 +211,9 @@ class Cleanup(unittest.TestCase):
                     self.assertLess(time.monotonic(),deadline)
                 guard.assert_called_once_with("C:")
                 error.assert_not_called()
-                show.assert_called_once()
+                show.assert_not_called()
                 self.assertEqual(10003,ds.history(main)[0]["logical"])
-                self.assertIn("剩余", show.call_args.args[1])
+                self.assertIn("剩余", app._append_disk_cleanup_log.call_args.args[0])
             self.assertFalse(cached.exists())
             self.assertFalse(self.old.exists())
             self.assertTrue((self.cache/"keep.docx").exists())
@@ -319,6 +319,142 @@ class Cleanup(unittest.TestCase):
             core.effective_work_dir.return_value=local
             self.assertIn(local,self.original_protected(core))
 
+    def test_quick_cache_root_coverage(self):
+        with patch.dict(os.environ,ProgramFiles=str(self.root/"programs"),ProgramData=str(self.root/"data")):
+            rules=list(ds.extended_rules(self.root,self.root/"windows"))
+        paths={(r.name,r.path) for r in rules}
+        self.assertIn(("NVIDIA debug",self.root/"programs/NVIDIA Corporation"),paths)
+        for root in (self.root,self.root/"data"):
+            self.assertIn(("WER temp",root/"Microsoft/Windows/WER/Temp"),paths)
+        self.assertIn(("Internet cache",self.root/"Microsoft/Windows/INetCache/Low/IE"),paths)
+
+    def test_volume_filter_and_nested_busy_cache(self):
+        volume=self.root/"volume"
+        target=volume/"Tool"/"Temp"
+        target.mkdir(parents=True)
+        sample=target/"7A951293.tmp"
+        sample.write_bytes(b"disposable")
+        protected=["Downloads/Temp/963521ae.tmp","Tool/Temp/notes.tmp","other/45322781.tmp",
+                   "Job/Temp/45612345.tmp","_MEI987/Temp/ABCDEF12.tmp","Busy/Temp/00000000.tmp"]
+        for name in protected:
+            p=volume/name
+            p.parent.mkdir(exist_ok=True,parents=True)
+            p.touch()
+        self.rules[:]=[ds.Rule("Volume temp",volume,"extended",14,report="temp"),
+                       ds.Rule("Temp",volume/"Busy","extended",2,("busy.exe",))]
+        self.running.add("busy.exe")
+        with patch.object(ds,"protected",return_value=(volume/"Job",)):
+            self.assertEqual(ds.scan(main,self.drive,ds.Walk())[1],{})
+            result=self.clean()
+        self.assertFalse(sample.exists())
+        self.assertTrue(all((volume/n).exists() for n in protected))
+        self.assertEqual(result["byCategory"],{"temp":{"files":1,"bytes":10}})
+
+    def test_parallel_nested_roots_and_exclusions(self):
+        sub=self.cache/"GPUCache"
+        sub.mkdir()
+        (sub/"cache.tmp").write_bytes(b"gpu")
+        (sub/"cookies.tmp").touch()
+        (sub/"db.sqlite").touch()
+        (sub/"keep.pdf").touch()
+        import cleanup_rules
+        app=ds.Rule("Electron",sub,"extended",7,exclude=cleanup_rules.KEEP)
+        self.rules.extend([self.rules[0],app,app])
+        r=self.clean()
+        self.assertEqual(r["deleted"],2)
+        self.assertEqual(r["byCategory"],{"temp":{"files":1,"bytes":10000},"apps":{"files":1,"bytes":3}})
+        self.assertEqual(sorted(p.name for p in sub.iterdir()),["cookies.tmp","db.sqlite","keep.pdf"])
+        self.assertEqual(r["logical"],sum(row["bytes"] for row in r["byCategory"].values()))
+
+    def test_minimum_age_and_recheck_new_workdir(self):
+        self.rules.append(ds.Rule("DISM archives",self.root/"logs","extended",30,patterns=("dism.log.bak",)))
+        (self.root/"logs").mkdir()
+        (self.root/"logs"/"dism.log.bak").touch()
+        (self.root/"logs"/"dism.log").touch()
+        p=auto.one_click(self.drive)
+        with patch.object(ds.time,"time",return_value=self.old.stat().st_mtime+3*86400):
+            self.assertEqual(ds.scan(main,self.drive,ds.Walk(),policy=p)[0]["eligible"],10000)
+            self.assertEqual(ds.scan(main,self.drive,ds.Walk(),policy=dict(p,days=7))[0]["eligible"],0)
+        with patch.object(ds,"protected",side_effect=[(),(),(self.cache,)]):
+            r=self.clean()
+        self.assertEqual(r["deleted"],1)
+        self.assertEqual(r["breakdown"],{"DISM archives":0})
+        self.assertTrue(self.old.exists())
+        self.assertTrue((self.root/"logs"/"dism.log").exists())
+
+    def test_quick_worker_failure_is_silent(self):
+        app=Mock(_maintenance_active=False,_task_closing=False,_update_busy=False,_disk_jobs={})
+        app._task_text=lambda zh,en:zh
+        with patch.object(ds,"drive_guard",side_effect=ds.DriveBusy("busy")), \
+             patch("tkinter.messagebox._show",side_effect=AssertionError("unexpected dialog")):
+            auto.quick(app,main)
+            deadline=time.monotonic()+3
+            while app._disk_jobs:
+                self.assertLess(time.monotonic(),deadline)
+                time.sleep(.02)
+                app.root.after.call_args.args[1]()
+        app._append_disk_cleanup_log.assert_called_once()
+        self.assertTrue(self.old.exists())
+
+    def test_bundled_cache_patterns_and_recheck(self):
+        import cleanup_rules
+        from build_cache_catalog import collect
+        self.assertGreater(len(cleanup_rules.PATHS),350)
+        self.assertEqual(collect("[bad]\nWarning=stop\nFileKey1=%AppData%\\A\\Cache|*|RECURSE\n"
+                                 "[good]\nFileKey1=%AppData%\\B\\GPUCache|*|RECURSE\n"
+                                 "FileKey2=%AppData%\\B\\Service Worker\\Cache|*|RECURSE\n"
+                                 "FileKey3=%AppData%\\..\\Cache|*|RECURSE\n"
+                                 "[excluded]\nExcludeKey1=FILE\nFileKey1=%AppData%\\C\\Cache|*|RECURSE\n"),
+                         ["APPDATA/B/GPUCache"])
+        profile=self.root/"Chromium/User Data/Profile 3"
+        gpu=profile/"GPUCache"
+        gpu.mkdir(parents=True)
+        sample=gpu/"data_2"
+        sample.write_bytes(b"test")
+        keep=["OfflineCache/data_1","Service Worker/CacheStorage/data_1","GPUCache/Cookies",
+              "GPUCache/accounts.sqlite","GPUCache/screenshot.png","GPUCache/readme.txt"]
+        for name in keep:
+            p=profile/name
+            p.parent.mkdir(parents=True,exist_ok=True)
+            p.touch()
+        with patch.dict(os.environ,APPDATA=str(self.root)):
+            self.rules[:]=list(cleanup_rules.winapp2_rules(ds.Rule))
+        self.assertIn(gpu,[r.path for r in self.rules])
+        self.policy.update(auto.one_click(self.drive))
+        self.save()
+        self.running.add("chrome.exe")
+        self.assertEqual(self.clean()["deleted"],0)
+        self.running.clear()
+        with patch.object(ds,"running",side_effect=[set(),set(),set(),{"chrome.exe"},{"chrome.exe"}]):
+            self.assertEqual(self.clean()["deleted"],0)
+        with patch.object(ds.time,"time",return_value=sample.stat().st_mtime+1):
+            self.assertEqual(self.clean()["logical"],4)
+        self.assertFalse(sample.exists())
+        self.assertTrue(all((profile/f).exists() for f in keep))
+
+    def test_fast_cache_retention_does_not_apply_to_backups(self):
+        browser=self.root/"browser"
+        browser.mkdir()
+        data=browser/"data_0"
+        data.write_bytes(b"x")
+        backup=self.root/"office"
+        backup.mkdir()
+        (backup/"backup.bak").touch()
+        self.rules.extend([ds.Rule("Edge",browser,busy=("msedge.exe",)),
+                           ds.Rule("WPS backups",backup,"optional",30,ds.WPS_PROCESSES)])
+        with patch.object(ds.time,"time",return_value=time.time()-40*86400+2):
+            p=auto.one_click(self.drive)
+            self.assertEqual(ds.scan(main,self.drive,ds.Walk(),policy=p)[0]["eligible"],1)
+            self.assertFalse(ds.scan(main,self.drive,ds.Walk(),policy=dict(p,days=7))[1])
+            self.running.add("msedge.exe")
+            self.assertFalse(ds.scan(main,self.drive,ds.Walk(),policy=p)[1])
+
+    def test_machine_cache_extension_on_volume(self):
+        import cleanup_rules
+        self.assertTrue(cleanup_rules.volume_candidate(self.root/"cache/ffccddee.cache"))
+        for filepath in ("notes/ffccddee.cache","tmp/user.cache","tmp/study.tmp","cache/ffccddee.docx"):
+            self.assertFalse(cleanup_rules.volume_candidate(self.root/filepath))
+
     def test_actual_editor_and_scheduled_trigger(self):
         root=tk.Tk()
         root.withdraw()
@@ -336,7 +472,11 @@ class Cleanup(unittest.TestCase):
             app._execution_history={}
             def edit():
                 d=next(w for w in root.winfo_children() if isinstance(w,main.AddEditDialog))
+                d.var_task_type.set(d._lang["task_type_disk_cleanup"])
+                d._on_task_type_changed()
+                d.var_schedule_enabled.set(True)
                 panel=d.cleanup_editor
+                panel.fields["drive"].set(self.drive)
                 self.assertFalse(hasattr(panel,"mode"))
                 self.assertEqual(panel.policy(),auto.one_click(self.drive))
                 d.var_schedule_type.set(d._lang["schedule_type_once"])
@@ -344,7 +484,7 @@ class Cleanup(unittest.TestCase):
             root.after(100,edit)
             watchdog = root.after(5000,lambda:[w.destroy() for w in root.winfo_children()])
             with patch("disk_ui.messagebox.askyesno",side_effect=AssertionError("unexpected prompt")):
-                app._do_add_manual(cleanup_drive=self.drive)
+                app._do_add_manual()
                 root.after_cancel(watchdog)
             app._load_config()
             item=app.items[0]
