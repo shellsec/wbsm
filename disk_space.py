@@ -9,6 +9,7 @@ import os
 import shutil
 import sqlite3
 import stat
+import subprocess
 import time
 import uuid
 import re
@@ -27,10 +28,109 @@ class Rule:
     days: int = 7
     busy: tuple = ()
     members: dict | None = None
+    services: tuple = ()
 
 
 BROWSERS = {"Edge": ("msedge.exe", "msedgewebview2.exe"), "Chrome": ("chrome.exe",),
             "Firefox": ("firefox.exe",)}
+
+
+WPS_PROCESSES = ("wps.exe", "et.exe", "wpp.exe", "wpspdf.exe", "wpscloudsvr.exe",
+                 "wpscenter.exe", "wpswriter.exe", "wpsnotify.exe", "wpsclouddrive.exe")
+
+
+def hibernation_image(drive):
+    root = Path(os.environ["SystemRoot"])
+    if drive != root.drive:
+        return None
+    path = Path(root.anchor) / "hiberfil.sys"
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(info.st_mode) or info.st_file_attributes & 0x400 or info.st_nlink != 1:
+        raise ValueError("Unexpected hibernation file")
+    return cache.Cache("Hibernate",path,[(path,info)],kind="hibernate")
+
+
+def hibernation_status(drive, *, apply=False):
+    """Use the Windows power manager only. Never unlink or truncate hiberfil.sys."""
+    if drive != Path(os.environ["SystemRoot"]).drive:
+        return {"state":"other_drive","bytes":0}
+    try:
+        image = hibernation_image(drive)
+        if image is None:
+            return {"state":"absent","bytes":0}
+        if not apply:
+            return {"state":"present","bytes":image.size}
+        import ctypes
+        if not ctypes.windll.shell32.IsUserAnAdmin():
+            return {"state":"admin_required","bytes":0}
+        count, size, _ = cache.remove(image)
+        return {"state":"disabled" if count else "absent","bytes":size}
+    except PermissionError:
+        return {"state":"admin_required","bytes":0}
+    except (OSError,ValueError,subprocess.TimeoutExpired):
+        return {"state":"failed","bytes":0}
+
+
+def extended_rules(local, win):
+    # Fixed cache roots only. Never apply a wildcard rule to an entire drive.
+    for root in dict.fromkeys((local,Path(os.environ["APPDATA"]))):
+        yield Rule("WPS backups",root/"Kingsoft","optional",30,WPS_PROCESSES)
+    yield Rule("Old prefetch",win/"Prefetch","extended",30)
+    yield Rule("Internet cache",local/"Microsoft/Windows/INetCache/IE","extended",14,
+               ("iexplore.exe","winword.exe","excel.exe","powerpnt.exe","outlook.exe"))
+    yield Rule("DirectX shaders",local/"Microsoft/DirectX Shader Cache","extended",14)
+    yield Rule("Intel shaders",local/"Intel/ShaderCache","extended",14)
+    yield Rule("Intel D3D",local/"Intel/D3DSCache","extended",14)
+    yield Rule("NVIDIA GL",local/"NVIDIA Corporation/NV_Cache","extended",14)
+    for root in (local,Path(os.environ["ProgramData"])):
+        yield Rule("NVIDIA debug",root/"NVIDIA Corporation","extended",30,
+                   ("nvcontainer.exe","nvidia share.exe","nvidia app.exe"))
+    for name,relative,exe in (
+        ("WPS web","Kingsoft/WPS Office/office6/webview/Default","wps.exe"),
+        ("Opera","Opera Software/Opera Stable","opera.exe"),
+        ("Opera GX","Opera Software/Opera GX Stable","opera.exe"),
+    ):
+        busy = (exe,"et.exe","wpp.exe","wpscloudsvr.exe") if name=="WPS web" else (exe,)
+        for sub in ("Cache/Cache_Data","Code Cache/js","GPUCache"):
+            yield Rule(name,local/relative/sub,"extended",14,busy)
+    for name,relative,exe in (
+        ("VS Code Insiders","Code - Insiders","code - insiders.exe"),
+        ("VSCodium","VSCodium","vscodium.exe"), ("Windsurf","Windsurf","windsurf.exe"),
+        ("Postman","Postman","postman.exe"), ("Notion","Notion","notion.exe"),
+        ("GitHub Desktop","GitHub Desktop","githubdesktop.exe"),
+        ("Typora","Typora","typora.exe"), ("Figma","Figma","figma.exe"),
+    ):
+        for sub in ("Cache/Cache_Data","Code Cache/js","GPUCache"):
+            yield Rule(name,Path(os.environ["APPDATA"])/relative/sub,"extended",14,(exe,))
+    servicing = ("tiworker.exe","trustedinstaller.exe","mousocoreworker.exe","dism.exe",
+                 "dismhost.exe","setuphost.exe","wuauclt.exe","usoclient.exe")
+    yield Rule("CBS archives",win/"Logs/CBS","extended",30,servicing,services=("TrustedInstaller",))
+    services = ("wuauserv","BITS","DoSvc","TrustedInstaller")
+    yield Rule("Update cache",win/"SoftwareDistribution/Download","extended",30,servicing,services=services)
+    for delivery in ("SoftwareDistribution/DeliveryOptimization/Cache",
+                     "ServiceProfiles/NetworkService/AppData/Local/Microsoft/Windows/DeliveryOptimization/Cache"):
+        yield Rule("Delivery cache",win/delivery,"extended",30,servicing,services=services)
+
+
+def services_busy(services):
+    if not services:
+        return False
+    # Fail closed on missing services, insufficient privileges or pending installs.
+    import winreg
+    try:
+        for key in (r"SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired",
+                    r"SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending"):
+            try:
+                with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,key):
+                    return True
+            except FileNotFoundError:
+                pass
+        return any(psutil.win_service_get(s).status()!="stopped" for s in services)
+    except (psutil.Error,OSError):
+        return True
 
 
 def catalog():
@@ -39,6 +139,7 @@ def catalog():
     win = Path(os.environ["SystemRoot"])
     yield Rule("Temp", local/"Temp")
     yield Rule("Temp", win/"Temp")
+    yield from extended_rules(local,win)
     yield Rule("WER system", Path(os.environ["ProgramData"])/"Microsoft/Windows/WER/ReportArchive", "optional", 30, ("werfault.exe",))
     yield Rule("Thumbnails", local/"Microsoft/Windows/Explorer", busy=("explorer.exe",))
     yield Rule("Crash dumps", local/"CrashDumps", "optional", 30, ("werfault.exe",))
@@ -130,12 +231,16 @@ def protected(core):
     # known cache below AppData. Explicit task work directories remain protected.
     common = {Path(os.environ[k]) for k in ("USERPROFILE","SystemRoot","ProgramData","LOCALAPPDATA","APPDATA")}
     common.update(p.parent for p in tuple(common))
+    # A helper launched from a shared Temp root must not mask all other
+    # programs' stale files. Explicit task roots above still take precedence.
+    shared_temp = {Path(os.environ[k])/"Temp" for k in ("LOCALAPPDATA","SystemRoot")}
+    common.update(shared_temp)
     for proc in psutil.process_iter(["exe", "cwd"]):
         cwd = proc.info.get("cwd")
         if cwd and len(Path(cwd).parts) > 1 and Path(cwd) not in common:
             paths.add(Path(cwd))
         exe = proc.info["exe"]
-        if exe and Path(exe).is_absolute() and len(Path(exe).parts)>2 and Path(exe).parent != Path(os.environ["SystemRoot"]):
+        if exe and Path(exe).is_absolute() and len(Path(exe).parts)>2 and Path(exe).parent not in shared_temp and Path(exe).parent != Path(os.environ["SystemRoot"]):
             paths.add(Path(exe).parent)
 
     return tuple(Path(os.path.abspath(p)) for p in paths)
@@ -249,6 +354,9 @@ class Walk:
                 self.skipped += 1
 
 
+TEMP_SUFFIXES = (".tmp", ".temp", ".cache")
+
+
 def accepts(rule, path, info, now):
     if not fingerprint(info) or max(info.st_mtime, info.st_ctime if os.name == "nt" else 0) > now-rule.days*86400:
         return False
@@ -268,7 +376,21 @@ def accepts(rule, path, info, now):
     if rule.name == "npm downloads":
         return bool(re.fullmatch("[a-f0-9]{60,128}",path.name))
     if rule.name == "Temp":
-        return path.suffix.lower() in (".tmp", ".temp")
+        return path.suffix.lower() in TEMP_SUFFIXES
+    if rule.name == "WPS backups":
+        relative = path.relative_to(rule.path)
+        return (path.suffix.lower() in (".bak",".wbk") or
+                any(folder.casefold()=="backup" for folder in relative.parts[:-1]))
+    if rule.name == "Old prefetch":
+        return path.parent == rule.path and bool(re.fullmatch(r".+\.EXE-[A-F0-9]{8}\.pf", path.name, re.I))
+    if rule.name == "CBS archives":
+        return path.parent == rule.path and bool(re.fullmatch(r"CbsPersist_\d{14}\.cab", path.name, re.I))
+    if rule.name == "NVIDIA debug":
+        return path.name.lower()=="debug.log"
+    if rule.name == "Update cache":
+        return path.suffix.lower() in (".cab",".msu",".esd",".psf",".tmp",".cache")
+    if rule.name == "Delivery cache":
+        return path.suffix.lower() in (".cache",".tmp",".bin") or bool(re.fullmatch("[a-fA-F0-9]{32,64}",path.name))
     if rule.name == "Thumbnails":
         return path.parent == rule.path and path.match("thumbcache_*.db")
     return True
@@ -285,13 +407,17 @@ def rules_for(core, policy=None):
         yield rule
 
 
-def scan(core, drive, walk, groups=("safe", "dev", "optional", "info"), *, policy=None):
+def scan(core, drive, walk, groups=("safe", "dev", "optional", "extended", "info"), *, policy=None):
     busy = running()
     excluded = protected(core)
     rows, files = [], {}
     now = time.time()
+    suffixes = TEMP_SUFFIXES if "extended" in groups and (policy is None or
+                   "extended" in policy["categories"]) else (".tmp",".temp")
     for rule in rules_for(core, policy):
-        if rule.group not in groups or rule.path.drive != drive or walk.stop():
+        if walk.stop():
+            break
+        if rule.group not in groups or rule.path.drive != drive:
             continue
         try:
             if not rule.path.is_absolute() or not rule.path.is_dir():
@@ -299,7 +425,7 @@ def scan(core, drive, walk, groups=("safe", "dev", "optional", "info"), *, polic
         except OSError:
             walk.skipped += 1
             continue
-        if rule.group!="info" and busy.intersection(rule.busy):
+        if rule.group!="info" and (busy.intersection(rule.busy) or services_busy(rule.services)):
             rows.append(dict(name=rule.name,path=str(rule.path),group=rule.group,days=rule.days,
                              busy=True,size=0,count=0))
             continue
@@ -317,7 +443,9 @@ def scan(core, drive, walk, groups=("safe", "dev", "optional", "info"), *, polic
             continue
         for path, info in walk.files(rule.path, () if report else blocked, not report):
             if not report:
-                if row["busy"] or (rule.name=="Temp" and path.suffix.lower() not in (".tmp",".temp")):
+                if rule.name=="Temp" and path.suffix.lower() not in suffixes:
+                    continue
+                if rule.name=="Old prefetch" and path.name.rsplit("-",1)[0].lower() in busy:
                     continue
                 if info.st_mtime > now-rule.days*86400:
                     continue
@@ -393,7 +521,7 @@ def usage(core, drive, walk, minimum=100, days=0):
 
 
 def preview(core, actor, drive, files, rows, *, automation=None):
-    if not files:
+    if not files and not (actor=="automatic" and automation and automation.get("powerCleanup")):
         raise ValueError("没有可清理的文件 / No eligible files")
     ident = uuid.uuid4().hex
     stamp = int(time.time())
@@ -485,7 +613,7 @@ def _execute(core, plan, walk, policy=None, still_allowed=None):
         drive = result["drive"]
         if drive not in [d["drive"] for d in inventory()]:
             raise ValueError("Drive unavailable")
-        groups = ("safe","dev","optional") if actor=="local" or policy else ("safe",)
+        groups = ("safe","dev","optional","extended") if actor=="local" or policy else ("safe",)
         check, valid = scan(core, drive, walk, groups, policy=policy)
         result["scanSkipped"] = check["skipped"]
         result["busyCategories"] = sum(1 for r in check["rows"] if r["busy"])
@@ -497,10 +625,12 @@ def _execute(core, plan, walk, policy=None, still_allowed=None):
         def skip(reason):
             result["reasons"][reason] = result["reasons"].get(reason, 0) + 1
 
+        last_check = 0
         for i,(name, record) in enumerate(files.items()):
             if walk.stop():
                 break
-            if i % 100 == 0:
+            if i % 100 == 0 or time.monotonic()-last_check>=1:
+                last_check = time.monotonic()
                 if still_allowed and not still_allowed():
                     walk.partial = True
                     break
@@ -510,7 +640,8 @@ def _execute(core, plan, walk, policy=None, still_allowed=None):
             path = Path(name)
             rule = rules.get(record[0])
             try:
-                if rule and busy.intersection(rule.busy):
+                if rule and (busy.intersection(rule.busy) or services_busy(rule.services)
+                             or rule.name=="Old prefetch" and path.name.rsplit("-",1)[0].lower() in busy):
                     skip("app_running")
                     continue
                 if (valid.get(name) != record or not rule
@@ -526,9 +657,24 @@ def _execute(core, plan, walk, policy=None, still_allowed=None):
             result["deleted"] += 1
             result["logical"] += record[1][2]
             result["breakdown"][rule.name] = result["breakdown"].get(rule.name,0) + record[1][2]
+        power_error = False
+        if (actor=="automatic" and result.get("powerCleanup") and policy
+                and "hibernate" in policy["categories"] and not walk.stop()):
+            if still_allowed and still_allowed():
+                result["hibernation"] = hibernation_status(drive,apply=True)
+                power_error = result["hibernation"]["state"] in ("failed","admin_required")
+            else:
+                walk.partial = True
         result["freeAfter"] = shutil.disk_usage(drive+"\\").free
         result["net"] = result["freeAfter"] - free
-        result["state"] = "cancelled" if walk.partial else "completed" if result["deleted"]==len(files) else "partial"
+        if walk.partial:
+            result["state"] = "cancelled"
+        elif power_error or result["deleted"]!=len(files):
+            result["state"] = "partial"
+        elif not files and result.get("hibernation",{}).get("state")!="disabled":
+            result["state"] = "empty"
+        else:
+            result["state"] = "completed"
     finally:
         result["skipped"] = len(files)-result["deleted"]
         remaining = result["skipped"] - sum(result["reasons"].values())
@@ -551,7 +697,7 @@ def query(core, actor, action, args):
         return {"drives":inventory(), "automation":status(core)}
     if action == "get_disk_cleanup_history":
         fields = ("id","stamp","finished","taskId","trigger","drive","state","count","size",
-                  "deleted","logical","net","skipped","scanSkipped","busyCategories","protectedCategories","breakdown","reasons","freeBefore","freeAfter")
+                  "deleted","logical","net","skipped","scanSkipped","busyCategories","protectedCategories","breakdown","reasons","freeBefore","freeAfter","hibernation")
         auto = history(core, "automatic", args.get("id"))[:20]
         return {"plans":history(core, actor, args.get("id"))[:20],
                 "automatic":[{k:r[k] for k in fields if k in r} for r in auto]}
@@ -564,7 +710,7 @@ def query(core, actor, action, args):
         return usage(core,drive,Walk(),args.get("minimum",100),args.get("days",0))
     if action not in ("scan_disk_cache","preview_disk_cleanup"):
         raise ValueError("Invalid action")
-    result, files = scan(core,drive,Walk(),("safe",) if action=="preview_disk_cleanup" else ("safe","dev","optional","info"))
+    result, files = scan(core,drive,Walk(),("safe",) if action=="preview_disk_cleanup" else ("safe","dev","optional","extended","info"))
     if action == "scan_disk_cache" or not files or result["partial"]:
         return result
     return preview(core,actor,drive,files,[r for r in result["rows"] if r["count"]])

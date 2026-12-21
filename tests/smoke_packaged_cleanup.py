@@ -1,4 +1,4 @@
-"""Windows-only, disposable app profile. Only the synthetic app-cache group is enabled."""
+"""Windows-only, disposable app profile. Only synthetic app and WPS directories are enabled."""
 import ctypes
 from ctypes import wintypes as w
 import json
@@ -46,24 +46,36 @@ def run(folder,binary):
         f.write_bytes(b"t"*131072)
     for f in (old,locked):
         age(f)
+    wps=folder.parent/"roaming"/"Kingsoft"/"office"/"backup"
+    wps.mkdir(parents=True)
+    backup=wps/"test.bak"
+    backup.write_bytes(b"b"*4096)
+    age(backup)
+    doc=wps.parent/"keep.docx"
+    doc.touch()
+    age(doc)
+    wps_busy = bool(set(ds.WPS_PROCESSES) & ds.running())
+    expected = 131072 if wps_busy else 135168
     policy=auto.defaults(folder.drive)
-    policy.update(categories=["apps"],monitor=True,low=999999,alert=999999)
+    policy.update(categories=["apps","wps"],monitor=True,low=999999,alert=999999)
     task=dict(id=1,script_type="disk_cleanup",path="(wbsm:disk-cleanup)",name="test",cleanup_policy=policy)
     task["cleanup_seal"]=auto.seal(main,task,True)
     cfg.write_text(json.dumps([main.config_item_to_save(task)]),encoding="utf8")
     (folder/"app_config.json").write_text('{"start_minimized":true}',encoding="utf8")
     with locked.open("rb"), patch.dict(os.environ,env):
         preview=ds.scan(main,folder.drive,ds.Walk(),policy=policy)[0]
-        assert preview["eligible"]==262144, preview
+        assert preview["eligible"]==expected+131072, preview
         manager=subprocess.Popen([str(exe)],cwd=folder,env=env,creationflags=subprocess.CREATE_NO_WINDOW)
         try:
             for i in range(110):
                 time.sleep(.25)
-                if not old.exists():
+                if not old.exists() and (wps_busy or not backup.exists()):
                     break
             print("result",[(r["state"],r.get("reasons"),r.get("logical")) for r in ds.history(main)],flush=True)
             assert not old.exists(),str(ds.history(main))[-600:]
             assert locked.exists() and recent.exists()
+            assert doc.exists() and backup.exists()==wps_busy
+            print("WPS original protected, old backup", "skipped (WPS busy)" if wps_busy else "removed",flush=True)
             markers=list(temp.glob("_MEI*/.wbsm-runtime.json"))
             assert len(markers)==1,markers
             active=markers[0].parent
@@ -90,7 +102,7 @@ def run(folder,binary):
                     else:
                         runs=data["automatic"]
                         assert any(r["state"]=="alert" for r in runs),runs
-                        assert any(r["logical"]==131072 and r["skipped"]==1 and r["reasons"]=={"file_in_use":1} for r in runs),runs
+                        assert any(r["logical"]==expected and r["skipped"]==1 and r["reasons"]=={"file_in_use":1} for r in runs),runs
                     assert api._reader is not None
                     processes.append(api._reader.pid)
                 assert len(set(processes))==1

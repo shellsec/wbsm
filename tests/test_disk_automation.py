@@ -16,6 +16,7 @@ import main
 @unittest.skipUnless(os.name=="nt","Windows only")
 class Cleanup(unittest.TestCase):
     original_catalog = staticmethod(ds.catalog)
+    original_protected = staticmethod(ds.protected)
 
     def setUp(self):
         tmp=tempfile.TemporaryDirectory()
@@ -39,6 +40,10 @@ class Cleanup(unittest.TestCase):
                   patch.object(ds.time,"time",return_value=self.fixed)):
             p.start()
             self.addCleanup(p.stop)
+        # Never change host power settings, even on an elevated test runner.
+        power=patch.object(ds,"hibernation_status",return_value={"state":"absent","bytes":0})
+        self.power=power.start()
+        self.addCleanup(power.stop)
         self.policy=auto.defaults(self.drive)
         self.item=dict(id=1,name="clean",script_type="disk_cleanup",path="(wbsm:disk-cleanup)",
                        schedule_enabled=True,schedule_type="daily",cleanup_policy=self.policy)
@@ -179,6 +184,141 @@ class Cleanup(unittest.TestCase):
             (root/runtime_guard.MARKER).write_text('["tampered","bad"]')
             self.assertFalse(list(runtime_guard.stale(self.base,7)))
 
+    def test_local_one_click_matches_existing_schedules(self):
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            app = object.__new__(main.BatchManagerApp)
+            app.root = root
+            app._lang = main.LANGUAGES["zh-CN"]
+            app._current_language = "zh-CN"
+            app.btn_disk_cleanup = Mock()
+            app._maintenance_active = False
+            app._set_execution_status = app._append_disk_cleanup_log = Mock()
+            cached = self.cache/"stale.cache"
+            cached.write_bytes(b"abc")
+            (self.cache/"keep.docx").touch()
+            with patch("tkinter.messagebox.askyesno",side_effect=AssertionError("unexpected prompt")), \
+                    patch("tkinter.messagebox.showinfo") as show, \
+                    patch("tkinter.messagebox.showerror") as error, \
+                    patch.object(auto,"one_click",return_value=auto.one_click(self.drive)), \
+                    patch.object(ds,"drive_guard",wraps=ds.drive_guard) as guard:
+                app._on_disk_cleanup()
+                deadline = time.monotonic()+8
+                while app._disk_jobs:
+                    root.update()
+                    time.sleep(.01)
+                    self.assertLess(time.monotonic(),deadline)
+                guard.assert_called_once_with("C:")
+                error.assert_not_called()
+                show.assert_called_once()
+                self.assertEqual(10003,ds.history(main)[0]["logical"])
+                self.assertIn("剩余", show.call_args.args[1])
+            self.assertFalse(cached.exists())
+            self.assertFalse(self.old.exists())
+            self.assertTrue((self.cache/"keep.docx").exists())
+            cached.write_bytes(b"abc")
+            self.assertEqual(self.clean()["logical"],3)
+        finally:
+            root.destroy()
+
+    def test_wps_backups_only_and_application_busy(self):
+        self.rules[:] = [ds.Rule("WPS backups",self.cache,"optional",30,ds.WPS_PROCESSES)]
+        backups = ["archive.BAK","notes/recovery.wbk","office/BACKUP/old/recover.docx"]
+        others = ["backup-copy/a.docx","work/protected.wbk","notes.bak.pdf"]
+        for name in backups+others:
+            f=self.cache/name
+            f.parent.mkdir(exist_ok=True,parents=True)
+            f.write_bytes(b"sample")
+        self.policy.update(categories=["wps"])
+        self.save()
+        self.running.add("wps.exe")
+        self.assertEqual(self.clean()["state"],"empty")
+        self.running.clear()
+        self.policy.update(days=90)
+        self.save()
+        self.assertEqual(self.clean()["state"],"empty")
+        self.policy.update(days=7)
+        self.save()
+        self.assertEqual(self.clean()["breakdown"],{"WPS backups":18})
+        self.assertTrue(all(not (self.cache/n).exists() for n in backups))
+        self.assertTrue(all((self.cache/n).exists() for n in others))
+
+    def test_hibernation_without_files_and_redacted_results(self):
+        self.rules.clear()
+        self.policy.update(categories=["hibernate"])
+        self.save()
+        self.power.return_value={"state":"disabled","bytes":1234}
+        with patch.dict(os.environ,SystemRoot=str(self.root)):
+            r=self.clean()
+        self.power.assert_called_once_with(self.drive,apply=True)
+        self.assertEqual(r["state"],"completed")
+        self.assertEqual(r["logical"],0)
+        self.assertEqual(r["hibernation"]["bytes"],1234)
+        history=ds.query(main,"api:"+"0"*64,"get_disk_cleanup_history",{"id":r["id"]})
+        self.assertEqual(history["automatic"][0]["hibernation"],r["hibernation"])
+
+    def test_no_silent_system_action_from_old_policy_or_other_drive(self):
+        self.clean()
+        self.power.assert_not_called()
+        with patch.dict(os.environ,SystemRoot="Y:\\Windows" if self.drive!="Y:" else "Z:\\Windows"):
+            self.assertNotIn("hibernate",auto.one_click(self.drive)["categories"])
+            self.policy.update(categories=["hibernate"])
+            self.save()
+            self.clean()
+        self.power.assert_not_called()
+
+    def test_permission_failure_and_cancel(self):
+        self.policy.update(categories=["hibernate","temp"])
+        self.save()
+        self.power.return_value={"state":"admin_required","bytes":0}
+        with patch.dict(os.environ,SystemRoot=str(self.root)):
+            r=self.clean()
+            self.assertEqual(r["state"],"partial")
+            self.assertEqual(r["deleted"],1)
+            self.assertEqual(r["hibernation"]["state"],"admin_required")
+            self.power.reset_mock()
+            stop=threading.Event()
+            stop.set()
+            r=auto.clean_files(main,self.item,"manual",self.policy,stop,lambda:False)
+            self.assertEqual(r["state"],"cancelled")
+            self.power.assert_not_called()
+
+    def test_no_broader_remote_deletion(self):
+        (self.cache/"app.cache").touch()
+        data,files=ds.scan(main,self.drive,ds.Walk(),("safe",))
+        self.assertEqual(list(files),[str(self.old)])
+
+    def test_extended_cache_rules_and_second_service_check(self):
+        cabs=["CbsPersist_20261112004523.cab","CBS.log","user.cab","keep.zip"]
+        for name in cabs:
+            (self.cache/name).write_bytes(b"abc")
+        self.rules[:]=[ds.Rule("CBS archives",self.cache,"extended",30,services=("abc",))]
+        with patch.object(ds,"services_busy",return_value=True):
+            self.assertEqual(self.clean()["state"],"empty")
+        with patch.object(ds,"services_busy",side_effect=[False,False,True]):
+            self.assertEqual(self.clean()["reasons"],{"app_running":1})
+        with patch.object(ds,"services_busy",return_value=False):
+            self.assertEqual(self.clean()["logical"],3)
+        self.assertFalse((self.cache/cabs[0]).exists())
+        self.assertTrue(all((self.cache/name).exists() for name in cabs[1:]))
+
+    def test_shared_temp_root_keeps_explicit_workdir(self):
+        local = self.root/"Temp"
+        worker = local/"used"
+        holder = Mock(info={"cwd":str(local),"exe":str(local/"other.exe")})
+        child = Mock(info={"cwd":str(worker),"exe":None})
+        core=Mock(CONFIG_PATH=self.base/"tasks.json")
+        core.load_cli_task_items.return_value=[]
+        with patch.object(ds.psutil,"process_iter",return_value=[holder,child]):
+            self.assertNotIn(local,self.original_protected(core))
+            self.assertIn(worker,self.original_protected(core))
+            core.is_builtin_task.return_value=core._is_http_task_item.return_value=False
+            core.load_cli_task_items.return_value=[{}]
+            core.resolve_script_file_path.return_value=None
+            core.effective_work_dir.return_value=local
+            self.assertIn(local,self.original_protected(core))
+
     def test_actual_editor_and_scheduled_trigger(self):
         root=tk.Tk()
         root.withdraw()
@@ -197,15 +337,13 @@ class Cleanup(unittest.TestCase):
             def edit():
                 d=next(w for w in root.winfo_children() if isinstance(w,main.AddEditDialog))
                 panel=d.cleanup_editor
-                self.assertEqual(panel.categories(),list(auto.RECOMMENDED))
-                panel.mode.current(0)
-                panel.preset()
-                self.assertEqual(panel.categories(),list(auto.SAFE))
+                self.assertFalse(hasattr(panel,"mode"))
+                self.assertEqual(panel.policy(),auto.one_click(self.drive))
                 d.var_schedule_type.set(d._lang["schedule_type_once"])
                 d._do_on_ok()
             root.after(100,edit)
             watchdog = root.after(5000,lambda:[w.destroy() for w in root.winfo_children()])
-            with patch("disk_ui.messagebox.askyesno",return_value=True):
+            with patch("disk_ui.messagebox.askyesno",side_effect=AssertionError("unexpected prompt")):
                 app._do_add_manual(cleanup_drive=self.drive)
                 root.after_cancel(watchdog)
             app._load_config()

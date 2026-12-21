@@ -6218,7 +6218,7 @@ class BatchManagerApp(TaskFeatureMixin):
         self.btn_scan_caches = None
         if sys.platform == "win32":
             self.btn_disk_cleanup = ttk.Button(
-                row1b, text=self._lang["btn_disk_cleanup"], command=self._on_disk_cleanup
+                row1b, text=self._cleanup_button_text(), command=self._on_disk_cleanup
             )
             self.btn_disk_cleanup.pack(side=tk.LEFT, padx=2)
             self.btn_scan_caches = ttk.Button(
@@ -6878,7 +6878,7 @@ class BatchManagerApp(TaskFeatureMixin):
             self.btn_stop_all_batch.config(text=self._lang["btn_stop_all_batch"])
         self.btn_open_tool_folder.config(text=self._lang["btn_open_tool_folder"])
         if self.btn_disk_cleanup is not None:
-            self.btn_disk_cleanup.config(text=self._lang["btn_disk_cleanup"])
+            self.btn_disk_cleanup.config(text=self._cleanup_button_text())
             self.btn_scan_caches.config(text=self._lang["btn_scan_caches"])
         if getattr(self, "btn_restart_self", None):
             self.btn_restart_self.config(text=self._lang["btn_restart_self"])
@@ -9580,7 +9580,7 @@ class BatchManagerApp(TaskFeatureMixin):
         }
         if cleanup_drive:
             import disk_automation
-            initial.update(script_type="disk_cleanup", cleanup_policy=disk_automation.defaults(cleanup_drive),
+            initial.update(script_type="disk_cleanup", cleanup_policy=disk_automation.one_click(cleanup_drive),
                            schedule_enabled=True, schedule_type="weekly",schedule_weekday=6,schedule_time="03:00")
         # 对话框打开期间暂停主窗口刷新，避免扫描进程卡顿输入
         was_paused = self._refresh_paused
@@ -10682,9 +10682,17 @@ class BatchManagerApp(TaskFeatureMixin):
         import disk_ui
         return disk_ui.show(self, sys.modules[__name__])
 
+    def _cleanup_button_text(self):
+        if "quick" in getattr(self,"_disk_jobs",{}):
+            return self._task_text("取消清理","Cancel cleanup")
+        label = self._lang["btn_disk_cleanup"]
+        if Path(os.environ["SystemRoot"]).drive=="C:":
+            return label+self._task_text("（删 WPS 旧备份、关休眠）"," (delete old WPS backups, disable hibernation)")
+        return label+self._task_text("（删 WPS 旧备份）"," (delete old WPS backups)")
+
     def _on_disk_cleanup(self):
-        import disk_ui
-        return disk_ui.show(self, sys.modules[__name__], quick=True)
+        import disk_automation
+        return disk_automation.quick(self, sys.modules[__name__])
 
     def _on_open_dir(self, dir_path: str):
         """在资源管理器中打开目录。"""

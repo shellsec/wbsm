@@ -26,12 +26,27 @@ LABELS = {
     "dev": ("开发缓存", "Build caches"),
     "logs": ("历史任务日志", "Completed task logs"),
     "dumps": ("崩溃转储", "Crash dumps"),
+    "extended": ("扩展缓存", "Additional caches"),
+    "wps": ("WPS 旧备份", "Old WPS backups"),
+    "hibernate": ("关闭休眠", "Disable hibernation"),
 }
 SAFE = tuple(LABELS)[:4]
 RECOMMENDED = tuple(LABELS)[:6]
 
 
+def one_click(drive="C:"):
+    p = defaults(drive)
+    p["categories"] = [*RECOMMENDED,"extended","dev","wps"]
+    if drive == Path(os.environ["SystemRoot"]).drive:
+        p["categories"].append("hibernate")
+    return p
+
+
 def category(rule):
+    if rule.name == "WPS backups":
+        return "wps"
+    if rule.group == "extended":
+        return "extended"
     if rule.name in ("Edge", "Chrome", "Firefox", "Brave", "Vivaldi", "Edge shaders", "Dawn shaders"):
         return "browser"
     if rule.name in ("DirectX", "NVIDIA", "AMD", "NVIDIA shaders"):
@@ -87,7 +102,8 @@ def status(core):
         if row["approved"]:
             p = item["cleanup_policy"]
             free = drives.get(p["drive"])
-            row.update(drive=p["drive"], scheduled=bool(item.get("schedule_enabled")),
+            row.update(wpsBackups="wps" in p["categories"],disableHibernation="hibernate" in p["categories"],
+                       drive=p["drive"], scheduled=bool(item.get("schedule_enabled")),
                        monitor=p["monitor"], thresholdGiB=p["low"], alertGiB=p["alert"],
                        low=free is not None and free < p["low"]*GIB,
                        critical=free is not None and free < p["alert"]*GIB)
@@ -140,6 +156,9 @@ def run(core, item, trigger, cancel):
         raise ValueError("请在本机编辑并确认清理设置 / Confirm in local editor")
     policy = item["cleanup_policy"]
     drive = policy["drive"]
+    # Upgrade standard presets, keep explicit custom allowlists scoped until edited.
+    if policy["categories"] in (list(RECOMMENDED), list(SAFE)):
+        policy = dict(policy, categories=[*RECOMMENDED,"extended","dev"])
     try:
         with ds.drive_guard(drive):
             return _run_exclusive(core, item, trigger, cancel, policy, drive)
@@ -160,14 +179,112 @@ def _run_exclusive(core, item, trigger, cancel, policy, drive):
         return note(core,item,trigger,"skipped",free,"threshold")
     if low and not due(drive,policy["cooldown"],mark=True):
         return note(core,item,trigger,"skipped",free,"cooldown")
-    data,files = ds.scan(core,drive,ds.Walk(cancel,budget=90),policy=policy)
+    return clean_files(core,item,trigger,policy,cancel,valid)
+
+
+def clean_files(core,item,trigger,policy,cancel,valid):
+    drive = policy["drive"]
+    free = shutil.disk_usage(drive+"\\").free
+    data,files = ds.scan(core,drive,ds.Walk(cancel,budget=300),policy=policy)
     if data["partial"] or not valid():
         return note(core,item,trigger,"cancelled",free,"incomplete_or_changed",data)
-    if not files:
+    power = "hibernate" in policy["categories"] and Path(os.environ["SystemRoot"]).drive==drive
+    if not files and not power:
         return note(core,item,trigger,"empty",free,"no_eligible_files",data)
     plan = ds.preview(core,"automatic",drive,files,[r for r in data["rows"] if r["count"]],
-                      automation=dict(taskId=item["id"], trigger=trigger))
-    return ds._execute(core,plan,ds.Walk(cancel,budget=120),policy,valid)
+                      automation=dict(taskId=item["id"], trigger=trigger, powerCleanup=power))
+    return ds._execute(core,plan,ds.Walk(cancel,budget=600),policy,valid)
+
+
+def power_text(t,info):
+    labels = {
+        "absent":t("无休眠文件","No hibernation file"),
+        "present":t("将关闭休眠和快速启动","Will disable hibernation and Fast Startup"),
+        "disabled":t("已关闭休眠和快速启动","Hibernation and Fast Startup disabled"),
+        "admin_required":t("休眠未处理，需要管理员权限","Hibernation skipped, admin required"),
+        "failed":t("休眠处理失败","Hibernation cleanup failed"),
+    }
+    from disk_ui import size
+    return labels.get(info["state"],"—")+(" · "+size(info["bytes"]) if info["bytes"] else "")
+
+
+def summary(app,r):
+    from disk_ui import size
+    t = app._task_text
+    net = r.get("net")
+    label = t("已释放 ","Freed ") if net is not None and net>=0 else t("可用空间净变化 ","Free space delta ")
+    msg = label + size(net)
+    if r.get("freeAfter") is not None:
+        msg += " · "+r["drive"]+t(" 剩余 "," free ")+size(r["freeAfter"])
+    msg += "\n"+t("已删除 ","Deleted ")+str(r["deleted"])+t(" 个文件"," files")+" ("+size(r["logical"])+")"
+    wps = r.get("breakdown",{}).get("WPS backups")
+    if wps is not None:
+        msg += t("\nWPS 旧备份 ","\nOld WPS backups ")+size(wps)
+    elif any(row["name"]=="WPS backups" for row in r["rows"]):
+        msg += t("\nWPS 备份未删除","\nWPS backups untouched")
+    if r.get("hibernation"):
+        msg += "\n"+power_text(t,r["hibernation"])
+    if r["skipped"]:
+        msg += t(" · 跳过 "," · Skipped ")+str(r["skipped"])
+    if r.get("busyCategories") or r.get("protectedCategories"):
+        msg += t(" · 占用或保护目录 "," · Busy/protected folders ")+str(r.get("busyCategories",0)+r.get("protectedCategories",0))
+    if r["state"]=="cancelled":
+        msg += t("\n扫描不完整或已取消","\nIncomplete or cancelled")
+    if r["state"]=="empty":
+        msg += t("\n暂无符合条件的过期缓存","\nNo eligible old caches")
+    return msg
+
+
+def quick(app,core):
+    # Local desktop toolbar only. Never manufacture an approved scheduled task.
+    from tkinter import messagebox
+    if app._maintenance_active or getattr(app,"_task_closing",False) or getattr(app,"_update_busy",False):
+        app._set_execution_status(app._task_text("维护或更新中","Maintenance or update in progress"))
+        return
+    jobs = app._disk_jobs = getattr(app,"_disk_jobs",{})
+    if "quick" in jobs:
+        jobs["quick"].set()
+        app._set_execution_status(app._task_text("正在取消清理…","Cancelling cleanup…"))
+        return
+    stop = jobs["quick"] = threading.Event()
+    result = queue.SimpleQueue()
+    app.btn_disk_cleanup.configure(text=app._task_text("取消清理","Cancel cleanup"))
+    app._set_execution_status(app._task_text("正在清理 C 盘…","Cleaning C:…"))
+    item = dict(id=None,cleanup_policy=one_click("C:"))
+
+    def work():
+        try:
+            with ds.drive_guard("C:"):
+                result.put(clean_files(core,item,"manual",item["cleanup_policy"],stop,
+                                       lambda:not stop.is_set()))
+        except Exception as exc:
+            try:
+                note(core,item,"manual","skipped" if isinstance(exc,ds.DriveBusy) else "failed",
+                     reason="drive_busy" if isinstance(exc,ds.DriveBusy) else type(exc).__name__)
+            except (sqlite3.Error,OSError):
+                pass
+            result.put(exc)
+
+    def finish():
+        try:
+            r = result.get_nowait()
+        except queue.Empty:
+            app.root.after(200,finish)
+            return
+        jobs.pop("quick",None)
+        app.btn_disk_cleanup.configure(text=app._cleanup_button_text())
+        error = isinstance(r,Exception)
+        message = str(r) if error else summary(app,r)
+        app._set_execution_status(message.replace("\n"," · "))
+        app._append_disk_cleanup_log(message.replace("\n"," · "))
+        panel = getattr(app,"disk_window",None)
+        if panel and panel.win.winfo_exists() and not panel.busy:
+            panel.update_capacity()
+            panel.refresh()
+        (messagebox.showerror if error else messagebox.showinfo)(app._task_text("一键清理 C 盘","Clean up C:"),message,parent=app.root)
+
+    threading.Thread(target=work,daemon=False).start()
+    app.root.after(200,finish)
 
 
 def watch(app,core):
@@ -229,7 +346,6 @@ def start(app,core,item,trigger):
         except Exception as exc:
             result.put(exc)
     def finish():
-        from disk_ui import size
         if (app._maintenance_active or (trigger!="manual" and app._schedule_paused) or
                 not any(t["id"]==task_id and t.get("cleanup_seal")==task["cleanup_seal"] for t in app.items)):
             cancel.set()
@@ -247,8 +363,9 @@ def start(app,core,item,trigger):
             except (OSError,sqlite3.Error):
                 r = dict(state="failed")
         else:
-            message = f'{r["drive"]} {r["state"]} · '+app._task_text("已删 ","Deleted ")+size(r["logical"])
-            message += app._task_text(" · 净变化 "," · Net ")+size(r["net"])
+            message = summary(app,r).replace("\n"," · ")
+            if r["state"]=="skipped":
+                message = r["drive"]+" · "+app._task_text("已跳过","Skipped")+" · "+",".join(r["reasons"])
         if r.get("reasons",{}).get("drive_busy"):
             message = task["cleanup_policy"]["drive"]+" · "+app._task_text("同盘正在清理，已跳过","Drive cleanup already running, skipped")
         success = r["state"] in ("completed","empty","skipped")
@@ -282,8 +399,4 @@ def manual(app,core,item):
     if not approved(core,item):
         messagebox.showwarning("WBSM",app._task_text("请重新编辑并确认清理设置","Confirm cleanup settings locally"),parent=app.root)
         return
-    p = item["cleanup_policy"]
-    body = p["drive"]+" · "+", ".join(app._task_text(*LABELS[k]) for k in p["categories"])
-    if messagebox.askyesno(item["name"],body+"\\n"+app._task_text("立即永久清理过期文件？","Permanently remove eligible files now?"),
-                           parent=app.root,default="no"):
-        start(app,core,item,"manual")
+    start(app,core,item,"manual")

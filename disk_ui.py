@@ -26,22 +26,17 @@ def stamp(value):
     return time.strftime("%Y-%m-%d %H:%M:%S",time.localtime(value))
 
 
-def show(app,core,quick=False):
+def show(app,core):
     old = getattr(app,"disk_window",None)
     if old and old.win.winfo_exists():
         old.win.lift()
-        if not old.busy:
-            if quick:
-                old.quick()
-            elif getattr(old,"quick_only",False):
-                old.scan()
         return old
-    app.disk_window = DiskPanel(app,core,quick)
+    app.disk_window = DiskPanel(app,core)
     return app.disk_window
 
 
 class DiskPanel:
-    def __init__(self,app,core,quick):
+    def __init__(self,app,core):
         self.app,self.core,self.t=app,core,app._task_text
         t=self.t
         self.win=w=tk.Toplevel(app.root)
@@ -63,7 +58,7 @@ class DiskPanel:
         self.combo.bind("<<ComboboxSelected>>",lambda _:self.scan())
         ttk.Label(self.header,textvariable=self.capacity).pack(side="left",padx=8)
         self.button(self.header,t("重新扫描","Rescan"),self.scan)
-        self.button(self.header,t("添加自动清理","Schedule cleanup"),
+        self.button(self.header,t("定时一键清理","Schedule cleanup"),
                     lambda: self.app._do_add_manual(cleanup_drive=self.drive.get()))
         self.cancel=ttk.Button(self.header,text=t("取消","Cancel"),command=self.stop.set,state="disabled")
         self.cancel.pack(side="right")
@@ -111,7 +106,7 @@ class DiskPanel:
         self.book.bind("<<NotebookTabChanged>>",self.tab_changed)
         w.protocol("WM_DELETE_WINDOW",self.close)
         self.update_capacity()
-        self.quick() if quick else self.scan()
+        self.scan()
 
     def close(self):
         if self.busy:
@@ -222,14 +217,8 @@ class DiskPanel:
         threading.Thread(target=run,daemon=True).start()
         poll()
 
-    def quick(self):
-        self.drive.set("C:")
-        self.book.select(0)
-        self.scan(True)
-
-    def scan(self,quick=False):
+    def scan(self):
         drive=self.drive.get()
-        self.quick_only=quick
         self.update_capacity()
         self.files={}
         for i in (0,1,2,6):
@@ -243,22 +232,14 @@ class DiskPanel:
                     return (r["name"],size(r["size"]),r["count"],rule,r["path"])
                 self.put(i,[(r,values(r)) for r in sorted(data["rows"],key=lambda r:-r["size"]) if {"safe":0,"info":6}.get(r["group"],1)==i])
             self.scan_summary = self.summary(data)+" · "+self.t("安全项 ","Safe ")+size(sum(r["size"] for r in data["rows"] if r["group"]=="safe"))
-            if not quick:
-                self.scan_summary += " · "+self.t("深度项 ","Deep ")+size(sum(r["size"] for r in data["rows"] if r["group"] in ("dev","optional")))
+            self.scan_summary += " · "+self.t("深度项 ","Deep ")+size(sum(r["size"] for r in data["rows"] if r["group"] in ("dev","optional","extended")))
             busy = sum(r["busy"] for r in data["rows"])
             protected = sum(1 for r in data["rows"] if r.get("protected"))
             self.scan_summary += self.t(" · 受保护 "," · Protected ")+str(protected)
             self.scan_summary += self.t(" · 正在使用，已跳过 "," · In use, skipped ")+str(busy)
             self.status.set(self.scan_summary)
             self.refresh()
-            if quick and not data["eligible"]:
-                self.status.set(self.status.get()+self.t(" · 没有推荐项，重新扫描查看开发缓存"," · No recommended items. Rescan for developer caches."))
-            if quick and not data["partial"] and data["eligible"]:
-                self.book.select(0)
-                self.recommend()
-                self.clean()
-        groups=("safe",) if quick else ("safe","dev","optional","info")
-        self.work(lambda walk:ds.scan(self.core,drive,walk,groups),done)
+        self.work(lambda walk:ds.scan(self.core,drive,walk),done)
 
     def summary(self,data):
         return (self.t("部分结果","Partial") if data["partial"] else self.t("扫描结束","Scanned"))+f' {data["scanned"]}'+self.t(" · 跳过 "," · Skipped ")+str(data["skipped"])
@@ -269,9 +250,7 @@ class DiskPanel:
         if self.index() in (4,5):
             self.refresh()
         elif self.index() in (0,1,6):
-            if self.index() in (1,6) and getattr(self,"quick_only",False):
-                self.scan()
-            elif getattr(self,"files",None):
+            if getattr(self,"files",None):
                 self.selection_summary()
 
     def selection_summary(self,event=None):
@@ -286,7 +265,7 @@ class DiskPanel:
 
     def recommend(self):
         i=self.index()
-        self.tables[i].selection_set([k for k,r in self.records[i].items() if (r["group"]=="safe" or r["name"] in ("WER","WER system","WBSM runtime")) and r["count"]])
+        self.tables[i].selection_set([k for k,r in self.records[i].items() if (r["group"] in ("safe","extended","dev") or r["name"] in ("WER","WER system","WBSM runtime","npm logs","Gradle logs")) and r["count"]])
 
     def clean(self):
         rows=[r for r in self.selected() if r["group"]!="info" and r["count"]]
@@ -331,7 +310,7 @@ class DiskPanel:
                       "manual":self.t("手动","Manual"),"local":self.t("本机","Local")}
             def source(r):
                 key=r.get("trigger",r["actor"])
-                return triggers.get(key,key[:18])+(f' #{r["taskId"]}' if "taskId" in r else "")
+                return triggers.get(key,key[:18])+(f' #{r["taskId"]}' if r.get("taskId") is not None else "")
             self.put(i,[(r,(stamp(r["stamp"]),states.get(r["state"],r["state"]),r["drive"],size(r["size"]),size(r.get("logical")),size(r.get("net")),source(r))) for r in rows])
         self.book.tab(5,text=self.t("待审批","Pending")+f' ({len(self.records[5])})')
 
@@ -356,6 +335,9 @@ class DiskPanel:
             lines=[self.t("清理前 / 后可用空间","Free before / after")+"    "+size(r.get("freeBefore"))+" → "+size(r.get("freeAfter")),
                    self.t("已删除 / 可用空间净变化","Deleted / free space delta")+"    "+size(r.get("logical"))+" / "+size(r.get("net")),
                    self.t("占用分类 / 受保护分类","Busy / protected categories")+f'    {r.get("busyCategories",0)} / {r.get("protectedCategories",0)}']
+            if r.get("hibernation"):
+                from disk_automation import power_text
+                lines.append(power_text(self.t,r["hibernation"]))
             reasons={"drive_busy":self.t("同盘正在清理，已跳过","Drive cleanup already running, skipped"),
                      "critical":self.t("磁盘可用空间低于告警线","Below alert threshold"),
                      "incomplete_or_changed":self.t("扫描不完整或策略已变化","Incomplete scan or changed policy"),
@@ -390,12 +372,14 @@ class DiskPanel:
 
     def advanced(self,points):
         t=self.t
-        hiber=self.system_dir.parents[1]/"hiberfil.sys"
+        from disk_automation import power_text
+        power=ds.hibernation_status(self.system_dir.drive)
         items=[("cleanmgr",t("Windows 磁盘清理","Windows Disk Cleanup"),t("更新、旧系统、回收站等由系统界面选择","Review updates, old installations and recycle bin in Windows")),
                ("storage",t("存储设置","Storage settings"),t("临时文件与传递优化，需系统支持","Temporary files and Delivery Optimization where supported")),
                ("analyze","WinSxS · DISM",t("分析组件存储","Analyze component store")),
                ("cleanup","WinSxS · DISM",t("清理被替代组件，可能耗时较长","Remove superseded components, may take time")),
-               ("hibernate",t("关闭休眠","Disable hibernation"),(size(hiber.stat().st_size) if hiber.exists() else "—")+t(" · 同时关闭快速启动"," · Also disables Fast Startup")),
+               ("hibernate",t("关闭休眠","Disable hibernation"),power_text(t,power)),
+               ("security",t("查看保护历史","Review protection history"),t("打开 Windows 安全中心，保留安全记录","Open Windows Security. Security records are retained.")),
                ("dns","DNS",t("仅刷新解析缓存，不释放磁盘空间","Flush DNS only, no space reclaimed"))]
         self.put(3,[({"action":a,"label":name+" · "+note},(name,note)) for a,name,note in items]+
                  [({"action":"restore","label":p.name,"point":p},(t("永久删除还原点","Delete restore point"),p.name)) for p in points])
@@ -412,6 +396,13 @@ class DiskPanel:
             return
         item=self.selected()[0]
         action=item["action"]
+        if action=="security":
+            try:
+                os.startfile("windowsdefender:")
+                self.status.set(self.t("Windows 安全中心 → 病毒和威胁防护 → 保护历史记录","Windows Security → Virus & threat protection → Protection history"))
+            except OSError as exc:
+                self.status.set(str(exc))
+            return
         if not messagebox.askyesno(self.win.title(),item["label"]+"\n"+self.t("仅作用于本机系统盘。系统变更可能不可逆，继续？","Local system drive. Changes may be irreversible. Continue?"),parent=self.win,default="no"):
             return
         def run(_):
@@ -453,27 +444,20 @@ class CleanupEditor(ttk.LabelFrame):
         try:
             p = auto.validate(initial.get("cleanup_policy"))
         except (TypeError,ValueError):
-            p = auto.defaults()
+            p = auto.one_click()
         self.fields = {}
-        self.checks = {}
-        self.presets = [t("安全","Safe"),t("推荐","Recommended"),t("深度 · 逐项选","Deep · opt in")]
         top = ttk.Frame(self)
         top.pack(fill="x")
+        ttk.Label(top,text=t("一键清理","One-click cleanup")).pack(side="left",padx=4)
         self.fields["drive"] = tk.StringVar(self,p["drive"])
         ttk.Combobox(top,textvariable=self.fields["drive"],values=[d["drive"] for d in ds.inventory()],
                      width=5,state="readonly").pack(side="left")
-        self.mode = ttk.Combobox(top,values=self.presets,width=16,state="readonly")
-        self.mode.pack(side="left",padx=4)
-        self.mode.bind("<<ComboboxSelected>>",self.preset)
         self.preview_button = ttk.Button(top,text=t("预览清理","Preview"),command=self.preview)
-        self.preview_button.pack(side="left")
+        self.preview_button.pack(side="left",padx=6)
         self.summary = tk.StringVar(self)
-        grid = ttk.Frame(self)
-        grid.pack(fill="x",pady=4)
-        for i,(k,labels) in enumerate(auto.LABELS.items()):
-            v = self.checks[k] = tk.BooleanVar(self,k in p["categories"])
-            ttk.Checkbutton(grid,text=t(*labels),variable=v,command=self.sync).grid(row=i//3,column=i%3,sticky="w",padx=3)
-        self.sync()
+        ttk.Label(self,text=t("自动清理过期临时文件、系统与应用缓存、开发缓存和错误归档。跳过占用和受保护文件。",
+            "Cleans stale temporary files, system, app and build caches and archived reports. Skips protected or busy files."),
+            wraplength=420).pack(anchor="w",pady=4)
         for parts in ((("days",t("保留天数","Retain days")),("low",t("低空间 GiB","Low GiB"))),
                       (("alert",t("告警 GiB","Alert GiB")),("cooldown",t("低空间冷却(小时)","Cooldown (h)")))):
             row = ttk.Frame(self)
@@ -486,25 +470,11 @@ class CleanupEditor(ttk.LabelFrame):
                         ("monitor",t("独立监测剩余空间，低于阈值自动清理和告警","Monitor independently for low space and alerts"))):
             self.fields[k] = tk.BooleanVar(self,p[k])
             ttk.Checkbutton(self,text=label,variable=self.fields[k]).pack(anchor="w")
-        ttk.Label(self,text=t("静默执行 · 至少保留 7 天，日志和转储至少 30 天。","Unattended · 7 days minimum, 30 for logs and dumps."),
+        ttk.Label(self,foreground="#b54900",text=t("保存后到点直接永久删除，包括满 30 天的 WPS 备份。系统盘还会关闭休眠、混合睡眠和快速启动。","Saving schedules permanent cleanup including WPS backups over 30 days old. On the system drive this disables hibernation, hybrid sleep and Fast Startup."),
                   wraplength=425).pack(anchor="w")
-        for v in [*self.fields.values(),*self.checks.values()]:
+        for v in self.fields.values():
             v.trace_add("write",lambda *_: self.summary.set(""))
         ttk.Label(self,textvariable=self.summary,wraplength=415).pack(anchor="w")
-
-    def sync(self):
-        import disk_automation as auto
-        keys = self.categories()
-        self.mode.current(0 if keys==list(auto.SAFE) else 1 if keys==list(auto.RECOMMENDED) else 2)
-
-    def categories(self):
-        return [k for k,v in self.checks.items() if v.get()]
-
-    def preset(self,event=None):
-        import disk_automation as auto
-        keys = [auto.SAFE,auto.RECOMMENDED,()][self.mode.current()]
-        for key,v in self.checks.items():
-            v.set(key in keys)
 
     def policy(self):
         import disk_automation as auto
@@ -512,29 +482,14 @@ class CleanupEditor(ttk.LabelFrame):
             p = {k:v.get() for k,v in self.fields.items()}
             for k in ("days","low","alert","cooldown"):
                 p[k] = int(p[k])
-            return auto.validate(dict(p,categories=self.categories()))
+            return auto.validate(dict(p,categories=auto.one_click(p["drive"])["categories"]))
         except (TypeError,ValueError):
             messagebox.showwarning(self["text"],self.t(
-                "请选择清理项目。保留 7–3650 天，冷却 1–720 小时，告警值应在 1 和低空间阈值之间。",
-                "Choose categories. Retain 7–3650 days, cooldown 1–720 hours, alert 1 to low threshold."),parent=self.dialog)
+                "保留 7–3650 天，冷却 1–720 小时，告警值应在 1 和低空间阈值之间。",
+                "Retain 7–3650 days, cooldown 1–720 hours, alert 1 to low threshold."),parent=self.dialog)
 
     def confirm(self):
-        import disk_automation as auto
-        p = self.policy()
-        if not p:
-            return None
-        labels = "、".join(self.t(*auto.LABELS[k]) for k in p["categories"])
-        body = p["drive"]+"  "+labels+"\n"
-        if self.dialog.var_schedule_enabled.get():
-            body += self.t("定时启动","Scheduled")+(" · "+self.t("仅低空间","Only when low") if p["only_low"] else "")+"\n"
-        if p["monitor"]:
-            body += self.t("独立低空间触发","Independent low-space trigger")+f' < {p["low"]} GiB\n'
-        if not p["monitor"] and not self.dialog.var_schedule_enabled.get():
-            body += self.t("仅手动运行。可在「定时」页启用定时。\n","Manual only. Enable Schedule for timed runs.\n")
-        if messagebox.askyesno(self["text"],body+self.t("只清理过期文件。自动执行时永久删除，不再询问。保存？",
-                                "Automatically delete eligible old files permanently without further prompts. Save?"),
-                                default="no",parent=self.dialog):
-            return p
+        return self.policy()
 
     def preview(self):
         p = self.policy()
@@ -546,7 +501,10 @@ class CleanupEditor(ttk.LabelFrame):
         stop = threading.Event()
         def work():
             try:
-                out.put(ds.scan(self.core,p["drive"],ds.Walk(stop,budget=90),policy=p)[0])
+                data = ds.scan(self.core,p["drive"],ds.Walk(stop,budget=300),policy=p)[0]
+                if "hibernate" in p["categories"]:
+                    data["hibernation"] = ds.hibernation_status(p["drive"])
+                out.put(data)
             except Exception as exc:
                 out.put(exc)
         def show_result():
@@ -568,6 +526,9 @@ class CleanupEditor(ttk.LabelFrame):
             self.summary.set(head+" · "+size(data["eligible"]))
             rows = [f'{r["name"]}   {size(r["size"])}   ≥ {r["days"]} d  '+(self.t("占用，跳过","Busy") if r["busy"] else self.t("受保护","Protected") if r.get("protected") else "")
                     +"\n    "+r["path"] for r in data["rows"] if r["busy"] or r["count"] or r.get("protected")]
+            if data.get("hibernation"):
+                from disk_automation import power_text
+                rows.insert(0,power_text(self.t,data["hibernation"]))
             w = tk.Toplevel(self.dialog)
             w.title(self.summary.get())
             text = tk.Text(w,width=85,height=22,wrap="word")
