@@ -76,6 +76,7 @@ Task management, SSH maintenance and the optional task MCP are separate entry po
 - Select a run in execution history and choose **Copy AI diagnostics** to copy its status, exit code, and linked log tail. Common credential patterns are masked. Review the output before sharing.
 - Create tasks from templates, import a folder, or choose a Python virtual environment, Conda environment, or Node.js version.
 - Set schedules, limit concurrent runs, and trigger follow-up tasks based on success or failure.
+- To restart only WBSM, select **Add (Manual) → Basic → Task Type → Restart WBSM**, then enable **Schedule** and choose a time. WBSM waits for the queue and workflows, reconnects to running processes, and skips startup actions for those tasks.
 - Run HTTP tasks and inspect the status code and response body in the details pane.
 - Enable SSH and SFTP on Windows, copy AI connection details, and sign in with a password or an imported SSH public key.
 - Switch among ten interface languages. The first option follows the system language.

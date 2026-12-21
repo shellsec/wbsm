@@ -255,7 +255,7 @@ class TaskFeatureMixin:
 
     def _start_single_script(self,item,trigger='manual'):
         import main as core
-        if core.is_system_power_task(item):return self._launch_single_script(item,trigger)
+        if core.is_builtin_task(item):return self._launch_single_script(item,trigger)
         if not hasattr(self,'_task_queue'):
             self._task_queue=TaskQueue();self._task_active={};self._task_requests={};self._task_limit=0
         ident=item['id']
@@ -300,7 +300,7 @@ class TaskFeatureMixin:
 
     def _enqueue_task(self,item,trigger,trail):
         import main as core
-        if item.get('system_api_action'):
+        if item.get('system_api_action') or core.is_builtin_task(item):
             self.status_var.set(self._task_text('系统操作只能单独手动运行', 'Run system actions individually from the desktop app'))
             return False
         ident=item['id']

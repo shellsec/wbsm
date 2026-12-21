@@ -230,6 +230,7 @@ TRANSLATIONS = {
     "check_auto_restart": "Reiniciar automáticamente tras un fallo",
     "check_launch_on_app_start": "Ejecutar al iniciar la aplicación",
     "check_schedule_enabled": "Activar programación",
+    "task_type_restart_wbsm": "Reiniciar WBSM",
     "task_type_system_shutdown": "Apagar el sistema",
     "btn_shutdown": "Apagar el sistema",
     "task_type_system_reboot": "Reiniciar el sistema",

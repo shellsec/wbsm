@@ -271,6 +271,7 @@ TRANSLATIONS = {
     "schedule_action_start": "Starten",
     "schedule_action_restart": "Aufgabe neu starten",
     "schedule_action_stop": "Anhalten",
+    "task_type_restart_wbsm": "WBSM neu starten",
     "task_type_system_shutdown": "System herunterfahren",
     "task_type_system_reboot": "System neu starten",
     "hint_system_power_task": "(Kein Pfad erforderlich. Wird beim manuellen oder geplanten Start ausgeführt.)",

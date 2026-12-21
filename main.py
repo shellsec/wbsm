@@ -100,7 +100,7 @@ def diagnose_start_item(it: dict) -> str:
     lines.append("path: %s" % (path or "(empty)"))
     if get_last_start_error():
         lines.append("last_error: %s" % get_last_start_error())
-    if stype in ("http_get", "process", "command") or is_system_power_task(it):
+    if stype in ("http_get", "process", "command") or is_builtin_task(it):
         lines.append("note: special task type (no local script file)")
         return "\n".join(lines)
     resolved = path
@@ -623,6 +623,7 @@ LANGUAGES = {
         "schedule_action_start": "启动",
         "schedule_action_restart": "重启任务",
         "schedule_action_stop": "停止",
+        "task_type_restart_wbsm": "重启 WBSM",
         "task_type_system_shutdown": "系统关机",
         "task_type_system_reboot": "系统重启",
         "hint_system_power_task": "（无需路径；手动「启动」或定时「启动」时执行）",
@@ -1194,6 +1195,7 @@ LANGUAGES = {
         "schedule_action_start": "Start",
         "schedule_action_restart": "Restart Task",
         "schedule_action_stop": "Stop",
+        "task_type_restart_wbsm": "Restart WBSM",
         "task_type_system_shutdown": "System Shutdown",
         "task_type_system_reboot": "System Reboot",
         "hint_system_power_task": "(No path; run via Start or scheduled Start)",
@@ -2448,6 +2450,18 @@ SYSTEM_SHUTDOWN_PATH = "(system:shutdown)"
 SYSTEM_REBOOT_PATH = "(system:reboot)"
 
 
+BUILTIN_TASK_PATHS = {
+    "restart_wbsm": "(wbsm:restart)",
+    "system_shutdown": SYSTEM_SHUTDOWN_PATH,
+    "system_reboot": SYSTEM_REBOOT_PATH,
+}
+
+
+def is_builtin_task(it) -> bool:
+    """内置操作没有脚本路径。工具重启和 Windows 电源操作必须分开执行。"""
+    return isinstance(it, dict) and (it.get("script_type") == "restart_wbsm" or is_system_power_task(it))
+
+
 def is_system_power_task(it) -> bool:
     """是否为系统关机/重启类任务（任务类型，非普通脚本）。"""
     if not isinstance(it, dict):
@@ -2462,7 +2476,7 @@ def is_system_power_task(it) -> bool:
 
 def item_is_currently_running(it: dict) -> bool:
     """列表项是否有仍在运行的 PID（关机/重启类任务不算）。"""
-    if not isinstance(it, dict) or is_system_power_task(it):
+    if not isinstance(it, dict) or is_builtin_task(it):
         return False
     pid = it.get("pid")
     if not pid:
@@ -2488,7 +2502,7 @@ def apply_mark_running_as_launch_on_start(
     n_enabled = 0
     n_cleared = 0
     for it in items:
-        if not isinstance(it, dict) or is_system_power_task(it):
+        if not isinstance(it, dict) or is_builtin_task(it):
             continue
         if it.get("id") in running_id_set:
             n_running += 1
@@ -3742,6 +3756,7 @@ class AddEditDialog(tk.Toplevel):
             ("http_get", "HTTP" + ("请求" if self._lang == LANGUAGES["zh-CN"] else " GET")),
             ("process", "进程管理" if self._lang == LANGUAGES["zh-CN"] else "Process"),
             ("command", "直接命令" if self._lang == LANGUAGES["zh-CN"] else "Command"),
+            ("restart_wbsm", self._lang["task_type_restart_wbsm"]),
             ("system_shutdown", self._lang["task_type_system_shutdown"]),
             ("system_reboot", self._lang["task_type_system_reboot"]),
         ]
@@ -3754,7 +3769,7 @@ class AddEditDialog(tk.Toplevel):
                                    "直接命令": "command", "Command": "command",
                                    "系统关机": "system_shutdown", "System Shutdown": "system_shutdown",
                                    "系统重启": "system_reboot", "System Reboot": "system_reboot"})
-        if _init_stype in SYSTEM_POWER_SCRIPT_TYPES:
+        if _init_stype in BUILTIN_TASK_PATHS:
             _init_type_key = _init_stype
         elif _init_stype in ("shutdown", "reboot"):
             _init_type_key = "system_shutdown" if _init_stype == "shutdown" else "system_reboot"
@@ -3853,10 +3868,11 @@ class AddEditDialog(tk.Toplevel):
             self._check_auto_restart.config(state=tk.DISABLED)
             self.var_auto.set(False)
         row += 1
-        ttk.Checkbutton(
+        self._check_launch_on_app_start = ttk.Checkbutton(
             tab_basic, text=self._lang["check_launch_on_app_start"], variable=self.var_launch_on_app_start,
             command=lambda: self.var_restart_on_app_start.set(False) if self.var_launch_on_app_start.get() else None,
-        ).grid(row=row, column=1, sticky=tk.W, padx=4, pady=4)
+        )
+        self._check_launch_on_app_start.grid(row=row, column=1, sticky=tk.W, padx=4, pady=4)
         row += 1
         self._check_restart_on_app_start = ttk.Checkbutton(
             tab_basic, text=self._lang["check_restart_on_app_start"], variable=self.var_restart_on_app_start,
@@ -4456,6 +4472,17 @@ class AddEditDialog(tk.Toplevel):
     def _on_task_type_changed(self, event=None):
         """类型下拉框切换时，更新标签、提示和浏览按钮可见性。"""
         type_key = self._type_reverse_map.get(self.var_task_type.get(), "script")
+        builtin = type_key in BUILTIN_TASK_PATHS
+        self._check_launch_on_app_start.configure(state=tk.DISABLED if builtin else tk.NORMAL)
+        if builtin:
+            self.var_launch_on_app_start.set(False)
+        elif self.var_path.get() in BUILTIN_TASK_PATHS.values():
+            self.var_path.set("")
+        if not builtin:
+            self.combo_schedule_action.config(values=[
+                self._lang["schedule_action_start"], self._lang["schedule_action_restart"],
+                self._lang["schedule_action_stop"],
+            ])
         if hasattr(self, "_check_restart_on_app_start"):
             supports_restart = type_key == "script"
             self._check_restart_on_app_start.configure(state=tk.NORMAL if supports_restart else tk.DISABLED)
@@ -4485,45 +4512,26 @@ class AddEditDialog(tk.Toplevel):
             self.entry_path.config(width=60, state=tk.NORMAL)
             if hasattr(self, '_check_auto_restart'):
                 self._check_auto_restart.config(state=tk.NORMAL)
-        elif type_key == "system_shutdown":
-            self.label_path.config(text=self._lang["task_type_system_shutdown"])
+        elif builtin:
+            label = self._type_display_map[type_key]
+            self.label_path.config(text=label)
             self.label_path_hint.config(text=self._lang["hint_system_power_task"])
-            self.var_path.set(SYSTEM_SHUTDOWN_PATH)
+            self.var_path.set(BUILTIN_TASK_PATHS[type_key])
             self.entry_path.config(width=60, state=tk.DISABLED)
-            if not self.var_name.get().strip() or self.var_name.get().strip() == self._lang["default_name"]:
-                self.var_name.set(self._lang["task_type_system_shutdown"])
-            if hasattr(self, '_check_auto_restart'):
-                self._check_auto_restart.config(state=tk.DISABLED)
-                self.var_auto.set(False)
+            defaults = {self._type_display_map[k] for k in BUILTIN_TASK_PATHS}
+            if self.var_name.get().strip() in defaults | {"", self._lang["default_name"]}:
+                self.var_name.set(label)
+            self._check_auto_restart.config(state=tk.DISABLED)
+            self.var_auto.set(False)
             self.var_schedule_action.set(self._lang["schedule_action_start"])
-            if hasattr(self, "combo_schedule_action"):
-                self.combo_schedule_action.config(values=[self._lang["schedule_action_start"]])
-        elif type_key == "system_reboot":
-            self.label_path.config(text=self._lang["task_type_system_reboot"])
-            self.label_path_hint.config(text=self._lang["hint_system_power_task"])
-            self.var_path.set(SYSTEM_REBOOT_PATH)
-            self.entry_path.config(width=60, state=tk.DISABLED)
-            if not self.var_name.get().strip() or self.var_name.get().strip() == self._lang["default_name"]:
-                self.var_name.set(self._lang["task_type_system_reboot"])
-            if hasattr(self, '_check_auto_restart'):
-                self._check_auto_restart.config(state=tk.DISABLED)
-                self.var_auto.set(False)
-            self.var_schedule_action.set(self._lang["schedule_action_start"])
-            if hasattr(self, "combo_schedule_action"):
-                self.combo_schedule_action.config(values=[self._lang["schedule_action_start"]])
+            self.combo_schedule_action.config(values=[self._lang["schedule_action_start"]])
         else:
             self.label_path.config(text=self._lang["label_script_path"])
             self.label_path_hint.config(text="")
             self.entry_path.config(width=44, state=tk.NORMAL)
             if hasattr(self, '_check_auto_restart'):
                 self._check_auto_restart.config(state=tk.NORMAL)
-            if hasattr(self, "combo_schedule_action"):
-                self.combo_schedule_action.config(values=[
-                    self._lang["schedule_action_start"],
-                    self._lang["schedule_action_restart"],
-                    self._lang["schedule_action_stop"],
-                ])
-        if type_key in ("command", "http_get", "process", "system_shutdown", "system_reboot"):
+        if builtin or type_key in ("command", "http_get", "process"):
             self.btn_browse.pack_forget()
         else:
             self.btn_browse.pack(side=tk.RIGHT, padx=(4, 0), before=self.entry_path)
@@ -4533,6 +4541,8 @@ class AddEditDialog(tk.Toplevel):
         """一键自动识别：根据路径自动设置类型下拉框、自动填入名称、更新类型标签。"""
         p = self.var_path.get().strip()
         if not p:
+            return
+        if p in BUILTIN_TASK_PATHS.values():
             return
         # 1. 自动识别类型并设置下拉框
         stype = get_script_type(p)
@@ -4581,7 +4591,9 @@ class AddEditDialog(tk.Toplevel):
             # 递归调用一次以更新标签
             self._on_task_type_changed()
 
-        if current_key == "command":
+        if current_key in BUILTIN_TASK_PATHS:
+            self.label_type.config(text=self._lang["label_type_prefix"] + self._type_display_map[current_key])
+        elif current_key == "command":
             self.label_type.config(text=self._lang["label_type_prefix"] + ("直接命令" if self._lang == LANGUAGES["zh-CN"] else "Command"))
         else:
             self.label_type.config(text=self._type_from_path(p))
@@ -4722,8 +4734,17 @@ class AddEditDialog(tk.Toplevel):
         name = self.var_name.get().strip() or default_name
         path = self.var_path.get().strip()
         task_type_key = self._type_reverse_map.get(self.var_task_type.get(), "script")
-        is_system_power = task_type_key in ("system_shutdown", "system_reboot")
-        if not path and not is_system_power:
+        builtin = task_type_key in BUILTIN_TASK_PATHS
+        if (task_type_key == "restart_wbsm" and self.var_schedule_enabled.get()
+                and self.var_schedule_type.get() == self._lang["schedule_type_once"]):
+            from datetime import date
+            try:
+                selected = date.fromisoformat(self.var_schedule_once_date.get().strip() or date.today().isoformat())
+            except ValueError:
+                messagebox.showerror(self._lang["msg_error"], self._lang["hint_schedule_once_date"], parent=self)
+                return
+            self.var_schedule_once_date.set(selected.isoformat())
+        if not path and not builtin:
             messagebox.showinfo(self._lang["msg_info"], self._lang["msg_enter_script_path"], parent=self)
             return
         # 获取类型下拉框选择（优先于自动检测）
@@ -4734,18 +4755,14 @@ class AddEditDialog(tk.Toplevel):
             stype = "process"
         elif task_type_key == "command":
             stype = "command"
-        elif task_type_key == "system_shutdown":
-            stype = "system_shutdown"
-            path = SYSTEM_SHUTDOWN_PATH
-        elif task_type_key == "system_reboot":
-            stype = "system_reboot"
-            path = SYSTEM_REBOOT_PATH
-        # URL、进程名、命令、系统关机/重启 跳过文件存在性检查
+        elif builtin:
+            stype = task_type_key
+            path = BUILTIN_TASK_PATHS[stype]
         is_url = stype == "http_get"
         is_process = stype == "process"
         is_command = stype == "command"
         work = self.var_work.get().strip()
-        if not is_url and not is_process and not is_command and not is_system_power:
+        if not is_url and not is_process and not is_command and not builtin:
             check_path = resolve_script_file_path({"path": path, "work_dir": work})
             if not (check_path and os.path.isfile(check_path)):
                 messagebox.showinfo(self._lang["msg_info"], self._lang["msg_script_not_exists"] % path, parent=self)
@@ -4765,9 +4782,9 @@ class AddEditDialog(tk.Toplevel):
             # 兼容旧配置
             "is_python": is_py,
             "python_exe": interpreter if is_py else "",
-            "auto_restart": self.var_auto.get() if not is_system_power else False,
-            "launch_on_app_start": self.var_launch_on_app_start.get() if not is_system_power else False,
-            "restart_on_app_start": self.var_restart_on_app_start.get() and not is_system_power and stype not in ("http_get", "process", "command"),
+            "auto_restart": self.var_auto.get() if not builtin else False,
+            "launch_on_app_start": self.var_launch_on_app_start.get() if not builtin else False,
+            "restart_on_app_start": self.var_restart_on_app_start.get() and not builtin and stype not in ("http_get", "process", "command"),
             "hide_console": self.var_hide_console.get(),
             "log_output": self.var_log.get() if stype in ("python", "node", "powershell", "command") else False,
             "schedule_enabled": self.var_schedule_enabled.get(),
@@ -4777,7 +4794,7 @@ class AddEditDialog(tk.Toplevel):
                 self._lang["schedule_action_stop"]: "stop",
                 "启动": "start", "重启": "restart", "重启任务": "restart", "停止": "stop",
                 "Start": "start", "Restart": "restart", "Restart Task": "restart", "Stop": "stop",
-            }.get(self.var_schedule_action.get(), "start") if not is_system_power else "start",
+            }.get(self.var_schedule_action.get(), "start") if not builtin else "start",
             "schedule_type": {
                 self._lang["schedule_type_daily"]: "daily",
                 self._lang["schedule_type_hourly"]: "hourly",
@@ -6514,6 +6531,8 @@ class BatchManagerApp(TaskFeatureMixin):
         invalid = []
         for row in range(len(self.items)):
             it = self.items[row]
+            if is_builtin_task(it):
+                continue
             path = (it.get("path") or "").strip()
             if not path:
                 invalid.append(row)
@@ -6993,7 +7012,7 @@ class BatchManagerApp(TaskFeatureMixin):
         item = next((task for task in self.items if task.get("id") == item_id), {})
         self._execution_history[item_id].append({
             "run_id": uuid4().hex,
-            "snapshot": ops_store.execution_snapshot(item, None if _is_http_task_item(item) else resolve_script_file_path(item)),
+            "snapshot": ops_store.execution_snapshot(item, None if _is_http_task_item(item) or is_builtin_task(item) else resolve_script_file_path(item)),
             "task_name": item.get("name", ""),
             "task_type": item.get("script_type"),
             "start_time": time.time(),
@@ -7244,6 +7263,7 @@ class BatchManagerApp(TaskFeatureMixin):
             "http_get": "HTTP",
             "process": self._task_text("进程", "Process"),
             "command": self._task_text("命令", "Command"),
+            "restart_wbsm": self._lang["task_type_restart_wbsm"],
             "system_shutdown": self._lang.get("task_type_system_shutdown", "系统关机"),
             "system_reboot": self._lang.get("task_type_system_reboot", "系统重启"),
         }
@@ -7258,7 +7278,7 @@ class BatchManagerApp(TaskFeatureMixin):
         pid_set_at = it.get("pid_set_at") or 0
         running = pid and (is_process_running(pid) or (pid_set_at and (time.time() - pid_set_at) < 2))
         path_invalid = False
-        if not running and not is_system_power_task(it):
+        if not running and not is_builtin_task(it):
             pp = (it.get("path") or "").strip()
             if pp and not (pp.startswith("http://") or pp.startswith("https://")):
                 is_process_type = get_script_type(pp) == "process"
@@ -7284,7 +7304,7 @@ class BatchManagerApp(TaskFeatureMixin):
             schedule_action = it.get("schedule_action", "start")
             _lang = self._lang
             action_label = _lang.get(f"schedule_action_{schedule_action}", _lang["schedule_action_start"])
-            if is_system_power_task(it):
+            if is_builtin_task(it):
                 action_label = _lang["schedule_action_start"]
             schedule_type = it.get("schedule_type", "daily")
             type_label = _lang.get(f"schedule_type_{schedule_type}", _lang["schedule_type_daily"])
@@ -7877,12 +7897,12 @@ class BatchManagerApp(TaskFeatureMixin):
         arr = [config_item_to_save(it) for it in self.items]
         if not save_config(arr):
             self.status_var.set(self._lang["status_config_save_failed"])
-        else:
-            # 更新 mtime，防止 GUI 自身写入触发不必要的配置重载
-            try:
-                self._config_mtime = CONFIG_PATH.stat().st_mtime
-            except Exception:
-                pass
+            return False
+        try:
+            self._config_mtime = CONFIG_PATH.stat().st_mtime
+        except OSError:
+            pass
+        return True
 
     def _make_log_path(self, it: dict) -> Optional[str]:
         """当 it 勾选 log_output 且支持日志时，生成 logs/ 下路径；否则 None。"""
@@ -8901,6 +8921,8 @@ class BatchManagerApp(TaskFeatureMixin):
                             once_date = date_cls.fromisoformat(once_date_str)
                             target_date = once_date
                         except (ValueError, TypeError):
+                            if it.get("script_type") == "restart_wbsm":
+                                continue
                             target_date = now.date()
                     else:
                         target_date = now.date()
@@ -9116,7 +9138,7 @@ class BatchManagerApp(TaskFeatureMixin):
                 schedule_action = it.get("schedule_action", "start")
                 action_map = {"start": "启动", "restart": "重启任务", "stop": "停止"}
                 action_cn = action_map.get(schedule_action, schedule_action if schedule_action in action_map.values() else "启动")
-                if is_system_power_task(it):
+                if is_builtin_task(it):
                     pass
                 elif schedule_action != "stop" and action_cn != "停止":
                     sp = (it.get("path") or "").strip()
@@ -9148,7 +9170,7 @@ class BatchManagerApp(TaskFeatureMixin):
                 pre_delay = it.get("schedule_pre_delay", 0)
                 if isinstance(pre_delay, (int, float)) and pre_delay > 0:
                     delay_ms = int(min(pre_delay, 60) * 1000)
-                    self.root.after(delay_ms, lambda it=it, sa=schedule_action, acn=action_cn, st=schedule_type: self._execute_schedule_action(it, sa, acn, st))
+                    self._defer_schedule(delay_ms, self._execute_schedule_action, it, schedule_action, action_cn, schedule_type)
                     continue  # 延迟执行，跳过下方立即执行
                 self._execute_schedule_action(it, schedule_action, action_cn, schedule_type)
         # 只在有启用定时的任务时写日志，且每分钟最多写一次
@@ -9158,8 +9180,26 @@ class BatchManagerApp(TaskFeatureMixin):
                 self._debug_log_minute = _minute_key
                 self._write_schedule_debug(_debug_lines, now)
 
+    def _defer_schedule(self, delay_ms, callback, item, *args):
+        # A manager restart must not discard another task's pending Tk timer.
+        self._schedule_timers = getattr(self, "_schedule_timers", 0) + 1
+        original = config_item_to_save(item)
+
+        def run():
+            self._schedule_timers -= 1
+            if (config_item_to_save(item) == original and item.get("schedule_enabled")
+                    and not self._schedule_paused and not self._maintenance_active
+                    and any(task is item for task in self.items)):
+                callback(item, *args)
+
+        self.root.after(delay_ms, run)
+
     def _execute_schedule_action(self, it, schedule_action, action_cn, schedule_type):
         """执行定时任务动作（启动/停止/重启），由 _check_schedules 或 root.after 调用。"""
+        if it.get("script_type") == "restart_wbsm":
+            if schedule_action in ("start", "启动"):
+                self._queue_scheduled_restart(it)
+            return
         if is_system_power_task(it):
             if schedule_action in ("start", "启动", "shutdown", "reboot") or action_cn in ("启动", "关机", "重启系统"):
                 self._run_system_power_task(it, trigger="schedule")
@@ -9218,7 +9258,7 @@ class BatchManagerApp(TaskFeatureMixin):
         # 启动脚本（启动或重启）—— 用 after(500) 替代 sleep(0.5) 避免阻塞
         is_restart = schedule_action == "restart" or action_cn in ("重启", "重启任务")
         if is_restart:
-            self.root.after(500, lambda: self._do_schedule_start(it, schedule_action, action_cn, schedule_type))
+            self._defer_schedule(500, self._do_schedule_start, it, schedule_action, action_cn, schedule_type)
         else:
             self._do_schedule_start(it, schedule_action, action_cn, schedule_type)
 
@@ -9236,7 +9276,7 @@ class BatchManagerApp(TaskFeatureMixin):
             self._set_execution_status(self._lang["status_schedule_triggered"] % (name, action_text))
             self._sync_tree()
         else:
-            if is_system_power_task(it):
+            if is_builtin_task(it):
                 return
             # 启动失败：重置 last_run，允许下次定时窗口重新触发
             item_id = it.get("id")
@@ -9408,7 +9448,7 @@ class BatchManagerApp(TaskFeatureMixin):
             self.root.after(100, self._restart_on_start_items)
             return
         for item in self.items:
-            if not item.get("restart_on_app_start") or is_system_power_task(item):
+            if not item.get("restart_on_app_start") or is_builtin_task(item):
                 continue
             if item.get("script_type") in ("process", "command") or _is_http_task_item(item):
                 continue
@@ -9544,6 +9584,7 @@ class BatchManagerApp(TaskFeatureMixin):
             "schedule_quarter": r.get("schedule_quarter", "q1"),
             "schedule_month": r.get("schedule_month", 1),
             "schedule_after_at": r.get("schedule_after_at"),
+            "schedule_once_date": r.get("schedule_once_date", ""),
             "depends_on": r.get("depends_on", ""),
             "delay_after_dep": r.get("delay_after_dep", 0),
             "args": r.get("args", ""),
@@ -9557,6 +9598,8 @@ class BatchManagerApp(TaskFeatureMixin):
             "schedule_pre_delay": r.get("schedule_pre_delay", 0),
             "pid": None,
         })
+        if stype == "restart_wbsm":
+            self._schedule_last_run[self._next_id] = time.time()
         self._next_id += 1
         self._save_config()
         self._sync_tree()
@@ -9660,6 +9703,7 @@ class BatchManagerApp(TaskFeatureMixin):
             "schedule_quarter": r.get("schedule_quarter", "q1"),
             "schedule_month": r.get("schedule_month", 1),
             "schedule_after_at": r.get("schedule_after_at"),
+            "schedule_once_date": r.get("schedule_once_date", ""),
             "depends_on": r.get("depends_on", ""),
             "delay_after_dep": r.get("delay_after_dep", 0),
             "args": r.get("args", ""),
@@ -9715,6 +9759,7 @@ class BatchManagerApp(TaskFeatureMixin):
             "schedule_enabled": it.get("schedule_enabled", False),
             "schedule_action": it.get("schedule_action", "start"),
             "schedule_type": it.get("schedule_type", "daily"),
+            "schedule_once_date": it.get("schedule_once_date", ""),
             "schedule_time": it.get("schedule_time", "09:00"),
             "schedule_interval": it.get("schedule_interval", 5),
             "schedule_weekday": it.get("schedule_weekday", 0),
@@ -9775,6 +9820,7 @@ class BatchManagerApp(TaskFeatureMixin):
         it["schedule_quarter"] = r.get("schedule_quarter", "q1")
         it["schedule_month"] = r.get("schedule_month", 1)
         it["schedule_after_at"] = r.get("schedule_after_at")
+        it["schedule_once_date"] = r.get("schedule_once_date", "")
         it["depends_on"] = r.get("depends_on", "")
         it["delay_after_dep"] = r.get("delay_after_dep", 0)
         it["args"] = r.get("args", "")
@@ -9786,6 +9832,8 @@ class BatchManagerApp(TaskFeatureMixin):
         it["schedule_valid_until"] = r.get("schedule_valid_until", "")
         it["schedule_max_runs"] = r.get("schedule_max_runs", 0)
         it["schedule_pre_delay"] = r.get("schedule_pre_delay", 0)
+        if it["script_type"] == "restart_wbsm":
+            self._schedule_last_run[it["id"]] = time.time()
         self._save_config()
         self._sync_tree()
         self.status_var.set(self._lang["status_updated"] % r["name"])
@@ -9921,6 +9969,8 @@ class BatchManagerApp(TaskFeatureMixin):
 
     def _launch_single_script(self, it: dict, trigger: str = "manual", *, confirmed_system_api=False) -> Optional[subprocess.Popen]:
         """启动单个脚本（内部方法），处理类型推断、日志、参数、依赖链。trigger: 'manual' 或 'schedule'。"""
+        if it.get("script_type") == "restart_wbsm":
+            return None
         if is_system_power_task(it):
             schedule_action = it.get("schedule_action", "start")
             if trigger == "schedule" and schedule_action not in ("start", "启动") and schedule_action not in ("shutdown", "reboot"):
@@ -9985,6 +10035,10 @@ class BatchManagerApp(TaskFeatureMixin):
         for row in rows:
             item = self._item_at(row)
             if item:
+                if item.get("script_type") == "restart_wbsm":
+                    if len(rows) == 1 and not confirmed:
+                        self._on_restart_self()
+                    continue
                 if item.get("system_api_action"):
                     if len(rows) == 1 and not confirmed:
                         self._confirm_system_api_task(item)
@@ -11655,7 +11709,7 @@ class BatchManagerApp(TaskFeatureMixin):
     def _restart_waits_for_tasks(self):
         pending = getattr(self, "_task_queue", None)
         active = getattr(self, "_task_active", {})
-        return bool(pending and pending.pending) or any(
+        return bool(getattr(self, "_schedule_timers", 0) or (pending and pending.pending)) or any(
             _is_http_task_item(run["item"]) or run["item"].get("on_success") or run["item"].get("on_failure")
             or run["process"].poll() is not None
             for run in active.values()
@@ -11759,7 +11813,32 @@ class BatchManagerApp(TaskFeatureMixin):
                 item.update(pid=process.pid, pid_set_at=created)
                 if record.get("log"):
                     item["_log_path"] = record["log"]
+        if restarted:
+            for record in records:
+                if record.get("restart_run"):
+                    self._finish_restart_run(record, True)
         return restarted
+
+    def _finish_restart_run(self, record, success):
+        for run in reversed(self._execution_history.get(record["id"], [])):
+            if run.get("run_id") == record["restart_run"] and run.get("status") == "running":
+                now = time.time()
+                run.update(status="success" if success else "failed", stop_time=now,
+                           duration=max(0, now - run["start_time"]), exit_code=0 if success else 1)
+                self._save_history()
+                break
+
+    def _queue_scheduled_restart(self, item):
+        if getattr(self, "_update_busy", False):
+            self._set_execution_status(self._task_text("更新中，跳过定时重启 WBSM", "Updating, skipped scheduled WBSM restart"))
+            return
+        # Coalesce simultaneous schedules. Let all other due tasks dispatch first.
+        if not getattr(self, "_restart_pending", False):
+            self._restart_pending = True
+            self._restart_schedules = {}
+            self.root.after_idle(self._restart_self_when_ready)
+        if getattr(self, "_restart_schedules", None) is not None:
+            self._restart_schedules[item["id"]] = config_item_to_save(item)
 
     def _on_restart_self(self):
         if getattr(self, "_restart_pending", False) or getattr(self, "_update_busy", False):
@@ -11769,9 +11848,19 @@ class BatchManagerApp(TaskFeatureMixin):
                                     parent=self.root, default=messagebox.NO):
             return
         self._restart_pending = True
+        self._restart_schedules = None
         self._restart_self_when_ready()
 
     def _restart_self_when_ready(self):
+        schedules = getattr(self, "_restart_schedules", None)
+        due = []
+        if schedules is not None:
+            due = [it for it in self.items if it["id"] in schedules and it.get("schedule_enabled")
+                   and config_item_to_save(it) == schedules[it["id"]]]
+            if not due or self._maintenance_active or self._schedule_paused or getattr(self, "_update_busy", False):
+                self._restart_pending = False
+                self._restart_schedules = None
+                return
         if self._restart_waits_for_tasks():
             self.status_var.set(self._task_text(
                 "等待队列和任务串联完成后重启工具。",
@@ -11780,9 +11869,20 @@ class BatchManagerApp(TaskFeatureMixin):
             self.root.after(1000, self._restart_self_when_ready)
             return
         snapshot = None
+        restart_runs = []
+        once = [it for it in due if it.get("schedule_type") in ("once", "单次执行")]
         try:
-            self._save_config()
-            snapshot = program_update.create_restart_snapshot(Path(get_app_path()), self._running_tasks_for_restart())
+            for it in once:
+                it["schedule_enabled"] = False
+            if not self._save_config():
+                raise OSError(self._lang["status_config_save_failed"])
+            for it in due:
+                ident = it["id"]
+                self._record_execution_start(ident, "schedule")
+                restart_runs.append({"id": ident, "restart_run": self._execution_history[ident][-1]["run_id"]})
+            # Only the replacement instance marks the handoff as successful.
+            snapshot = program_update.create_restart_snapshot(
+                Path(get_app_path()), self._running_tasks_for_restart() + restart_runs)
             env = {
                 **os.environ,
                 "PYINSTALLER_RESET_ENVIRONMENT": "1",
@@ -11797,12 +11897,22 @@ class BatchManagerApp(TaskFeatureMixin):
             launch_child_process(args, env=env)
         except Exception as e:
             self._restart_pending = False
+            self._restart_schedules = None
+            for record in restart_runs:
+                self._finish_restart_run(record, False)
+            if once:
+                for it in once:
+                    it["schedule_enabled"] = True
+                self._save_config()
             if snapshot is not None:
                 try:
                     snapshot.unlink(missing_ok=True)
                 except OSError:
                     pass
-            messagebox.showerror(self._lang["btn_restart_self"], str(e), parent=self.root)
+            if due:
+                self._set_execution_status(self._lang["task_type_restart_wbsm"] + " — " + str(e))
+            else:
+                messagebox.showerror(self._lang["btn_restart_self"], str(e), parent=self.root)
             return
         self._quit_for_restart()
 
@@ -11858,7 +11968,7 @@ def _running_restart_targets(items, get_pid):
     targets = []
     seen = set()
     for item in items:
-        if (item.get("system_api_action") or is_system_power_task(item) or _is_http_task_item(item)
+        if (item.get("system_api_action") or is_builtin_task(item) or _is_http_task_item(item)
                 or item.get("script_type") == "process" or is_service_whitelisted(item.get("path", ""))):
             continue
         pid = get_pid(item)
@@ -12268,7 +12378,7 @@ def cli_main(argv=None) -> int:
         if not receipt or receipt["status"] != "approved":
             return 1
         item = next((entry for entry in items if str(entry["id"]) == receipt["target"]), None)
-        if not item or item.get("system_api_action") or is_system_power_task(item):
+        if not item or item.get("system_api_action") or is_builtin_task(item):
             from ai_operations import transition_operation
             transition_operation(database, operation_id, actor=receipt["actor"], event="invalidate",
                                  note="Task no longer available for approval")
@@ -12301,7 +12411,7 @@ def cli_main(argv=None) -> int:
                         or not isinstance(request_key, str) or not re.fullmatch(r"[a-zA-Z0-9_.:-]{1,128}", request_key)):
                     raise ValueError("Invalid task operation.")
                 item = next((entry for entry in items if entry["id"] == task_id), None)
-                if not item or item.get("system_api_action") or is_system_power_task(item):
+                if not item or item.get("system_api_action") or is_builtin_task(item):
                     raise LookupError("Eligible task not found.")
                 receipt, _ = reserve_operation(
                     database, actor=actor, request_key=request_key, action=action, target=str(task_id),
@@ -12564,7 +12674,7 @@ def cli_main(argv=None) -> int:
         if not it:
             print("Not found:", args.start, file=sys.stderr)
             return 1
-        if it.get("system_api_action"):
+        if it.get("system_api_action") or is_builtin_task(it):
             print("Run this system action individually from the desktop app.", file=sys.stderr)
             return 1
         abs_path = resolve_script_file_path(it)
@@ -12608,7 +12718,7 @@ def cli_main(argv=None) -> int:
         if not it:
             print("Not found:", args.restart, file=sys.stderr)
             return 1
-        if it.get("system_api_action"):
+        if it.get("system_api_action") or is_builtin_task(it):
             print("Run this system action individually from the desktop app.", file=sys.stderr)
             return 1
         abs_path = resolve_script_file_path(it)
@@ -12630,7 +12740,7 @@ def cli_main(argv=None) -> int:
     if args.start_all:
         started = []
         for it in items:
-            if it.get("system_api_action"):
+            if it.get("system_api_action") or is_builtin_task(it):
                 continue
             abs_path = resolve_script_file_path(it)
             if run_map.get(os.path.normcase(abs_path)):
@@ -12708,7 +12818,7 @@ def cli_main(argv=None) -> int:
         run_map = _running_map()
         started = []
         for it in items:
-            if it.get("system_api_action"):
+            if it.get("system_api_action") or is_builtin_task(it):
                 continue
             abs_path = resolve_script_file_path(it)
             if is_service_whitelisted(it.get("path", "") or abs_path):

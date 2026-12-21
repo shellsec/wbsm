@@ -273,6 +273,7 @@ TRANSLATIONS = {
     "schedule_action_start": "Iniciar",
     "schedule_action_restart": "Reiniciar tarefa",
     "schedule_action_stop": "Parar",
+    "task_type_restart_wbsm": "Reiniciar WBSM",
     "task_type_system_shutdown": "Desligamento do sistema",
     "task_type_system_reboot": "Reinicialização do sistema",
     "hint_system_power_task": "(Não requer caminho. Use “Iniciar” ou agende uma inicialização.)",

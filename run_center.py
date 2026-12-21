@@ -189,7 +189,7 @@ def show(app, core, legacy):
             item = next((i for i in core.load_cli_task_items() if i["id"] == row["task_id"]), None)
             if item and row.get("task_name") and item.get("name") != row["task_name"]:
                 raise ValueError(tr("任务名称已变化，请核对当前任务。", "Task name changed. Review the current task."))
-            if not item or item.get("system_api_action") or core.is_system_power_task(item):
+            if not item or item.get("system_api_action") or core.is_builtin_task(item):
                 raise ValueError(tr("该任务不支持重试", "Task not eligible"))
             action = row.get("action", "start")
             prompt = tr("按当前配置重新提交审批？", "Submit current configuration for approval?") + f'\n{action} · {item["name"]}'
