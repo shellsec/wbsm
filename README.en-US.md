@@ -140,7 +140,7 @@ Changes are logged in SSH/SFTP Logs. A star indicates saved settings only. SSH f
 
 ### Keys and directory access
 
-In **Manage Keys**, view fingerprints, import public keys, or revoke keys for future logins. Private keys stay on the development machine.
+Open **Manage Keys → Import Key** to paste a public key or choose a .pub file. Opening the window does not request elevation. Use **Load Keys** to view fingerprints or revoke keys for future logins. Reading and changing keys require administrator rights. If you cancel elevation or the import fails, the window keeps the public key for a retry. Private keys stay on the development machine.
 
 In **Remote Access → Grant Directory Access**, select a folder or drive root and grant the current remote account read-only or modify access. Modify includes deletion. Children can inherit the grant, while existing items with inheritance disabled may need separate permissions. **Copy AI Connection** includes the configured paths and permissions in `directories`.
 

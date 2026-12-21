@@ -159,28 +159,58 @@ def _configure(request, *, elevate=True, timeout=None):
         request_file.write_text(json.dumps(request), encoding="utf-8")
         # Keep the response file owned by the unelevated caller.
         result_file.touch(exist_ok=False)
+        action = request.get("action", "request")
+        if not (root / "remote_access.ps1").is_file():
+            return {"error": f"[OpenSSH/{action}] 缺少 remote_access.ps1 / Missing setup script."}
+        # Catch errors that occur before the script's own result handler can run.
         command = (
+            "$ErrorActionPreference='Stop'; try { "
             f"& {_literal(root / 'remote_access.ps1')} "
             f"-RequestPath {_literal(request_file)} -ResultPath {_literal(result_file)}"
+            " } catch { "
+            "$detail = 'PowerShell: ' + $_.Exception.GetType().Name + ' (' + $_.CategoryInfo.Category + ') line ' + $_.InvocationInfo.ScriptLineNumber; "
+            f"[IO.File]::WriteAllText({_literal(result_file)}, (ConvertTo-Json -InputObject @{{error=$detail}} -Compress)); exit 1 }}"
         )
         encoded = base64.b64encode(command.encode("utf-16-le")).decode("ascii")
         launcher = (
             "$ErrorActionPreference = 'Stop'; "
-            "$p = Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') "
+            "try { $p = Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') "
             f"-ArgumentList '-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand {encoded}' "
-            "-Verb RunAs -Wait -PassThru; exit $p.ExitCode"
+            "-Verb RunAs -Wait -PassThru; exit $p.ExitCode } catch { "
+            "$e=$_.Exception; while ($e.InnerException) { $e=$e.InnerException }; "
+            "if ($e.NativeErrorCode -eq 1223 -or $e.HResult -eq -2147023673) { exit 1223 }; "
+            "if ($e.NativeErrorCode) { [Console]::Error.WriteLine('WBSM_LAUNCH:'+$e.NativeErrorCode) }; exit 125 }"
         )
-        invocation = ["-Command", launcher] if elevate else ["-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded]
+        needs_uac = elevate and not ctypes.windll.shell32.IsUserAnAdmin()
+        invocation = ["-Command", launcher] if needs_uac else ["-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded]
         process = subprocess.run(
             [str(_powershell_path()), "-NoProfile", "-NonInteractive", *invocation],
             capture_output=True,
             creationflags=subprocess.CREATE_NO_WINDOW,
             timeout=25 if timeout is None and not elevate else timeout,
         )
-        result = result_file.read_text(encoding="utf-8-sig").strip()
-        if result:
-            return json.loads(result)
-        return {"error": f"Administrator setup did not return a result ({process.returncode})."}
+        prefix = f"[OpenSSH/{action}] "
+        try:
+            raw = result_file.read_text(encoding="utf-8-sig").strip()
+            if raw:
+                result = json.loads(raw)
+                if not isinstance(result, dict):
+                    raise ValueError()
+                if result.get("error") and not str(result["error"]).startswith("[OpenSSH/"):
+                    result["error"] = prefix + str(result["error"])
+                return result
+        except (ValueError, OSError) as error:
+            return {"error": prefix + f"读取结果失败 / Cannot read response ({type(error).__name__})."}
+        if needs_uac and process.returncode == 1223:
+            return {"error": prefix + "已取消管理员授权，可重试。 / Administrator prompt cancelled. Retry when ready."}
+        # Do not copy command lines or raw stderr into the UI.
+        code = re.search(rb"WBSM_LAUNCH:(\d+)", process.stderr or b"")
+        if needs_uac and process.returncode == 125:
+            reason = "无法启动管理员进程 / Elevation failed"
+        else:
+            reason = "PowerShell 未写回结果，请检查脚本执行策略和临时目录权限 / Missing PowerShell response"
+        number = int(code[1]) if code else process.returncode
+        return {"error": prefix + f"{reason} ({number})."}
 
 
 def import_ssh_key(account, public_key):
@@ -823,8 +853,10 @@ def show_remote_access(parent, get_public_ip=lambda: None, *, get_task_api=None)
             handoff, ensure_ascii=False, indent=2,
         )
 
+    pending_public_key = None
+
     def poll():
-        nonlocal current_password, saved_startup
+        nonlocal current_password, saved_startup, pending_public_key
         if results.empty():
             dialog.after(150, poll)
             return
@@ -866,7 +898,7 @@ def show_remote_access(parent, get_public_ip=lambda: None, *, get_task_api=None)
             if action in ("key-revoke", "key-revoke-all") and not result.get("error"):
                 show_result(connection_summary(connection))
             if result.get("error"):
-                messagebox.showerror(dialog.title(), result["error"], parent=dialog)
+                dialog.after_idle(lambda: manage_public_keys(error=result["error"]))
             else:
                 dialog.after_idle(lambda: manage_public_keys(result.get("keys") or []))
         elif action in ("list-directories", "remove-external-drive-rule"):
@@ -901,7 +933,13 @@ def show_remote_access(parent, get_public_ip=lambda: None, *, get_task_api=None)
                 start_with_app.set(saved_startup)
             if result.get("error"):
                 messagebox.showerror(dialog.title(), result["error"], parent=dialog)
+        elif action == "key" and result.get("error"):
+            draft, pending_public_key = pending_public_key, None
+            show_result(connection_summary(connection))
+            dialog.after_idle(lambda: select_public_key(draft, result["error"]))
         elif action != "status":
+            if action=="key":
+                pending_public_key = None
             password = result.pop("password", None)
             grant_results = result.pop("grantResults", [])
             if result.get("enabled") is True:
@@ -1380,11 +1418,16 @@ def show_remote_access(parent, get_public_ip=lambda: None, *, get_task_api=None)
         ):
             start("uninstall-ssh")
 
-    def manage_public_keys(keys):
+    def manage_public_keys(keys=None, error=None):
         editor = tk.Toplevel(dialog)
         editor.title("管理公钥 / Manage Public Keys")
         editor.transient(dialog)
         editor.grab_set()
+        if keys is None or not keys:
+            notice = (error or ("尚未读取已有公钥，可直接导入。读取和修改需要管理员授权。\n"
+                                "Import directly or load existing keys with administrator approval."
+                                if keys is None else "暂无授权公钥 / No authorized keys."))
+            ttk.Label(editor,text=notice,wraplength=640).pack(anchor="w",padx=8,pady=6)
         table = ttk.Treeview(editor, columns=("comment", "fingerprint"), show="headings", selectmode="browse")
         table.heading("comment", text="备注 / Comment")
         table.heading("fingerprint", text="指纹 / Fingerprint")
@@ -1392,7 +1435,7 @@ def show_remote_access(parent, get_public_ip=lambda: None, *, get_task_api=None)
         table.column("fingerprint", width=405)
         table.pack(fill="both", expand=True, padx=8, pady=8)
         keys_by_row = {}
-        for key in keys:
+        for key in keys or []:
             row = table.insert("", "end", values=(key.get("comment") or "—", key["fingerprint"]))
             keys_by_row[row] = key
 
@@ -1449,6 +1492,13 @@ def show_remote_access(parent, get_public_ip=lambda: None, *, get_task_api=None)
         actions = ttk.Frame(editor)
         actions.pack(fill="x", padx=8, pady=(0, 8))
         ttk.Button(actions, text="导入公钥 / Import Key", command=import_key).pack(side="left")
+
+        def load_keys():
+            editor.destroy()
+            start("key-list", account=connection["account"])
+
+        ttk.Button(actions,text="读取公钥 / Load Keys" if keys is None else "刷新 / Refresh",
+                   command=load_keys).pack(side="left",padx=4)
         revoke = ttk.Button(actions, text="撤销选中 / Revoke Selected", command=revoke_selected)
         revoke.pack(side="left", padx=6)
         revoke_all_button = ttk.Button(actions, text="撤销全部公钥 / Revoke All Keys", command=revoke_all)
@@ -1470,7 +1520,7 @@ def show_remote_access(parent, get_public_ip=lambda: None, *, get_task_api=None)
         update_key_actions()
         table.bind("<<TreeviewSelect>>", update_key_actions)
 
-    def select_public_key():
+    def select_public_key(draft=None, error=None):
         editor = tk.Toplevel(dialog)
         editor.title("导入公钥 / Import Public Key")
         editor.transient(dialog)
@@ -1478,18 +1528,25 @@ def show_remote_access(parent, get_public_ip=lambda: None, *, get_task_api=None)
         ttk.Label(editor, text="粘贴开发机 SSH 公钥，或选择 .pub 文件 / Paste a public key or select a .pub file").pack(
             anchor="w", padx=10, pady=(10, 4),
         )
+        if error:
+            ttk.Label(editor, text=error, wraplength=520).pack(anchor="w",padx=10,pady=6)
         entry = tk.Text(editor, width=68, height=4, wrap="char")
+        if draft:
+            entry.insert("1.0", draft)
         entry.pack(fill="both", expand=True, padx=10, pady=(0, 8))
         actions = ttk.Frame(editor)
         actions.pack(fill="x", padx=10, pady=(0, 10))
 
         def submit(value):
-            key = value.strip()
-            if not key or len(key) > 8192 or len(key.splitlines()) != 1:
+            nonlocal pending_public_key
+            key = value.strip().replace("\t", " ")
+            if (not key or len(key) > 8192 or len(key.splitlines()) != 1 or
+                    not re.match(r"^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(?:256|384|521))[ \t]+[A-Za-z0-9+/]+={0,2}(?:[ \t]|$)",key)):
                 messagebox.showerror(
                     editor.title(), "请输入一行 OpenSSH 公钥 / Enter a single OpenSSH public key.", parent=editor,
                 )
                 return
+            pending_public_key = key
             editor.destroy()
             start("key", account=connection["account"], publicKey=key)
 
@@ -1615,7 +1672,7 @@ def show_remote_access(parent, get_public_ip=lambda: None, *, get_task_api=None)
         button.pack(side="left", padx=4)
     import_key = ttk.Button(
         copy_bar, text="管理公钥 / Manage Keys",
-        command=lambda: start("key-list", account=connection["account"]),
+        command=manage_public_keys,
     )
     import_key.state(["disabled"])
     import_key.pack(side="left", padx=4)
