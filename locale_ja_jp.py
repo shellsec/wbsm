@@ -273,6 +273,7 @@ TRANSLATIONS = {
     "schedule_action_start": "開始",
     "schedule_action_restart": "タスクを再起動",
     "schedule_action_stop": "停止",
+    "task_type_disk_cleanup": "ディスクの自動クリーンアップ",
     "task_type_restart_wbsm": "WBSM の再起動",
     "task_type_system_shutdown": "システムのシャットダウン",
     "task_type_system_reboot": "システムの再起動",

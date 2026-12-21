@@ -230,6 +230,7 @@ TRANSLATIONS = {
     "check_auto_restart": "Автоматически перезапускать при сбое",
     "check_launch_on_app_start": "Выполнять при запуске приложения",
     "check_schedule_enabled": "Включить расписание",
+    "task_type_disk_cleanup": "Автоочистка диска",
     "task_type_restart_wbsm": "Перезапустить WBSM",
     "task_type_system_shutdown": "Выключить систему",
     "btn_shutdown": "Выключить систему",

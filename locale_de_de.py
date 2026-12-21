@@ -271,6 +271,7 @@ TRANSLATIONS = {
     "schedule_action_start": "Starten",
     "schedule_action_restart": "Aufgabe neu starten",
     "schedule_action_stop": "Anhalten",
+    "task_type_disk_cleanup": "Automatische Datenträgerbereinigung",
     "task_type_restart_wbsm": "WBSM neu starten",
     "task_type_system_shutdown": "System herunterfahren",
     "task_type_system_reboot": "System neu starten",

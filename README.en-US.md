@@ -89,13 +89,23 @@ Schedules, queues, and follow-up tasks run while the desktop app is open. [Task 
 
 | Tab | Scope |
 | --- | --- |
-| Safe cleanup | User and system Temp .tmp / .temp files, thumbnails, shaders and inactive browser caches. Both creation and modification must be at least 7 days old. |
-| Developer & other caches | Opt in to pip HTTP (14 days) and Go build caches (30 days). npm logs and user WER archives require manual selection after 30 days. Rebuilds or downloads may follow. |
+| Safe cleanup | User and Windows Temp files ending in .tmp or .temp, thumbnails, shader, browser and app caches. Both creation and modification must be at least 7 days old. Some caches require 14 days. |
+| Deep cleanup | Eligible pip, npm, Go, Gradle, NuGet and Yarn caches, error reports, old WBSM runtime files, completed task logs and crash dumps. Select categories explicitly. Downloads or rebuilds may follow. |
+| Read only | Includes queued error reports, Windows Update, installer data, dependencies, Playwright, Docker, models, downloads and recycle bin. These estimates can overlap and never count towards eligible bytes. |
 | Usage | Filter the top 100 files by minimum MiB and age. The top 100 folders include descendants. Growth compares matching entries from the previous completed scan of that drive. |
 | System | Open Windows Disk Cleanup or Storage settings. Confirm DISM analysis or cleanup, restore point deletion, hibernation changes or DNS flush separately. Some actions require elevation and Windows components. Disabling hibernation disables Fast Startup. Copied commands use powercfg and verify the file in elevated PowerShell. |
 | History / Pending | Review 90 days of local plans, estimates, deleted bytes, skips and net free space. Concurrent writes may produce a negative delta. External maintenance tools are excluded. |
 
 Quick cleanup preserves task logs, dumps, recycle bin contents, runtimes and recent files. Cleanup rechecks file identity and skips protected tasks, links, locked and changed files. Dependencies, Docker data, models, downloads and usage rankings are read-only. Read-only estimates may overlap. Review paths before sharing AI reports. Scans reflect accessible files. Cancellation, timeout or the 50,000-candidate cap marks results partial.
+
+### Schedule cleanup
+
+1. Choose **Disk space → Schedule cleanup** for the selected drive. The suggested schedule is Sunday at 03:00. You can also select **Add (Manual) → Automatic disk cleanup**.
+2. Choose Safe, Recommended or Deep. Recommended adds archived Windows error reports and verified stale runtime files. Deep starts with no categories selected. Review the preview before opting into developer caches, logs or dumps. The longer of your retention period and the category minimum applies. Completed task logs and dumps have a 30-day minimum.
+3. Use **Schedule** for calendar runs. Optionally require low space at the scheduled time. Independent monitoring is off by default. When enabled it checks every minute, including outside scheduled times. Defaults are cleanup below 15 GiB, an alert below 5 GiB and a 24-hour cooldown per Windows user and drive for low-space runs. Alerts appear in history and use the configured webhook if enabled.
+4. Confirm locally to authorize permanent deletion without another prompt. WBSM must stay open. Maintenance mode and paused schedules suspend automatic runs. Use **Stop** to cancel a run. To disable both triggers clear Schedule and independent monitoring. Imported or modified policies that fail local validation must be reviewed and saved again.
+
+Only fixed drives and known cache paths are supported. WBSM rechecks identity and use before deletion, protects configured work directories, and serializes cleanup per drive. Scans that hit the time or file limit do not start an automatic cleanup. A running single-file GUI holds read handles on accessible runtime files. Only recorded files from this installation, unchanged and left from a previous boot, qualify for runtime cleanup. Unknown PyInstaller folders are skipped. The bundled API can briefly reuse a local child for consecutive list, status and disk status/history reads. No new port is opened.
 
 ### Remote inspection and cleanup requests
 
@@ -109,6 +119,8 @@ Enable API authentication with a custom primary key. An independent **disk** key
 | POST /disk/preview `{"drive":"C:"}` | preview_disk_cleanup |
 | POST /disk/cleanup `{"id":"<preview-id>"}` | request_disk_cleanup |
 | GET /disk/history?id=<preview-id> | get_disk_cleanup_history |
+
+`/disk/status` and `get_disk_status` include local cleanup policies and threshold flags in `automation`. History includes your own plans and a separate `automatic` list with trigger, task ID, deleted bytes, skipped files, reasons and net free-space change. System tools run separately. Remote requests still require local approval.
 
 ## AI remote access
 

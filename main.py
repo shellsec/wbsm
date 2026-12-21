@@ -623,6 +623,7 @@ LANGUAGES = {
         "schedule_action_start": "启动",
         "schedule_action_restart": "重启任务",
         "schedule_action_stop": "停止",
+        "task_type_disk_cleanup": "磁盘自动清理",
         "task_type_restart_wbsm": "重启 WBSM",
         "task_type_system_shutdown": "系统关机",
         "task_type_system_reboot": "系统重启",
@@ -1195,6 +1196,7 @@ LANGUAGES = {
         "schedule_action_start": "Start",
         "schedule_action_restart": "Restart Task",
         "schedule_action_stop": "Stop",
+        "task_type_disk_cleanup": "Automatic disk cleanup",
         "task_type_restart_wbsm": "Restart WBSM",
         "task_type_system_shutdown": "System Shutdown",
         "task_type_system_reboot": "System Reboot",
@@ -2451,6 +2453,7 @@ SYSTEM_REBOOT_PATH = "(system:reboot)"
 
 
 BUILTIN_TASK_PATHS = {
+    "disk_cleanup": "(wbsm:disk-cleanup)",
     "restart_wbsm": "(wbsm:restart)",
     "system_shutdown": SYSTEM_SHUTDOWN_PATH,
     "system_reboot": SYSTEM_REBOOT_PATH,
@@ -2459,7 +2462,7 @@ BUILTIN_TASK_PATHS = {
 
 def is_builtin_task(it) -> bool:
     """内置操作没有脚本路径。工具重启和 Windows 电源操作必须分开执行。"""
-    return isinstance(it, dict) and (it.get("script_type") == "restart_wbsm" or is_system_power_task(it))
+    return isinstance(it, dict) and (it.get("script_type") in BUILTIN_TASK_PATHS or is_system_power_task(it))
 
 
 def is_system_power_task(it) -> bool:
@@ -3756,6 +3759,7 @@ class AddEditDialog(tk.Toplevel):
             ("http_get", "HTTP" + ("请求" if self._lang == LANGUAGES["zh-CN"] else " GET")),
             ("process", "进程管理" if self._lang == LANGUAGES["zh-CN"] else "Process"),
             ("command", "直接命令" if self._lang == LANGUAGES["zh-CN"] else "Command"),
+            ("disk_cleanup", self._lang["task_type_disk_cleanup"]),
             ("restart_wbsm", self._lang["task_type_restart_wbsm"]),
             ("system_shutdown", self._lang["task_type_system_shutdown"]),
             ("system_reboot", self._lang["task_type_system_reboot"]),
@@ -3804,6 +3808,11 @@ class AddEditDialog(tk.Toplevel):
         # 路径提示（独占一行，放在输入框下方，不影响输入框宽度）
         row += 1
         self.label_path_hint = add_hint(tab_basic, row, "")
+        row += 1
+        self.cleanup_editor = None
+        self._cleanup_slot = ttk.Frame(tab_basic)
+        self._cleanup_slot.grid(row=row,column=0,columnspan=2,sticky="ew",padx=5)
+        self._cleanup_slot.grid_remove()
         row += 1
         self._http_opts_frame = ttk.Frame(tab_basic)
         self._http_opts_frame.grid(row=row, column=0, columnspan=2, sticky=tk.EW, padx=6, pady=2)
@@ -4473,6 +4482,14 @@ class AddEditDialog(tk.Toplevel):
         """类型下拉框切换时，更新标签、提示和浏览按钮可见性。"""
         type_key = self._type_reverse_map.get(self.var_task_type.get(), "script")
         builtin = type_key in BUILTIN_TASK_PATHS
+        if type_key == "disk_cleanup":
+            if self.cleanup_editor is None:
+                from disk_ui import CleanupEditor
+                self.cleanup_editor = CleanupEditor(self._cleanup_slot, self, sys.modules[__name__], self._feature_initial)
+                self.cleanup_editor.pack(fill="x")
+            self._cleanup_slot.grid()
+        else:
+            self._cleanup_slot.grid_remove()
         self._check_launch_on_app_start.configure(state=tk.DISABLED if builtin else tk.NORMAL)
         if builtin:
             self.var_launch_on_app_start.set(False)
@@ -4735,7 +4752,7 @@ class AddEditDialog(tk.Toplevel):
         path = self.var_path.get().strip()
         task_type_key = self._type_reverse_map.get(self.var_task_type.get(), "script")
         builtin = task_type_key in BUILTIN_TASK_PATHS
-        if (task_type_key == "restart_wbsm" and self.var_schedule_enabled.get()
+        if (task_type_key in ("restart_wbsm","disk_cleanup") and self.var_schedule_enabled.get()
                 and self.var_schedule_type.get() == self._lang["schedule_type_once"]):
             from datetime import date
             try:
@@ -4771,6 +4788,14 @@ class AddEditDialog(tk.Toplevel):
         interpreter = self.var_interpreter.get().strip()
         # 兼容旧配置：如果存在 is_python，转换为 script_type
         is_py = stype == "python"
+        if task_type_key == "disk_cleanup":
+            policy = self.cleanup_editor.confirm()
+            if not policy:
+                return
+            self._feature_initial["cleanup_policy"] = policy
+        else:
+            self._feature_initial.pop("cleanup_policy",None)
+            self._feature_initial.pop("cleanup_seal",None)
         self.result = {
             **{key: self._feature_initial[key] for key in FEATURE_FIELDS if key in self._feature_initial},
             "name": name,
@@ -5741,6 +5766,9 @@ class BatchManagerApp(TaskFeatureMixin):
         self._init_schedule_last_run()
         self._start_refresh_loop()
         self._start_schedule_check_loop()
+        if sys.platform == "win32":
+            import disk_automation
+            self.root.after(5000,lambda: disk_automation.watch(self,sys.modules[__name__]))
         self._start_adopt_scan()  # 启动时立即后台扫描一次进程
         if not self._should_start_minimized():
             self._raise_window()
@@ -7263,6 +7291,7 @@ class BatchManagerApp(TaskFeatureMixin):
             "http_get": "HTTP",
             "process": self._task_text("进程", "Process"),
             "command": self._task_text("命令", "Command"),
+            "disk_cleanup": self._lang["task_type_disk_cleanup"],
             "restart_wbsm": self._lang["task_type_restart_wbsm"],
             "system_shutdown": self._lang.get("task_type_system_shutdown", "系统关机"),
             "system_reboot": self._lang.get("task_type_system_reboot", "系统重启"),
@@ -7337,6 +7366,15 @@ class BatchManagerApp(TaskFeatureMixin):
             next_run = self._get_next_schedule_run(it) if it.get("schedule_enabled") else None
             if next_run:
                 schedule_s = schedule_s + " (" + (self._lang["schedule_next_run"] % next_run) + ")"
+        if stype == "disk_cleanup":
+            p = it.get("cleanup_policy")
+            if isinstance(p,dict):
+                typ += " " + str(p.get("drive",""))
+                if p.get("monitor"):
+                    monitor = self._task_text("低空间","Low space")+f' < {p.get("low")} GiB'
+                    schedule_s = monitor if schedule_s == "-" else schedule_s+" · "+monitor
+            if it.get("id") in getattr(self,"_disk_jobs",{}):
+                status = self._task_text("清理中","Cleaning")
         if running:
             # 使用缓存获取端口，避免每个任务都调 psutil.net_connections / netstat
             now = time.time()
@@ -9196,6 +9234,11 @@ class BatchManagerApp(TaskFeatureMixin):
 
     def _execute_schedule_action(self, it, schedule_action, action_cn, schedule_type):
         """执行定时任务动作（启动/停止/重启），由 _check_schedules 或 root.after 调用。"""
+        if it.get("script_type") == "disk_cleanup":
+            if schedule_action in ("start", "启动"):
+                import disk_automation
+                disk_automation.start(self,sys.modules[__name__],it,"schedule")
+            return
         if it.get("script_type") == "restart_wbsm":
             if schedule_action in ("start", "启动"):
                 self._queue_scheduled_restart(it)
@@ -9522,7 +9565,7 @@ class BatchManagerApp(TaskFeatureMixin):
                 traceback.print_exc(file=f)
             messagebox.showerror("Error", str(e), parent=self.root)
 
-    def _do_add_manual(self):
+    def _do_add_manual(self, cleanup_drive=None):
         """直接打开编辑对话框，支持手动输入路径/URL/进程名。"""
         initial = {
             "name": "",
@@ -9535,6 +9578,10 @@ class BatchManagerApp(TaskFeatureMixin):
             "auto_restart": False,
             "log_output": False,
         }
+        if cleanup_drive:
+            import disk_automation
+            initial.update(script_type="disk_cleanup", cleanup_policy=disk_automation.defaults(cleanup_drive),
+                           schedule_enabled=True, schedule_type="weekly",schedule_weekday=6,schedule_time="03:00")
         # 对话框打开期间暂停主窗口刷新，避免扫描进程卡顿输入
         was_paused = self._refresh_paused
         if not was_paused:
@@ -9598,7 +9645,15 @@ class BatchManagerApp(TaskFeatureMixin):
             "schedule_pre_delay": r.get("schedule_pre_delay", 0),
             "pid": None,
         })
-        if stype == "restart_wbsm":
+        if stype == "disk_cleanup":
+            import disk_automation
+            try:
+                self.items[-1]["cleanup_seal"] = disk_automation.seal(sys.modules[__name__],self.items[-1],True)
+            except Exception as e:
+                self.items.pop()
+                messagebox.showerror(self._lang["msg_error"],str(e),parent=self.root)
+                return
+        if stype in ("restart_wbsm","disk_cleanup"):
             self._schedule_last_run[self._next_id] = time.time()
         self._next_id += 1
         self._save_config()
@@ -9796,6 +9851,9 @@ class BatchManagerApp(TaskFeatureMixin):
         if not getattr(d, "result", None):
             return
         r = d.result
+        previous = dict(it)
+        it.pop("cleanup_seal",None)
+        it.pop("cleanup_policy",None)
         it.update({key: r[key] for key in FEATURE_FIELDS if key in r})
         it["name"] = r["name"]
         it["path"] = r["path"]
@@ -9832,7 +9890,16 @@ class BatchManagerApp(TaskFeatureMixin):
         it["schedule_valid_until"] = r.get("schedule_valid_until", "")
         it["schedule_max_runs"] = r.get("schedule_max_runs", 0)
         it["schedule_pre_delay"] = r.get("schedule_pre_delay", 0)
-        if it["script_type"] == "restart_wbsm":
+        if it["script_type"] == "disk_cleanup":
+            import disk_automation
+            try:
+                it["cleanup_seal"] = disk_automation.seal(sys.modules[__name__],it,True)
+            except Exception as e:
+                it.clear()
+                it.update(previous)
+                messagebox.showerror(self._lang["msg_error"],str(e),parent=self.root)
+                return
+        if it["script_type"] in ("restart_wbsm","disk_cleanup"):
             self._schedule_last_run[it["id"]] = time.time()
         self._save_config()
         self._sync_tree()
@@ -9969,7 +10036,7 @@ class BatchManagerApp(TaskFeatureMixin):
 
     def _launch_single_script(self, it: dict, trigger: str = "manual", *, confirmed_system_api=False) -> Optional[subprocess.Popen]:
         """启动单个脚本（内部方法），处理类型推断、日志、参数、依赖链。trigger: 'manual' 或 'schedule'。"""
-        if it.get("script_type") == "restart_wbsm":
+        if it.get("script_type") in ("restart_wbsm","disk_cleanup"):
             return None
         if is_system_power_task(it):
             schedule_action = it.get("schedule_action", "start")
@@ -10035,6 +10102,11 @@ class BatchManagerApp(TaskFeatureMixin):
         for row in rows:
             item = self._item_at(row)
             if item:
+                if item.get("script_type") == "disk_cleanup":
+                    if len(rows)==1 and not confirmed:
+                        import disk_automation
+                        disk_automation.manual(self,sys.modules[__name__],item)
+                    continue
                 if item.get("script_type") == "restart_wbsm":
                     if len(rows) == 1 and not confirmed:
                         self._on_restart_self()
@@ -11430,6 +11502,12 @@ class BatchManagerApp(TaskFeatureMixin):
 
     def _quit_app(self):
         """退出应用，不杀运行中的子进程（子进程独立运行）。"""
+        if getattr(self, "_disk_jobs", {}):
+            for job in self._disk_jobs.values():
+                job.set()
+            self._task_closing = True
+            self.root.after(200, self._quit_app)
+            return
         owned_tasks = self._running_tasks_for_restart(owned_only=True)
         _atomic_write_json(self._startup_ownership_path(), owned_tasks)
         self._task_closing = True
@@ -11709,7 +11787,8 @@ class BatchManagerApp(TaskFeatureMixin):
     def _restart_waits_for_tasks(self):
         pending = getattr(self, "_task_queue", None)
         active = getattr(self, "_task_active", {})
-        return bool(getattr(self, "_schedule_timers", 0) or (pending and pending.pending)) or any(
+        return bool(getattr(self, "_disk_jobs", {}) or getattr(self, "_schedule_timers", 0)
+                    or (pending and pending.pending)) or any(
             _is_http_task_item(run["item"]) or run["item"].get("on_success") or run["item"].get("on_failure")
             or run["process"].poll() is not None
             for run in active.values()
@@ -12863,7 +12942,33 @@ def cli_main(argv=None) -> int:
     return 0
 
 
+def _read_worker():
+    """Piped queries only, no listener. One independent CLI parse per request."""
+    import contextlib
+    import io
+    for line in sys.stdin:
+        out, err = io.StringIO(), io.StringIO()
+        code = 1
+        try:
+            args = json.loads(line)
+            valid = (args in (["--list"], ["--capabilities"], ["--config-path"]) or
+                     (len(args) == 2 and args[0] == "--status" and not args[1].startswith("-")) or
+                     (len(args) == 4 and args[0] == "--operations-query"
+                      and args[2] == "--task-operation-actor" and not args[3].startswith("-")
+                      and json.loads(args[1])[0] in ("get_disk_status", "get_disk_cleanup_history")))
+            if valid:
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    cli_main._run_map = None
+                    code = cli_main([*args, "--json"])
+        except (Exception, SystemExit):
+            code = 1
+        print(json.dumps([out.getvalue().strip(), err.getvalue().strip(), code]), flush=True)
+    return 0
+
+
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--internal-read-worker"]:
+        sys.exit(_read_worker())
     if sys.argv[1:] == ["--internal-http-worker"]:
         sys.exit(_run_http_worker())
 
@@ -12883,4 +12988,7 @@ if __name__ == "__main__":
         if first in ("--list", "-l", "--status", "--start", "--stop", "--restart", "--start-all", "--stop-all", "--restart-all", "--restart-running",
                      "--config-path", "--add", "--delete", "--update", "--export", "--import", "--replace", "--json") or first.startswith("--"):
             sys.exit(cli_main())
+    if sys.platform == "win32" and getattr(sys, "frozen", False):
+        import runtime_guard
+        runtime_guard.protect(CONFIG_PATH.parent)
     BatchManagerApp(start_minimized_cli=start_minimized_cli, maintenance_cli=maintenance_cli).run()

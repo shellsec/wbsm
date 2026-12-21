@@ -6,7 +6,7 @@ import shutil
 import subprocess
 import sys
 
-FEATURE_FIELDS = ('success_exit_codes', 'on_success', 'on_failure', 'environment_kind', 'environment_root', 'system_api_action')
+FEATURE_FIELDS = ('success_exit_codes', 'on_success', 'on_failure', 'environment_kind', 'environment_root', 'system_api_action', 'cleanup_policy', 'cleanup_seal')
 
 def migrate_items(items):
     reserved = {i['id'] for i in items if isinstance(i.get('id'), int) and i['id'] > 0}

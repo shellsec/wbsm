@@ -273,6 +273,7 @@ TRANSLATIONS = {
     "schedule_action_start": "Démarrer",
     "schedule_action_restart": "Redémarrer la tâche",
     "schedule_action_stop": "Arrêter",
+    "task_type_disk_cleanup": "Nettoyage automatique du disque",
     "task_type_restart_wbsm": "Redémarrer WBSM",
     "task_type_system_shutdown": "Arrêt du système",
     "task_type_system_reboot": "Redémarrage du système",

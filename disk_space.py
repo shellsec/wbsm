@@ -1,7 +1,7 @@
 """Instance-local disk inventory and bounded, reviewable cleanup plans."""
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
-from contextlib import closing
+from contextlib import closing, contextmanager
 import heapq
 import hmac
 import json
@@ -11,6 +11,8 @@ import sqlite3
 import stat
 import time
 import uuid
+import re
+import runtime_guard
 
 import psutil
 import cache_cleanup as cache
@@ -24,6 +26,7 @@ class Rule:
     group: str = "safe"
     days: int = 7
     busy: tuple = ()
+    members: dict | None = None
 
 
 BROWSERS = {"Edge": ("msedge.exe", "msedgewebview2.exe"), "Chrome": ("chrome.exe",),
@@ -37,7 +40,37 @@ def catalog():
     yield Rule("Temp", local/"Temp")
     yield Rule("Temp", win/"Temp")
     yield Rule("WER system", Path(os.environ["ProgramData"])/"Microsoft/Windows/WER/ReportArchive", "optional", 30, ("werfault.exe",))
-    yield Rule("Thumbnails", local/"Microsoft/Windows/Explorer")
+    yield Rule("Thumbnails", local/"Microsoft/Windows/Explorer", busy=("explorer.exe",))
+    yield Rule("Crash dumps", local/"CrashDumps", "optional", 30, ("werfault.exe",))
+    yield Rule("WER queue", local/"Microsoft/Windows/WER/ReportQueue", "info", 0)
+    for name, folder, busy in (
+        ("VS Code", "Code", "code.exe"), ("Cursor", "Cursor", "cursor.exe"),
+        ("Teams", "Microsoft/Teams", "teams.exe"), ("Discord", "discord", "discord.exe"),
+        ("Slack", "Slack", "slack.exe"), ("Obsidian", "obsidian", "obsidian.exe"),
+    ):
+        for sub in ("Cache/Cache_Data", "Code Cache/js", "GPUCache"):
+            yield Rule(name, Path(os.environ["APPDATA"])/folder/sub, "safe", 14, (busy,))
+    for brand, relative in (("Brave", "BraveSoftware/Brave-Browser/User Data"),
+                            ("Vivaldi", "Vivaldi/User Data")):
+        base = local/relative
+        try:
+            if cache.plain_path(base):
+                for profile in base.iterdir():
+                    if profile.name == "Default" or re.fullmatch("Profile [0-9]+", profile.name):
+                        for sub in ("Cache/Cache_Data","Code Cache/js","GPUCache"):
+                            yield Rule(brand, profile/sub, "safe", 14, (brand.lower()+".exe",))
+        except OSError:
+            continue
+    yield Rule("npm downloads", local/"npm-cache/_cacache/content-v2", "dev", 30, ("node.exe","npm.exe"))
+    yield Rule("pip wheels", local/"pip/Cache/wheels", "dev", 30, ("pip.exe","python.exe","pythonw.exe"))
+    yield Rule("NuGet HTTP", local/"NuGet/v3-cache", "dev", 30, ("dotnet.exe","nuget.exe","devenv.exe"))
+    yield Rule("Gradle build", home/".gradle/caches/build-cache-1", "dev", 30, ("java.exe","javaw.exe"))
+    yield Rule("Gradle logs", home/".gradle/daemon", "optional", 30, ("java.exe","javaw.exe"))
+    yield Rule("Yarn downloads", local/"Yarn/Cache/v6/.tmp", "dev", 30, ("node.exe","yarn.exe"))
+    yield Rule("Dawn shaders", local/"Google/Chrome/User Data/ShaderCache", "safe", 14, ("chrome.exe",))
+    yield Rule("Edge shaders", local/"Microsoft/Edge/User Data/ShaderCache", "safe", 14, BROWSERS["Edge"])
+    yield Rule("NVIDIA shaders", local/"NVIDIA/ComputeCache", "safe", 14, ("nvcc.exe","python.exe"))
+
     for name, path in cache.cache_roots():
         if local in path.parents:
             yield Rule(name, path, busy=BROWSERS.get(name, ()))
@@ -51,29 +84,56 @@ def catalog():
         ("CrashDumps", local/"CrashDumps"), ("Windows Update", win/"SoftwareDistribution/Download"),
         ("Windows.old", win.parent/"Windows.old"), ("Minidump", win/"Minidump"),
         ("Prefetch", win/"Prefetch"), ("Playwright", local/"ms-playwright"),
-        ("npm", local/"npm-cache/_cacache"), ("uv", local/"uv/cache"),
+        ("npm (total)", local/"npm-cache/_cacache"), ("uv", local/"uv/cache"),
         ("pnpm", local/"pnpm/store"), ("Yarn", local/"Yarn/Cache"),
         ("Maven", home/".m2/repository"), ("Gradle", home/".gradle/caches"),
         ("NuGet", home/".nuget/packages"), ("Cargo", home/".cargo/registry"),
          ("Docker / WSL", local/"Docker/wsl"),
         ("Hugging Face", home/".cache/huggingface"), ("Ollama", home/".ollama/models"),
-        ("Downloads", home/"Downloads")
+        ("Downloads", home/"Downloads"), ("Recycle Bin", win.parent/"$Recycle.Bin"),
+        ("Delivery Optimization", win/"ServiceProfiles/NetworkService/AppData/Local/Microsoft/Windows/DeliveryOptimization/Cache"),
+        ("Windows installer", win/"Installer"), ("Windows logs", win/"Logs"),
+        ("Android SDK", local/"Android/Sdk"), ("pip cache", local/"pip/Cache"),
+        ("VS Code extensions", home/".vscode/extensions")
     ):
         yield Rule(name, path, "info", 0)
+
+
+def extra_rules(core):
+    if not hasattr(core, "load_history"):
+        return
+    logs = {}
+    for runs in core.load_history().values():
+        for run in runs:
+            name = run.get("log_file")
+            if (run.get("status") in ("success", "failed") and run.get("stop_time")
+                    and isinstance(name,str) and re.fullmatch(r"[\w.-]+_\d{16,20}\.log", name)):
+                logs[name] = True
+    if logs:
+        yield Rule("WBSM logs", core.CONFIG_PATH.parent/"logs", "optional", 30, (), logs)
+    for path, files in runtime_guard.stale(core.CONFIG_PATH.parent, 7):
+        yield Rule("WBSM runtime", path, "optional", 7, (), files)
 
 
 def protected(core):
     root = core.CONFIG_PATH.parent
     paths = {root, Path(getattr(__import__("sys"), "_MEIPASS", root))}
     for item in core.load_cli_task_items():
-        if not core._is_http_task_item(item):
+        if not core.is_builtin_task(item) and not core._is_http_task_item(item):
             script = core.resolve_script_file_path(item)
             if script:
                 paths.add(Path(script).parent)
             work = core.effective_work_dir(item)
             if work:
                 paths.add(root / work)
-    for proc in psutil.process_iter(["exe"]):
+    # Shells often start at %USERPROFILE%. That alone should not exclude every
+    # known cache below AppData. Explicit task work directories remain protected.
+    common = {Path(os.environ[k]) for k in ("USERPROFILE","SystemRoot","ProgramData","LOCALAPPDATA","APPDATA")}
+    common.update(p.parent for p in tuple(common))
+    for proc in psutil.process_iter(["exe", "cwd"]):
+        cwd = proc.info.get("cwd")
+        if cwd and len(Path(cwd).parts) > 1 and Path(cwd) not in common:
+            paths.add(Path(cwd))
         exe = proc.info["exe"]
         if exe and Path(exe).is_absolute() and len(Path(exe).parts)>2 and Path(exe).parent != Path(os.environ["SystemRoot"]):
             paths.add(Path(exe).parent)
@@ -192,6 +252,21 @@ class Walk:
 def accepts(rule, path, info, now):
     if not fingerprint(info) or max(info.st_mtime, info.st_ctime if os.name == "nt" else 0) > now-rule.days*86400:
         return False
+    if rule.members is not None:
+        key = str(path.relative_to(rule.path))
+        if key not in rule.members:
+            return False
+        if rule.name == "WBSM runtime":
+            return runtime_guard.identity(info) == rule.members[key]
+        return True
+    if rule.name == "Crash dumps":
+        return path.suffix.lower() == ".dmp" and path.parent == rule.path
+    if rule.name == "Gradle build":
+        return path.parent == rule.path and bool(re.fullmatch("[0-9a-f]{32,64}",path.name))
+    if rule.name == "Gradle logs":
+        return bool(re.fullmatch(r"daemon-[0-9]+\.out\.log", path.name))
+    if rule.name == "npm downloads":
+        return bool(re.fullmatch("[a-f0-9]{60,128}",path.name))
     if rule.name == "Temp":
         return path.suffix.lower() in (".tmp", ".temp")
     if rule.name == "Thumbnails":
@@ -199,15 +274,30 @@ def accepts(rule, path, info, now):
     return True
 
 
-def scan(core, drive, walk, groups=("safe", "dev", "optional", "info")):
+def rules_for(core, policy=None):
+    from itertools import chain
+    for rule in chain(catalog(), extra_rules(core)):
+        if policy is not None:
+            from disk_automation import category
+            if rule.group == "info" or category(rule) not in policy["categories"]:
+                continue
+            rule = replace(rule, days=max(rule.days, policy["days"]))
+        yield rule
+
+
+def scan(core, drive, walk, groups=("safe", "dev", "optional", "info"), *, policy=None):
     busy = running()
     excluded = protected(core)
     rows, files = [], {}
     now = time.time()
-    for rule in catalog():
+    for rule in rules_for(core, policy):
         if rule.group not in groups or rule.path.drive != drive or walk.stop():
             continue
-        if not rule.path.is_dir() or not rule.path.is_absolute():
+        try:
+            if not rule.path.is_absolute() or not rule.path.is_dir():
+                continue
+        except OSError:
+            walk.skipped += 1
             continue
         if rule.group!="info" and busy.intersection(rule.busy):
             rows.append(dict(name=rule.name,path=str(rule.path),group=rule.group,days=rule.days,
@@ -217,7 +307,15 @@ def scan(core, drive, walk, groups=("safe", "dev", "optional", "info")):
         row = dict(name=rule.name, path=str(rule.path), group=rule.group, days=rule.days,
                    busy=bool(busy.intersection(rule.busy)), size=0, count=0)
         rows.append(row)
-        for path, info in walk.files(rule.path, () if report else excluded, not report):
+        blocked = excluded
+        if rule.name == "WBSM logs":
+            # Only individually tracked, completed runs in this installation.
+            blocked = tuple(p for p in excluded if p != core.CONFIG_PATH.parent)
+        if not report and any(p==rule.path or p in rule.path.parents for p in blocked):
+            row["protected"] = True
+            walk.skipped += 1
+            continue
+        for path, info in walk.files(rule.path, () if report else blocked, not report):
             if not report:
                 if row["busy"] or (rule.name=="Temp" and path.suffix.lower() not in (".tmp",".temp")):
                     continue
@@ -294,13 +392,15 @@ def usage(core, drive, walk, minimum=100, days=0):
                 baseline=prev["stamp"] if prev else None)
 
 
-def preview(core, actor, drive, files, rows):
+def preview(core, actor, drive, files, rows, *, automation=None):
     if not files:
         raise ValueError("没有可清理的文件 / No eligible files")
     ident = uuid.uuid4().hex
     stamp = int(time.time())
     summary = dict(id=ident, actor=actor, drive=drive, stamp=stamp, expires=stamp+900,
                    count=len(files), size=sum(v[1][2] for v in files.values()), rows=rows)
+    if automation:
+        summary.update(automation)
     manifest = json.dumps([summary, files], ensure_ascii=False)
     seal = hmac.digest(_audit_key(database(core), create=True), manifest.encode(), "sha256").hex()
     with closing(connect(core)) as db, db:
@@ -338,9 +438,45 @@ def transition(core, ident, actor, before, after):
     return dict(summary,state=after), files
 
 
+class DriveBusy(BlockingIOError):
+    pass
+
+
+@contextmanager
+def drive_guard(drive):
+    """Machine-wide kernel object. Windows releases it even after an abnormal exit."""
+    import ctypes as c
+    from ctypes import wintypes as w
+    if not re.fullmatch("[A-Z]:", drive):
+        raise ValueError("Invalid drive")
+    api = c.WinDLL("kernel32", use_last_error=True)
+    create = api.CreateMutexW
+    create.argtypes = [c.c_void_p,w.BOOL,w.LPCWSTR]
+    create.restype = w.HANDLE
+    h = create(None, False, "Global\\WBSM_Disk_" + drive[0])
+    if not h:
+        raise c.WinError(c.get_last_error())
+    handle = w.HANDLE(h)
+    try:
+        rc = api.WaitForSingleObject(handle, 0)
+        if rc not in (0, 128):
+            raise DriveBusy("该磁盘正在清理 / Drive cleanup busy")
+        try:
+            yield
+        finally:
+            api.ReleaseMutex(handle)
+    finally:
+        api.CloseHandle(handle)
+
+
 def execute(core, plan, walk):
+    with drive_guard(plan["drive"]):
+        return _execute(core, plan, walk)
+
+
+def _execute(core, plan, walk, policy=None, still_allowed=None):
     actor = plan["actor"]
-    before = "preview" if actor=="local" else "pending_approval"
+    before = "preview" if actor=="local" or policy else "pending_approval"
     result, files = transition(core, plan["id"], actor, before, "executing")
     result.update(deleted=0, logical=0, skipped=0, breakdown={}, reasons={}, net=None, state="failed")
     try:
@@ -349,11 +485,15 @@ def execute(core, plan, walk):
         drive = result["drive"]
         if drive not in [d["drive"] for d in inventory()]:
             raise ValueError("Drive unavailable")
-        groups = ("safe","dev","optional") if actor=="local" else ("safe",)
-        _, valid = scan(core, drive, walk, groups)
+        groups = ("safe","dev","optional") if actor=="local" or policy else ("safe",)
+        check, valid = scan(core, drive, walk, groups, policy=policy)
+        result["scanSkipped"] = check["skipped"]
+        result["busyCategories"] = sum(1 for r in check["rows"] if r["busy"])
+        result["protectedCategories"] = sum(1 for r in check["rows"] if r.get("protected"))
         free = shutil.disk_usage(drive+"\\").free
         busy = running()
-        rules = {str(r.path):r for r in catalog() if r.group in groups}
+        result["freeBefore"] = free
+        rules = {str(r.path):r for r in rules_for(core, policy) if r.group in groups}
         def skip(reason):
             result["reasons"][reason] = result["reasons"].get(reason, 0) + 1
 
@@ -361,24 +501,33 @@ def execute(core, plan, walk):
             if walk.stop():
                 break
             if i % 100 == 0:
+                if still_allowed and not still_allowed():
+                    walk.partial = True
+                    break
                 busy = running()
                 if walk.progress:
                     walk.progress(i)
             path = Path(name)
             rule = rules.get(record[0])
             try:
-                if (valid.get(name) != record or not rule or busy.intersection(rule.busy)
+                if rule and busy.intersection(rule.busy):
+                    skip("app_running")
+                    continue
+                if (valid.get(name) != record or not rule
                         or not cache.plain_path(path.parent) or fingerprint(path.lstat()) != record[1]):
                     skip("changed_or_protected")
                     continue
                 delete_verified(path, record[1])
             except (OSError, ValueError) as exc:
-                skip("Windows "+str(exc.winerror) if getattr(exc,"winerror",None) else "changed")
+                code = getattr(exc,"winerror",None)
+                skip({32:"file_in_use",33:"file_in_use",5:"access_denied"}.get(code,
+                     "Windows "+str(code) if code else "identity_or_path_changed"))
                 continue
             result["deleted"] += 1
             result["logical"] += record[1][2]
             result["breakdown"][rule.name] = result["breakdown"].get(rule.name,0) + record[1][2]
-        result["net"] = shutil.disk_usage(drive+"\\").free - free
+        result["freeAfter"] = shutil.disk_usage(drive+"\\").free
+        result["net"] = result["freeAfter"] - free
         result["state"] = "cancelled" if walk.partial else "completed" if result["deleted"]==len(files) else "partial"
     finally:
         result["skipped"] = len(files)-result["deleted"]
@@ -398,9 +547,14 @@ def query(core, actor, action, args):
     if not isinstance(args,dict) or set(args)-set(allowed[action]):
         raise ValueError("Unknown parameters")
     if action == "get_disk_status":
-        return {"drives":inventory()}
+        from disk_automation import status
+        return {"drives":inventory(), "automation":status(core)}
     if action == "get_disk_cleanup_history":
-        return {"plans":history(core, actor, args.get("id"))[:20]}
+        fields = ("id","stamp","finished","taskId","trigger","drive","state","count","size",
+                  "deleted","logical","net","skipped","scanSkipped","busyCategories","protectedCategories","breakdown","reasons","freeBefore","freeAfter")
+        auto = history(core, "automatic", args.get("id"))[:20]
+        return {"plans":history(core, actor, args.get("id"))[:20],
+                "automatic":[{k:r[k] for k in fields if k in r} for r in auto]}
     if action == "request_disk_cleanup":
         return transition(core,args["id"],actor,"preview","pending_approval")[0]
     drive = args.get("drive","C:").upper()

@@ -272,6 +272,7 @@ TRANSLATIONS = {
     'schedule_action_start': '啟動',
     'schedule_action_restart': '重新啟動工作',
     'schedule_action_stop': '停止',
+    'task_type_disk_cleanup': '磁碟自動清理',
     'task_type_restart_wbsm': '重新啟動 WBSM',
     'task_type_system_shutdown': '系統關機',
     'task_type_system_reboot': '系統重新啟動',

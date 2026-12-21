@@ -230,6 +230,7 @@ TRANSLATIONS = {
     "check_auto_restart": "오류 발생 시 자동 재시작",
     "check_launch_on_app_start": "프로그램이 시작될 때 실행",
     "check_schedule_enabled": "일정 사용",
+    "task_type_disk_cleanup": "디스크 자동 정리",
     "task_type_restart_wbsm": "WBSM 재시작",
     "task_type_system_shutdown": "시스템 종료",
     "btn_shutdown": "시스템 종료",

@@ -249,6 +249,9 @@ class TaskFeatureMixin:
             item['depends_on'] = ','.join(str(ident) for ident in link_ids(item.get('depends_on')) if ident in valid)
 
     def _cancel_task(self,item):
+        job = getattr(self, "_disk_jobs", {}).get(item["id"])
+        if job:
+            job.set()
         if not hasattr(self,'_task_queue'):return
         ident=item['id'];self._task_queue.cancel(ident);self._task_requests.pop(ident,None);item.pop('_queued',None);item.pop('_deps_ready_at',None)
         if ident in self._task_active:self._task_active[ident]['cancelled']=True

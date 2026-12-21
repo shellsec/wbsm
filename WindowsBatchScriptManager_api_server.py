@@ -95,7 +95,7 @@ from pathlib import Path
 try:
     from version import __version__
 except ImportError:
-    __version__ = "1.3.66"
+    __version__ = "1.3.67"
 
 ROOT = Path(__file__).resolve().parent
 # 主程序：有 main.py 时用当前 Python 跑 CLI，避免拉起需 UAC 的 GUI exe（WinError 740）
@@ -210,13 +210,90 @@ def _append_optional_cli_args(cmd_args, **kw):
     return cmd_args
 
 
+# Only bursty, read-only queries share a short-lived child. Never replay changes.
+import threading
+_reader_lock = threading.Lock()
+_reader = None
+_reader_stamp = None
+_reader_until = 0
+_reader_idle = None
+
+
+def _close_reader(proc):
+    global _reader
+    with _reader_lock:
+        if proc is _reader:
+            _reader = None
+            proc.stdin.close()
+
+
+def _read_cli(args, env, timeout):
+    global _reader, _reader_stamp, _reader_idle, _reader_until
+    stamp = MAIN_EXE.stat().st_mtime_ns
+    if not _reader_lock.acquire(blocking=False):
+        return None
+    try:
+        if _reader_idle:
+            _reader_idle.cancel()
+        if _reader and (_reader.poll() is not None or _reader_stamp != stamp or time.monotonic() >= _reader_until):
+            _reader.stdin.close()
+            _reader = None
+        if not _reader:
+            _reader = subprocess.Popen([str(MAIN_EXE), "--internal-read-worker"], cwd=str(ROOT),
+                env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                text=True, encoding="utf-8", creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            _reader_stamp = stamp
+            _reader_until = time.monotonic()+8
+        proc = _reader
+        done = threading.Event()
+        result = []
+        def exchange():
+            try:
+                proc.stdin.write(json.dumps(args)+"\n")
+                proc.stdin.flush()
+                result.append(json.loads(proc.stdout.readline()))
+            except (OSError, ValueError):
+                pass
+            finally:
+                done.set()
+        threading.Thread(target=exchange, daemon=True).start()
+        if not done.wait(timeout):
+            _reader = None
+            threading.Thread(target=proc.stdin.close, daemon=True).start()
+            return "", "CLI timeout", -1
+        if not result or not isinstance(result[0], list) or len(result[0]) != 3:
+            _reader = None
+            proc.stdin.close()
+            return None
+        _reader_idle = threading.Timer(4, _close_reader, [proc])
+        _reader_idle.daemon = True
+        _reader_idle.start()
+        return tuple(result[0])
+    finally:
+        _reader_lock.release()
+
+
+def _shared_read(args):
+    if args in (("--list",), ("--capabilities",), ("--config-path",)):
+        return True
+    if len(args)==2 and args[0]=="--status" and not args[1].startswith("-"):
+        return True
+    if len(args)==4 and args[0]=="--operations-query" and args[2]=="--task-operation-actor":
+        return json.loads(args[1])[0] in ("get_disk_status","get_disk_cleanup_history")
+    return False
+
+
 def run_cli(*args, json_out=True, timeout=120):
     cmd = get_cli_cmd() + list(args)
     if json_out:
         cmd.append("--json")
     try:
-        # Start each CLI invocation as an independent PyInstaller instance.
+        # Independent from the GUI so API requests still work after it closes.
         env = {**os.environ, "PYINSTALLER_RESET_ENVIRONMENT": "1", "PYTHONIOENCODING": "utf-8"}
+        if json_out and cmd[0] == str(MAIN_EXE) and _shared_read(args):
+            result = _read_cli(args, env, timeout)
+            if result is not None:
+                return result
         r = subprocess.run(cmd, cwd=str(ROOT), env=env, capture_output=True, text=True, timeout=timeout, encoding="utf-8", errors="replace")
         err = (r.stderr or "").strip()
         if r.returncode != 0:
@@ -288,12 +365,12 @@ RUN_FILTERS = {
     "limit": {"type": "integer", "minimum": 1, "maximum": 200},
 }
 DISK_TOOLS = {
-    "get_disk_status": ("Fixed drive capacity and low-space alerts.", []),
+    "get_disk_status": ("Fixed drive capacity, approved local cleanup schedules and low-space thresholds.", []),
     "scan_disk_cache": ("Inspect known caches without deleting files.", ["drive"]),
     "get_disk_usage": ("Read top files and directories. Minimum MiB and age in days apply to files.", ["drive","minimum","days"]),
     "preview_disk_cleanup": ("Prepare a safe cache plan, valid for 15 minutes.", ["drive"]),
     "request_disk_cleanup": ("Submit your plan ID for local review. Does not delete files.", ["id"]),
-    "get_disk_cleanup_history": ("Review your cleanup plans and results.", ["id"]),
+    "get_disk_cleanup_history": ("Review your cleanup requests, automatic runs, low-space alerts and net free-space deltas.", ["id"]),
 }
 MCP_TOOLS = [
     *[{"name":name,"description":desc,"inputSchema":{"type":"object","additionalProperties":False,
