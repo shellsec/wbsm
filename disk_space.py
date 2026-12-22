@@ -18,6 +18,7 @@ import time
 import uuid
 import re
 import runtime_guard
+import program_update
 
 import psutil
 import cache_cleanup as cache
@@ -296,6 +297,50 @@ def delete_verified(path, expected):
         api.CloseHandle(h)
 
 
+UPDATE_BACKUPS = "WBSM update backups"
+
+
+def obsolete_update_backups(stop):
+    """Only the packaged GUI's own rollback files, never a general .bak rule."""
+    try:
+        exe = program_update.installed_executable()
+        if not exe or exe.name.lower() != program_update.EXE_NAME or not cache.plain_path(exe.parent):
+            return {}
+        backups = {}
+        for path in exe.parent.glob(".wbsm-update-*.exe.bak"):
+            if stop():
+                return {}
+            if not program_update.BACKUP_NAME.fullmatch(path.name):
+                continue
+            staged = path.with_suffix("")
+            if staged.exists() or program_update.task_snapshot_path(staged).exists():
+                continue
+            identity = fingerprint(path.lstat())
+            if not identity:
+                continue
+            with path.open("rb") as stream:
+                if stream.read(2) != b"MZ":
+                    continue
+            backups[path] = identity
+        if backups:
+            keep = max(backups, key=lambda p: (
+                p == program_update.rollback_backup, backups[p][3], p.name))
+            del backups[keep]
+        return backups
+    except OSError:
+        # An incomplete inventory cannot establish which backup to keep.
+        return {}
+
+
+def prune_update_backups():
+    """Best-effort startup housekeeping, independent of disk cleanup schedules."""
+    for path, identity in obsolete_update_backups(lambda: False).items():
+        try:
+            delete_verified(path, identity)
+        except (OSError, ValueError):
+            continue  # Locked or replaced since enumeration. Retry on a later run.
+
+
 def running():
     return {(p.info["name"] or "").lower() for p in psutil.process_iter(["name"])}
 
@@ -569,6 +614,16 @@ def scan(core, drive, walk, groups=("safe", "dev", "optional", "extended", "info
             walk.partial |= local.partial
             if walk.progress:
                 walk.progress(walk.count)
+    if policy and "runtime" in policy["categories"] and not walk.stop():
+        # This is instance maintenance even when the cache drive is C: and
+        # wbsm.exe is elsewhere. Never walk the protected application folder.
+        backups = obsolete_update_backups(walk.stop)
+        if backups:
+            rows.append(dict(name=UPDATE_BACKUPS, path=str(next(iter(backups)).parent),
+                             group="safe", days=0, busy=False, count=len(backups),
+                             size=sum(info[2] for info in backups.values())))
+            for path, identity in backups.items():
+                files[str(path)] = [UPDATE_BACKUPS, identity]
     walk.stop()
     return dict(drive=drive,rows=rows,partial=walk.partial,skipped=walk.skipped,scanned=walk.count,
                 eligible=sum(v[1][2] for v in files.values())),files
@@ -758,10 +813,14 @@ def _execute(core, plan, walk, policy=None, still_allowed=None):
                 last_protection = time.monotonic()
             path = Path(name)
             rule = rules.get(record[0])
+            backup = actor=="automatic" and policy and record[0]==UPDATE_BACKUPS
+            if backup:
+                # The signed manifest and fresh inventory must agree below.
+                rule = Rule(UPDATE_BACKUPS, path.parent, report="updateBackups")
             if rule and rule.busy and rule != last_rule:
                 busy = running()
             last_rule = rule
-            if rule and any(p in blocked and not (rule.name=="WBSM logs" and p==core.CONFIG_PATH.parent)
+            if rule and not backup and any(p in blocked and not (rule.name=="WBSM logs" and p==core.CONFIG_PATH.parent)
                             for p in path.parents):
                 skip("changed_or_protected")
                 continue

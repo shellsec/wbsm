@@ -12042,6 +12042,9 @@ class BatchManagerApp(TaskFeatureMixin):
             self.root.after(1500, self._do_launch_api_on_start)
         self.root.after(600, self._update_api_status_label)
         if self._update_executable() is not None:
+            from disk_space import prune_update_backups
+            self.root.after_idle(lambda: threading.Thread(
+                target=prune_update_backups, name="update-backups", daemon=True).start())
             self.root.after(1500, self._poll_api_update_request)
         self.root.mainloop()
 

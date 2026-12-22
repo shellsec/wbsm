@@ -233,7 +233,8 @@ def summary(app,r):
     if r.get("freeAfter") is not None:
         msg += " · "+r["drive"]+t(" 剩余 "," free ")+size(r["freeAfter"])
     msg += "\n"+t("已删除 ","Deleted ")+str(r["deleted"])+t(" 个文件"," files")+" ("+size(r["logical"])+")"
-    labels = dict(LABELS,system=("系统缓存","System caches"))
+    labels = dict(LABELS,system=("系统缓存","System caches"),
+                  updateBackups=("WBSM 旧升级备份","Old WBSM update backups"))
     for key,total in sorted(r.get("byCategory",{}).items(),key=lambda pair:-pair[1]["bytes"]):
         msg += "\n"+t(*labels[key])+f' ×{total["files"]} · '+size(total["bytes"])
     if "WPS backups" not in r.get("breakdown",{}) and any(row["name"]=="WPS backups" for row in r["rows"]):

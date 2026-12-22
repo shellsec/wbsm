@@ -9,6 +9,7 @@ from pathlib import Path
 from unittest.mock import patch,Mock
 import disk_automation as auto
 import disk_space as ds
+import program_update
 import runtime_guard
 import main
 
@@ -56,6 +57,75 @@ class Cleanup(unittest.TestCase):
 
     def clean(self,trigger="schedule"):
         return auto.run(main,self.item,trigger,threading.Event())
+
+    def update_backups(self):
+        exe = self.base/"wbsm.exe"
+        exe.write_bytes(b"MZcurrent")
+        mock = patch.object(program_update,"installed_executable",return_value=exe)
+        mock.start()
+        self.addCleanup(mock.stop)
+        backups = []
+        for i in range(3):
+            path = self.base/f".wbsm-update-ab_cd00{i}.exe.bak"
+            path.write_bytes(b"MZold")
+            os.utime(path,(1700000000+i,)*2)
+            backups.append(path)
+        return backups
+
+    def test_update_handoff_beats_clock_and_protects_unrelated_files(self):
+        previous,old,newer_date = self.update_backups()
+        staged = previous.with_suffix("")
+        program_update.write_running_tasks(staged,[{"id":42}])
+        snapshot = program_update.task_snapshot_path(staged)
+        other = self.root/old.name
+        keep = [other,self.base/"config.json.bak",self.base/".wbsm-update-invalid.exe.bak",
+                self.base/".wbsm-update-12345678.exe",self.base/".wbsm-update-12345678.tasks.json",
+                self.base/".wbsm-update-12345678.exe.bak",self.base/".wbsm-update-87654321.exe.bak"]
+        for file in keep:
+            file.write_bytes(b"MZother")
+        keep[-1].write_bytes(b"not executable")
+        with patch.object(program_update,"rollback_backup",None), patch.dict(
+                os.environ,WBSM_UPDATE_TASKS=str(snapshot)):
+            self.assertNotIn(previous,ds.obsolete_update_backups(lambda:False))
+            self.assertEqual(program_update.read_running_tasks(self.base/"wbsm.exe"),[{"id":42}])
+            ds.prune_update_backups()
+            self.assertTrue(all(p.exists() for p in [previous,*keep]))
+            self.assertFalse(old.exists() or newer_date.exists())
+            ds.prune_update_backups()
+            self.assertTrue(previous.exists())
+
+    def test_locked_update_backup_retries_on_schedule(self):
+        locked,old,newest = self.update_backups()
+        self.policy.update(categories=["runtime"])
+        self.save()
+        with locked.open("rb"):
+            ds.prune_update_backups()
+            self.assertTrue(locked.exists() and newest.exists())
+            self.assertFalse(old.exists())
+        result = self.clean()
+        self.assertEqual(result["byCategory"]["updateBackups"],{"files":1,"bytes":5})
+        self.assertEqual(result["state"],"completed")
+        self.assertFalse(locked.exists())
+        self.assertTrue(newest.exists())
+        self.assertEqual(self.clean()["state"],"empty")
+
+    def test_update_backup_scope_and_fresh_inventory(self):
+        first,second,newest = self.update_backups()
+        self.policy.update(categories=["logs"])
+        self.save()
+        self.assertEqual(self.clean()["state"],"empty")
+        self.assertFalse(ds.obsolete_update_backups(lambda:True))
+        policy = auto.defaults(self.drive)
+        policy.update(categories=["runtime"])
+        data,files = ds.scan(main,self.drive,ds.Walk(),policy=policy)
+        self.assertEqual(set(files),{str(first),str(second)})
+        plan = ds.preview(main,"automatic",self.drive,files,data["rows"])
+        newest.unlink()
+        first.write_bytes(b"MZchanged")
+        os.utime(first,(1700000000,)*2)  # Changed size, still older than second.
+        result = ds._execute(main,plan,ds.Walk(),policy,lambda:True)
+        self.assertEqual(result["deleted"],0)
+        self.assertTrue(first.exists() and second.exists())
 
     def test_category_retention_busy_and_task_protection(self):
         for name in ["work/test.tmp","keep.txt","_MEI123/file.tmp","wbsm-update.tmp"]:
@@ -185,6 +255,7 @@ class Cleanup(unittest.TestCase):
             self.assertFalse(list(runtime_guard.stale(self.base,7)))
 
     def test_local_one_click_matches_existing_schedules(self):
+        first,second,newest = self.update_backups()
         root = tk.Tk()
         root.withdraw()
         try:
@@ -212,7 +283,10 @@ class Cleanup(unittest.TestCase):
                 guard.assert_called_once_with("C:")
                 error.assert_not_called()
                 show.assert_not_called()
-                self.assertEqual(10003,ds.history(main)[0]["logical"])
+                self.assertEqual(10013,ds.history(main)[0]["logical"])
+                self.assertTrue(newest.exists())
+                self.assertFalse(first.exists() or second.exists())
+                self.assertIn("WBSM 旧升级备份",app._append_disk_cleanup_log.call_args.args[0])
                 self.assertIn("剩余", app._append_disk_cleanup_log.call_args.args[0])
             self.assertFalse(cached.exists())
             self.assertFalse(self.old.exists())

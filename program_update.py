@@ -21,6 +21,10 @@ from zipfile import ZipFile
 REPO = "shellsec/wbsm"
 RELEASES = f"https://github.com/{REPO}/releases"
 EXE_NAME = "wbsm.exe"
+BACKUP_NAME = re.compile(r"\.wbsm-update-[a-z0-9_]{8}\.exe\.bak")
+# File.Replace preserves file timestamps. The handoff identifies the actual
+# previous executable even when the machine's clock or file dates changed.
+rollback_backup = None
 MAX_PACKAGE_BYTES = 64 * 1024 * 1024
 UPDATE_MIRRORS = (
     "https://gh-proxy.com",
@@ -290,6 +294,7 @@ def create_restart_snapshot(executable, running):
 
 
 def read_running_tasks(executable):
+    global rollback_backup
     value = os.environ.pop("WBSM_UPDATE_TASKS", "")
     if not value:
         return None
@@ -298,6 +303,9 @@ def read_running_tasks(executable):
         return None
     try:
         records = json.loads(snapshot.read_text(encoding="utf-8"))
+        backup = snapshot.with_name(snapshot.name.removesuffix(".tasks.json") + ".exe.bak")
+        if BACKUP_NAME.fullmatch(backup.name):
+            rollback_backup = backup
         return [item for item in records if isinstance(item, dict)] if isinstance(records, list) else []
     except (OSError, ValueError):
         return []
@@ -344,7 +352,9 @@ try {
 } catch {
     $reason = $_.Exception.Message
     if ($replaced) {
-        try { [IO.File]::Replace($backup, $target, $null) }
+        # Windows PowerShell can coerce $null into an empty backup path.
+        # Put the failed build back at its original staging path for cleanup.
+        try { [IO.File]::Replace($backup, $target, $staged) }
         catch { $reason += " (Backup: $backup)" }
     }
     Remove-Item -LiteralPath $staged -ErrorAction SilentlyContinue

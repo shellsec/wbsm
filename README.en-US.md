@@ -87,6 +87,8 @@ Schedules, queues, and follow-up tasks run while the desktop app is open. [Task 
 
 On Windows, click **One-click cleanup (C:)** to run in the background. There is no mode selector, confirmation or completion dialog. The status bar and log show free space, the net change, skipped items and the number and size of files removed per category. Concurrent writes affect the net change. Click again to stop further processing. Deleted files cannot be recovered.
 
+**Update backups**  After startup and task handoff, WBSM silently keeps the previous executable for recovery and removes older `.wbsm-update-xxxxxxxx.exe.bak` files next to the running `wbsm.exe`. Without an update handoff, it keeps the most recently modified backup. One-click cleanup and schedules that include old WBSM runtime files retry this step even when the app is on another drive. Active updates, locked or unrecognized files, task snapshots, configuration backups and script backups are left alone.
+
 **One-click cleanup and newly saved schedules permanently delete WPS backups aged at least 30 days.** This includes .bak and .wbk files and files in backup subfolders under the current user's Kingsoft application data. Running WPS processes block this step. On the system drive an elevated run disables hibernation if its image exists, also affecting Fast Startup and hybrid sleep.
 
 - Parallel scans cover known temporary folders, browser, application, graphics and developer caches, and archived error reports. Nested roots are deduplicated. Elsewhere on the selected fixed drive, only specific machine-generated temporary names inside Temp, Tmp, Cache, Caches or Cache_Data folders qualify. The volume scan skips user profiles, system folders and project dependencies.
