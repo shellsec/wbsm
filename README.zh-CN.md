@@ -204,6 +204,26 @@ python WindowsBatchScriptManager_api_server.py --host 127.0.0.1 --port 8765 --ap
 
 MCP 提供只读工具 `get_task_logs`（日志查询）和 `get_task_result`（执行记录查询）。[查询方式与限制](docs/MCP_TASK_DIAGNOSTICS.md)
 
+### 批量状态和异步查询
+
+查询单个任务用 `GET /status?id=3` 或 MCP `script_status`。旧参数 `id_or_name` 仍可用。两个参数同时传入时值必须一致。省略参数查询全部任务。需要轮询多个任务时，建议一次提交 ID 列表。
+
+| 用途 | HTTP | MCP | 请求示例 |
+|---|---|---|---|
+| 批量状态 | `POST /status/batch` | `batch_status` | `{"ids":[3,5,8]}` |
+| 提交异步只读查询 | `POST /jobs` | `submit_job` | `{"tool":"get_host_diagnostics","arguments":{}}` |
+| 查询进度和结果 | `GET /jobs/{job_id}` | `get_job` | MCP 传 `{"job_id":"返回的编号"}` |
+
+- 每批接受 1–100 个正整数任务 ID，按首次出现顺序去重。返回 `items` 和未找到的 `missing`。批量查询沿用原有任务状态权限。独立密钥无法通过批量查询扩大权限。
+- 异步查询需开启鉴权并配置自定义主密钥。HTTP 返回 202 和 `job_id` 后，用同一密钥每隔 1–2 秒查询一次。状态从 `queued`、`running` 变为 `completed` 或 `failed`。可查看本密钥队列中的位置、已用时间和最终的 `result` 或 `error`。查询结果最多 1 MiB，完成后可读 10 分钟，仅在当前 API 进程内有效。
+- 可异步调用 `get_host_diagnostics`、`scan_disk_cache`、`get_disk_usage`、`list_task_runs`、`diagnose_run` 和 `get_capabilities`，仍按原工具权限检查。最多同时执行 2 项，排队和运行合计上限为每个密钥 4 项、每个实例 8 项。队列或结果存储已满返回 429。原有同步接口不变。任务启停和重启可继续走下文的审批与回执流程，不会在超时后自动重放。
+
+同一实例和权限范围内，列表、单任务状态和批量状态共享最长 400 毫秒的快照。重叠的读取合并为一次扫描。通过本 API 修改任务前后会让快照失效，外部进程变化可能有短暂延迟。只读子进程闲置 8 秒退出，连续复用最长 60 秒。队列繁忙时可稍后重试**只读**请求。
+
+HTTP 响应头 `X-WBSM-Duration-Ms` 表示服务端处理时间。`X-WBSM-Read` 标记 `fresh`、`hit`、`joined` 或 `busy`。本机 `logs/api-performance.log` 记录接口模板、工具名、耗时、状态和异常类型，不写入密钥、查询参数或请求与响应正文。日志按 2 MiB 轮转，保留 3 个备份。
+
+本机 20 个模拟任务实测，连续列表查询中位数从 187.8 毫秒降至 1.9 毫秒（命中快照），快照过期后的 5 个并发请求从 3,074.6 毫秒降至 170.4 毫秒。[测试方法与冷启动结果](docs/api-performance.md)
+
 ### 从环境预检到查看运行结果
 
 1. **远程体检** 显示当前执行账号、工具文件版本、磁盘可用空间、浏览器和 SSH 服务。PATH 中找到程序只说明文件存在。远程账号的登录、SFTP 和授权目录仍须在实际会话中验证。

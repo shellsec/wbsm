@@ -43,6 +43,8 @@ Python 安装（仅 API 脚本需要；主程序 exe 不需要 Python）：
 
 接口示例：
   GET  /list          - 列表（需鉴权时加请求头 X-API-Key）
+  POST /status/batch  - 批量查询任务状态
+  POST /jobs 和 GET /jobs/{job_id} - 异步查询和进度
   GET  /status?id=1   - 状态
   POST /start?id=1    - 启动
   POST /stop?id=1     - 停止
@@ -76,11 +78,19 @@ Python 安装（仅 API 脚本需要；主程序 exe 不需要 Python）：
   curl "http://主机:8765/stop-all"
   curl "http://主机:8765/restart-all"
 """
+import asyncio
+import logging
+import queue
+import threading
+from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError as FutureTimeout
+from contextlib import closing
+from copy import deepcopy
+from contextvars import ContextVar, copy_context
+from logging.handlers import RotatingFileHandler
 import base64
 import hashlib
 import sqlite3
 import time
-from contextvars import ContextVar
 import hmac
 import json
 import os
@@ -95,7 +105,7 @@ from pathlib import Path
 try:
     from version import __version__
 except ImportError:
-    __version__ = "1.3.69"
+    __version__ = "1.3.70"
 
 ROOT = Path(__file__).resolve().parent
 # 主程序：有 main.py 时用当前 Python 跑 CLI，避免拉起需 UAC 的 GUI exe（WinError 740）
@@ -210,40 +220,71 @@ def _append_optional_cli_args(cmd_args, **kw):
     return cmd_args
 
 
-# Only bursty, read-only queries share a short-lived child. Never replay changes.
-import threading
+# This file is also distributed standalone. Keep the reader and API in one file.
+# Idle time is shorter than the EXE updater's ~15 s replacement retry window.
+_READER_IDLE = 8
+_READER_LIFETIME = 60
+_SNAPSHOT_TTL = .4
 _reader_lock = threading.Lock()
-_reader = None
-_reader_stamp = None
+_reader = _reader_stamp = _reader_idle = None
 _reader_until = 0
-_reader_idle = None
+_read_slots = threading.BoundedSemaphore(16)
+_read_state = threading.Lock()
+_pending = {}
+_generation = 0
+_snapshot = None
+_metrics = ContextVar("request_metrics", default=None)
 
 
-def _close_reader(proc):
-    global _reader
+async def _offload(fn, *args):
+    # Keep the caller's credential scope on Python versions without asyncio.to_thread.
+    context = copy_context()
+    return await asyncio.get_running_loop().run_in_executor(None, context.run, fn, *args)
+
+
+def _mark_read(mode):
+    metrics = _metrics.get()
+    if metrics is not None:
+        metrics["read"] = mode
+
+
+def _close_reader(proc, timer=None):
+    global _reader, _reader_idle
     with _reader_lock:
-        if proc is _reader:
+        if proc is not None and proc is _reader and (timer is None or timer is _reader_idle):
             _reader = None
-            proc.stdin.close()
+            if _reader_idle:
+                _reader_idle.cancel()
+                _reader_idle = None
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
 
 
 def _read_cli(args, env, timeout):
     global _reader, _reader_stamp, _reader_idle, _reader_until
-    stamp = MAIN_EXE.stat().st_mtime_ns
-    if not _reader_lock.acquire(blocking=False):
-        return None
+    deadline = time.monotonic() + timeout
+    if not _reader_lock.acquire(timeout=min(timeout, 5)):
+        raise HTTPException(503, 'Read queue timeout')
     try:
+        exe = MAIN_EXE.stat()
+        stamp = (ROOT, MAIN_EXE, exe.st_mtime_ns, exe.st_size)
         if _reader_idle:
             _reader_idle.cancel()
+            _reader_idle = None
         if _reader and (_reader.poll() is not None or _reader_stamp != stamp or time.monotonic() >= _reader_until):
-            _reader.stdin.close()
-            _reader = None
+            old, _reader = _reader, None
+            try:
+                old.stdin.close()
+            except OSError:
+                pass
         if not _reader:
             _reader = subprocess.Popen([str(MAIN_EXE), "--internal-read-worker"], cwd=str(ROOT),
                 env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                 text=True, encoding="utf-8", creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             _reader_stamp = stamp
-            _reader_until = time.monotonic()+8
+            _reader_until = time.monotonic()+_READER_LIFETIME
         proc = _reader
         done = threading.Event()
         result = []
@@ -257,17 +298,24 @@ def _read_cli(args, env, timeout):
             finally:
                 done.set()
         threading.Thread(target=exchange, daemon=True).start()
-        if not done.wait(timeout):
+        if not done.wait(max(0, deadline-time.monotonic())):
             _reader = None
+            # Closing stdin from a separate thread also works for windowed
+            # PyInstaller, whose parent may still be waiting for the child.
             threading.Thread(target=proc.stdin.close, daemon=True).start()
             return "", "CLI timeout", -1
-        if not result or not isinstance(result[0], list) or len(result[0]) != 3:
+        if (not result or not isinstance(result[0],list) or len(result[0])!=3
+                or not all(isinstance(s,str) for s in result[0][:2]) or type(result[0][2]) is not int):
             _reader = None
-            proc.stdin.close()
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
             return None
-        _reader_idle = threading.Timer(4, _close_reader, [proc])
-        _reader_idle.daemon = True
-        _reader_idle.start()
+        timer = threading.Timer(_READER_IDLE, lambda: _close_reader(proc,timer))
+        _reader_idle = timer
+        timer.daemon = True
+        timer.start()
         return tuple(result[0])
     finally:
         _reader_lock.release()
@@ -276,24 +324,141 @@ def _read_cli(args, env, timeout):
 def _shared_read(args):
     if args in (("--list",), ("--capabilities",), ("--config-path",)):
         return True
-    if len(args)==2 and args[0]=="--status" and not args[1].startswith("-"):
-        return True
     if len(args)==4 and args[0]=="--operations-query" and args[2]=="--task-operation-actor":
         return json.loads(args[1])[0] in ("get_disk_status","get_disk_cleanup_history")
     return False
 
 
+def _invalidate_tasks():
+    global _snapshot, _generation
+    with _read_state:
+        _generation += 1
+        _snapshot = None
+
+
+def _file_version(path):
+    try:
+        stat = path.stat()
+        return stat.st_mtime_ns,stat.st_size,stat.st_ino
+    except OSError:
+        return None
+
+
+def _scope_key():
+    user = _principal.get() or {}
+    return (ROOT, DISABLE_AUTH, task_operation_actor(), user.get("role"), tuple(user.get("tasks") or ()))
+
+
+def _read_once(args,timeout):
+    """Share work, never credentials or a result crossing a write boundary."""
+    global _snapshot
+    key = (_scope_key(), args, _file_version(MAIN_EXE), _file_version(MAIN_SCRIPT),
+           _file_version(ROOT / "WindowsBatchScriptManager_scripts.json"))
+    with _read_state:
+        key = (_generation,key)
+        if _snapshot and _snapshot[0]==key and time.monotonic() < _snapshot[1]:
+            _mark_read("hit")
+            return _snapshot[2]
+        future = _pending.get(key)
+        leader = future is None
+        if leader:
+            future = _pending[key] = Future()
+    if not leader:
+        _mark_read("joined")
+        try:
+            return future.result(timeout=timeout)
+        except FutureTimeout:
+            raise HTTPException(503,"Read queue timeout")
+    _mark_read("fresh")
+    try:
+        result = _invoke_cli(args,True,timeout,shared=True)
+        if args==("--list",) and not result[2]:
+            try:
+                rows = json.loads(result[0])
+                if not isinstance(rows,list) or not all(isinstance(row,dict) and
+                        {"id","name","path","running","pid"}<=row.keys() for row in rows):
+                    raise ValueError
+            except (TypeError,ValueError):
+                result = ("","Invalid task list from WBSM CLI",-1)
+        with _read_state:
+            if args==("--list",) and result[2]==0 and key[0]==_generation:
+                _snapshot = (key,time.monotonic()+_SNAPSHOT_TTL,result)
+        future.set_result(result)
+        return result
+    except Exception as exc:
+        future.set_exception(exc)
+        raise
+    finally:
+        with _read_state:
+            _pending.pop(key,None)
+
+
+def _status_row(row):
+    return {k:row[k] for k in ("id","name","path","running","pid")}
+
+
+def _status_result(result,selector):
+    # Match main.cli_main's numeric id, first case-insensitive name substring,
+    # and single-object vs array behavior without a second process scan.
+    out,err,code = result
+    if code:
+        return result
+    rows = json.loads(out)
+    if selector.strip():
+        try:
+            task_id = int(selector)
+            rows = [r for r in rows if r["id"]==task_id][:1]
+        except ValueError:
+            rows = [r for r in rows if selector.strip().lower() in (r.get("name") or "").lower()][:1]
+        if not rows:
+            return "", "Not found: "+selector, 1
+    data = [_status_row(r) for r in rows]
+    return json.dumps(data[0] if len(data)==1 else data,ensure_ascii=False,indent=2), "", 0
+
+
+_TASK_WRITES = {"--start","--stop","--restart","--start-all","--stop-all","--restart-all",
+                "--restart-running","--add","--delete","--update","--import","--shutdown","--reboot",
+                "--request-task-operation","--request-program-update"}
+
+
 def run_cli(*args, json_out=True, timeout=120):
+    status = args[:1]==("--status",) and len(args)<=2
+    if json_out and (status or _shared_read(args)):
+        if not _read_slots.acquire(blocking=False):
+            _mark_read("busy")
+            raise HTTPException(status_code=503,detail="Read queue full, retry later")
+        try:
+            result = _read_once(("--list",) if status else args, min(timeout,30))
+            return _status_result(result,args[1] if len(args)==2 else "") if status else result
+        finally:
+            _read_slots.release()
+    changes_tasks = bool(args and args[0] in _TASK_WRITES)
+    if changes_tasks:
+        _invalidate_tasks()
+    if args[:1]==("--request-program-update",):
+        _close_reader(_reader)
+    try:
+        return _invoke_cli(args,json_out,timeout)
+    finally:
+        if changes_tasks:
+            _invalidate_tasks()
+
+
+def _invoke_cli(args,json_out,timeout,shared=False):
     cmd = get_cli_cmd() + list(args)
     if json_out:
         cmd.append("--json")
     try:
-        # Independent from the GUI so API requests still work after it closes.
         env = {**os.environ, "PYINSTALLER_RESET_ENVIRONMENT": "1", "PYTHONIOENCODING": "utf-8"}
-        if json_out and cmd[0] == str(MAIN_EXE) and _shared_read(args):
-            result = _read_cli(args, env, timeout)
+        if shared and cmd[0]==str(MAIN_EXE):
+            deadline = time.monotonic()+timeout
+            result = _read_cli(args,env,timeout)
             if result is not None:
                 return result
+            # Only a broken read pipe permits one fallback, within the same deadline.
+            timeout = deadline-time.monotonic()
+            if timeout <= 0:
+                return "", "CLI timeout", -1
         r = subprocess.run(cmd, cwd=str(ROOT), env=env, capture_output=True, text=True, timeout=timeout, encoding="utf-8", errors="replace")
         err = (r.stderr or "").strip()
         if r.returncode != 0:
@@ -372,7 +537,19 @@ DISK_TOOLS = {
     "request_disk_cleanup": ("Submit your plan ID for local review. Does not delete files.", ["id"]),
     "get_disk_cleanup_history": ("Review your cleanup requests, automatic runs, low-space alerts and net free-space deltas.", ["id"]),
 }
+_JOB_TOOLS = ("get_host_diagnostics","scan_disk_cache","get_disk_usage",
+              "list_task_runs","diagnose_run","get_capabilities")
 MCP_TOOLS = [
+    {"name":"batch_status","description":"Read up to 100 task IDs in one snapshot. Missing IDs are separate.",
+     "inputSchema":{"type":"object","additionalProperties":False,"required":["ids"],
+                    "properties":{"ids":{"type":"array","minItems":1,"maxItems":100,
+                    "items":{"type":"integer","minimum":1}}}}},
+    {"name":"submit_job","description":"Queue a read-only query. Use get_job to poll its job_id.",
+     "inputSchema":{"type":"object","additionalProperties":False,"required":["tool"],
+                    "properties":{"tool":{"type":"string","enum":list(_JOB_TOOLS)},"arguments":{"type":"object"}}}},
+    {"name":"get_job","description":"Read your queued query state and result. Results expire after 10 minutes.",
+     "inputSchema":{"type":"object","additionalProperties":False,"required":["job_id"],
+                    "properties":{"job_id":{"type":"string","pattern":"^[0-9a-f]{32}$"}}}},
     *[{"name":name,"description":desc,"inputSchema":{"type":"object","additionalProperties":False,
        "properties":{key:{"type":"integer" if key in ("minimum","days") else "string"} for key in fields},
        "required":["id"] if name=="request_disk_cleanup" else []}}
@@ -573,7 +750,7 @@ def task_approval_required():
 
 
 _principal = ContextVar("wbsm_principal", default=None)
-_READ_TOOLS = {"get_capabilities", "list_task_runs", "get_task_run", "get_task_operation",
+_READ_TOOLS = {"get_job", "submit_job", "get_capabilities", "list_task_runs", "get_task_run", "get_task_operation",
                "diagnose_run", "get_source_info", "list_handoffs"}
 
 
@@ -584,7 +761,7 @@ def _independent_key(token):
     path = ROOT/"operations-store.sqlite3"
     if not path.is_file():
         return None
-    with sqlite3.connect(path.resolve().as_uri()+"?mode=rw", uri=True) as db:
+    with closing(sqlite3.connect(path.resolve().as_uri()+"?mode=rw", uri=True)) as db, db:
         row = db.execute("SELECT role,tasks FROM credentials WHERE actor=? AND revoked IS NULL AND expires>?",
                          (actor,time.time())).fetchone()
         if not row:
@@ -594,7 +771,7 @@ def _independent_key(token):
 
 
 def _audit_key_use(user, action, outcome, target=""):
-    with sqlite3.connect((ROOT/"operations-store.sqlite3").resolve().as_uri()+"?mode=rw",uri=True) as db:
+    with closing(sqlite3.connect((ROOT/"operations-store.sqlite3").resolve().as_uri()+"?mode=rw",uri=True)) as db, db:
         db.execute("INSERT INTO key_events VALUES(?,?,?,?,?)",
                    (time.time(),user["actor"],action[:96],str(outcome),str(target)[:64]))
 
@@ -617,7 +794,8 @@ def _route_allowed(user, method, path):
         return user["role"]=="disk" and not user.get("tasks") and (
             method=="GET" and path in ("/disk/status","/disk/scan","/disk/usage","/disk/history") or
             method=="POST" and path in ("/disk/preview","/disk/cleanup"))
-    if path=="/mcp":
+    if path=="/mcp" or (method=="POST" and path=="/jobs") or (
+            method=="GET" and re.fullmatch(r"/jobs/[a-f0-9]{32}",path)):
         return True
     if method=="GET":
         return path in {"/capabilities","/task-runs","/handoffs","/program/update","/health","/source"} or bool(
@@ -635,7 +813,6 @@ def _check_scope(task):
 def task_operation_actor():
     if _principal.get():
         return _principal.get()["actor"]
-    import hashlib
 
     return "api:" + hmac.new(API_KEY.encode("utf-8"), b"WBSM task operations v1", hashlib.sha256).hexdigest()
 
@@ -726,7 +903,209 @@ def read_inventory(name, filters):
         raise HTTPException(status_code=503, detail="Check the WBSM program and API script versions.")
 
 
+def batch_status(body):
+    if not isinstance(body,dict) or set(body)!={"ids"}:
+        raise HTTPException(400,"Provide ids")
+    ids = body["ids"]
+    if (not isinstance(ids,list) or not 1<=len(ids)<=100 or
+            any(type(i) is not int or i<1 for i in ids)):
+        raise HTTPException(400,"Provide 1 to 100 positive integer task IDs")
+    if _principal.get():
+        raise HTTPException(403,"Key scope denied")
+    out,err,code = run_cli("--list")
+    if code:
+        raise HTTPException(503,err or "Task list unavailable")
+    indexed = {row["id"]:row for row in json.loads(out)}
+    ordered = list(dict.fromkeys(ids))
+    return {"items":[_status_row(indexed[i]) for i in ordered if i in indexed],
+            "missing":[i for i in ordered if i not in indexed]}
+
+
+# Opt-in async reads use the existing tool handlers and their authorization.
+# Do not add command execution, mutations, enrollment or job submission here.
+_job_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="wbsm-query")
+_jobs_lock = threading.Lock()
+_jobs = {}
+_JOB_TTL = 600
+
+
+def _job_view(job):
+    data = {k:v for k,v in job.items() if k not in ("owner","expiry")}
+    data["elapsed_ms"] = max(0,round((job.get("finished_at",time.time())-job["submitted_at"])*1000))
+    if job["state"]=="queued":
+        data["queue_position"] = 1 + sum(j["state"]=="queued" and j["owner"]==job["owner"]
+                                        and j["submitted_at"]<job["submitted_at"] for j in _jobs.values())
+    return data
+
+
+def _prune_jobs():
+    now = time.monotonic()
+    for ident in list(_jobs):
+        if _jobs[ident].get("expiry",float("inf")) <= now:
+            del _jobs[ident]
+
+
+def _job_authorized(job):
+    if job["owner"] != _scope_key() or DISABLE_AUTH:
+        return False
+    user = _principal.get()
+    if not user:
+        return True
+    if not _tool_allowed(user,job["tool"]):
+        return False
+    # Recheck even a job which waited in the queue while the key was revoked.
+    with closing(sqlite3.connect((ROOT/"operations-store.sqlite3").resolve().as_uri()+"?mode=ro",uri=True)) as db:
+        row = db.execute("SELECT role,tasks FROM credentials WHERE actor=? AND revoked IS NULL AND expires>?",
+                         (user["actor"],time.time())).fetchone()
+    return bool(row and row[0]==user["role"] and json.loads(row[1])==user["tasks"])
+
+
+def _run_job(job, arguments):
+    _metrics.set({})
+    started = time.monotonic()
+    state, value = "failed", "Query unavailable"
+    try:
+        with _jobs_lock:
+            job.update(state="running",started_at=time.time())
+        if not _job_authorized(job):
+            value = "Authorization expired"
+            return
+        text, error = execute_mcp_tool(job["tool"],arguments)
+        if error:
+            value = "Query failed. Check the parameters and permissions."
+        elif len(text.encode("utf-8")) > 1024*1024:
+            value = "Result exceeds 1 MiB. Narrow the query or use the synchronous endpoint."
+        else:
+            value = json.loads(text)
+            state = "completed"
+    except Exception as exc:
+        value = "Query failed ("+type(exc).__name__+")"
+    finally:
+        with _jobs_lock:
+            job.update(state=state,finished_at=time.time(),expiry=time.monotonic()+_JOB_TTL)
+            job["result" if state=="completed" else "error"] = value
+        _timing("JOB",job["tool"],state,started)
+
+
+def query_job(action, body):
+    if DISABLE_AUTH or not API_KEY or API_KEY=="change-me-in-production":
+        raise HTTPException(403,"Job queries require a custom API key")
+    if not isinstance(body,dict):
+        raise HTTPException(400,"Expected an object")
+    owner = _scope_key()
+    if action=="get_job":
+        ident = body.get("job_id")
+        if set(body)!={"job_id"} or not isinstance(ident,str) or not re.fullmatch("[0-9a-f]{32}",ident):
+            raise HTTPException(400,"Invalid job ID")
+        with _jobs_lock:
+            _prune_jobs()
+            job = _jobs.get(ident)
+            if not job or owner!=job["owner"]:
+                raise HTTPException(404,"Job not found or expired")
+            return _job_view(job)
+    tool, arguments = body.get("tool"), body.get("arguments",{})
+    if (action!="submit_job" or set(body)-{"tool","arguments"} or tool not in _JOB_TOOLS
+            or not isinstance(arguments,dict) or len(json.dumps(arguments))>12000):
+        raise HTTPException(400,"Invalid query job")
+    if _principal.get() and not _tool_allowed(_principal.get(),tool):
+        raise HTTPException(403,"Key scope denied")
+    spec = next(t["inputSchema"] for t in MCP_TOOLS if t["name"]==tool)
+    if set(arguments)-set(spec["properties"]) or set(spec.get("required",()))-set(arguments):
+        raise HTTPException(400,"Invalid job arguments")
+    for field,value in arguments.items():
+        rule = spec["properties"][field]
+        expected = {"integer":(int,), "number":(int,float), "string":(str,)}[rule["type"]]
+        if type(value) not in expected or (isinstance(value,str) and len(value)>64):
+            raise HTTPException(400,"Invalid job argument type or length")
+        if "minimum" in rule and not rule["minimum"] <= value <= rule.get("maximum",253402300799):
+            raise HTTPException(400,"Invalid job argument range")
+    if tool=="diagnose_run" and not re.fullmatch("[0-9a-f]{32}",arguments["run_id"]):
+        raise HTTPException(400,"Invalid run ID")
+    if tool=="list_task_runs" and "task_id" in arguments:
+        _check_scope(arguments["task_id"])
+    ident = uuid.uuid4().hex
+    job = dict(job_id=ident,owner=owner,tool=tool,state="queued",submitted_at=time.time())
+    with _jobs_lock:
+        _prune_jobs()
+        active = [j for j in _jobs.values() if "expiry" not in j]
+        if len(active)>=8 or sum(j["owner"]==owner for j in active)>=4 or len(_jobs)>=64:
+            raise HTTPException(429,"Query queue full. Retry later.")
+        _jobs[ident] = job
+        try:
+            _job_pool.submit(copy_context().run,_run_job,job,arguments)
+        except RuntimeError:
+            del _jobs[ident]
+            raise HTTPException(503,"Job executor unavailable")
+        return _job_view(job)
+
+
+# Never log URLs, input, output, credentials, task names or exception strings.
+_timing_lock = threading.Lock()
+_timing_queue = queue.Queue(1024)
+_timing_thread = None
+
+
+def _write_timings():
+    handler = None
+    current = None
+    while True:
+        folder,record = _timing_queue.get()
+        try:
+            if current!=folder:
+                if handler:
+                    handler.close()
+                folder.mkdir(exist_ok=True)
+                handler = RotatingFileHandler(folder/"api-performance.log",maxBytes=2*1024*1024,
+                                              backupCount=3,encoding="utf-8")
+                current = folder
+            handler.emit(logging.LogRecord("wbsm.api",logging.INFO,"",0,record,(),None))
+            if _timing_queue.empty():
+                handler.close()
+                current = None
+        except Exception:
+            # Logging is best effort, including on read-only volumes.
+            current = None
+        finally:
+            _timing_queue.task_done()
+
+
+def _timing(kind,route,status,started,error=None):
+    global _timing_thread
+    duration = round((time.monotonic()-started)*1000,2)
+    data = dict(time=time.strftime("%Y-%m-%dT%H:%M:%S%z"),kind=kind,route=route,
+                status=status,ms=duration,read=(_metrics.get() or {}).get("read"))
+    if error:
+        data["error"] = type(error).__name__
+    try:
+        with _timing_lock:
+            if not _timing_thread or not _timing_thread.is_alive():
+                _timing_thread = threading.Thread(target=_write_timings,daemon=True,name="api-timing")
+                _timing_thread.start()
+        _timing_queue.put_nowait((ROOT/"logs",json.dumps(data,separators=(",",":"))))
+    except (queue.Full,RuntimeError):
+        pass
+    return duration
+
+
 def execute_mcp_tool(name, arguments, enrollment_key=None):
+    if _metrics.get() is not None:
+        _metrics.get().pop("read",None)
+    started = time.monotonic()
+    known = name=="import_ssh_public_key" or any(t["name"]==name for t in MCP_TOOLS)
+    label = name if known else "unknown"
+    try:
+        result = _call_authorized_tool(name,arguments,enrollment_key)
+    except HTTPException as exc:
+        _timing("MCP",label,exc.status_code,started,exc)
+        return exc.detail, True
+    except Exception as exc:
+        _timing("MCP",label,500,started,exc)
+        raise
+    _timing("MCP",label,"error" if result[1] else "ok",started)
+    return result
+
+
+def _call_authorized_tool(name, arguments, enrollment_key=None):
     user=_principal.get()
     if not user:
         return _execute_tool(name, arguments, enrollment_key)
@@ -745,6 +1124,10 @@ def _execute_tool(name, arguments, enrollment_key=None):
         return 'arguments must be an object', True
     if task_approval_required() and name in APPROVAL_GATED_MCP_TOOLS:
         return json.dumps({"error": APPROVAL_REQUIRED_MESSAGE, "statusCode": 403}), True
+    if name=="batch_status":
+        return json.dumps(batch_status(arguments), ensure_ascii=False),False
+    if name in ("submit_job","get_job"):
+        return json.dumps(query_job(name,arguments),ensure_ascii=False),False
     if name in DISK_TOOLS or name in {"diagnose_run","list_handoffs","update_handoff"}:
         try:
             return json.dumps(extra_query(name, arguments),ensure_ascii=False),False
@@ -848,8 +1231,17 @@ def handle_mcp_message(msg, enrollment_key=None):
                     "account": {"type": "string"}, "publicKey": {"type": "string"},
                 }, "required": ["account", "publicKey"], "additionalProperties": False},
             }]
-        if _principal.get():
-            tools=[tool for tool in tools if _tool_allowed(_principal.get(),tool["name"])]
+        user = _principal.get()
+        if user:
+            tools = [tool for tool in tools if _tool_allowed(user,tool["name"])]
+        if DISABLE_AUTH or not API_KEY or API_KEY=="change-me-in-production":
+            tools = [tool for tool in tools if tool["name"] not in ("submit_job","get_job")]
+        elif user:
+            tools = [deepcopy(tool) if tool["name"]=="submit_job" else tool for tool in tools]
+            for tool in tools:
+                if tool["name"]=="submit_job":
+                    tool["inputSchema"]["properties"]["tool"]["enum"] = [
+                        action for action in _JOB_TOOLS if _tool_allowed(user,action)]
         return _mcp_ok(id_, {"tools": tools})
     if method == "tools/call":
         name = str(params.get("name") or "")
@@ -1030,6 +1422,9 @@ DOCS_HTML = r"""<!DOCTYPE html>
   <tr><td><span class="method get">GET</span> <span class="method post">POST</span></td><td><code>/program/update</code></td><td>Check or request a WBSM program update</td></tr>
   <tr><td><span class="method get">GET</span></td><td><code>/list</code></td><td>列出脚本</td></tr>
   <tr><td><span class="method get">GET</span></td><td><code>/status?id=1</code></td><td>查询状态（id 或名称）</td></tr>
+  <tr><td>POST</td><td><code>/status/batch</code></td><td>批量状态 / Batch status <code>{"ids":[1,2,3]}</code></td></tr>
+  <tr><td>POST</td><td><code>/jobs</code></td><td>异步只读查询 / Queue query <code>{"tool":"get_host_diagnostics"}</code></td></tr>
+  <tr><td>GET</td><td><code>/jobs/{job_id}</code></td><td>进度和结果 / Job state and result</td></tr>
   <tr><td><span class="method get">GET</span> <span class="method post">POST</span></td><td><code>/start?id=1</code></td><td>启动</td></tr>
   <tr><td><span class="method get">GET</span> <span class="method post">POST</span></td><td><code>/stop?id=1</code></td><td>停止</td></tr>
   <tr><td><span class="method get">GET</span> <span class="method post">POST</span></td><td><code>/restart?id=1</code></td><td>重启</td></tr>
@@ -1072,6 +1467,9 @@ function curlExample(){
     "curl -X POST "+h+'"'+b+'/stop?id=1"',
     "curl -X POST "+h+'"'+b+'/restart?id=1"',
     "curl "+h+'"'+b+'/status?id=1"',
+    "curl -X POST "+h+'-H "Content-Type: application/json" -d "{\\"ids\\":[1,2]}" "'+b+'/status/batch"',
+    "curl -X POST "+h+'-H "Content-Type: application/json" -d "{\\"tool\\":\\"get_host_diagnostics\\"}" "'+b+'/jobs"',
+    "curl "+h+'"'+b+'/jobs/JOB_ID"',
     "curl -X POST "+h+'"'+b+'/start-all"',
     "curl -X POST "+h+'"'+b+'/stop-all"'
   ].join("\n");
@@ -1252,30 +1650,45 @@ def create_app():
     @app.middleware("http")
     async def enforce_task_approval_policy(request: Request, call_next):
         reset = _principal.set(None)
+        metrics = _metrics.set({})
+        started = time.monotonic()
+        response = error = None
         try:
-            return await authorize_call(request,call_next)
+            response = await authorize_call(request,call_next)
+            return response
+        except Exception as exc:
+            error = exc
+            raise
         finally:
+            # Use the route template, never arbitrary user-supplied path segments.
+            path = getattr(request.scope.get("route"),"path","unmatched")
+            elapsed = _timing(request.method,path,response.status_code if response else 500,started,error)
+            if response is not None:
+                response.headers["X-WBSM-Duration-Ms"] = str(elapsed)
+                if _metrics.get().get("read"):
+                    response.headers["X-WBSM-Read"] = _metrics.get()["read"]
+            _metrics.reset(metrics)
             _principal.reset(reset)
 
     async def authorize_call(request,call_next):
         token = _request_api_key(request, request.headers.get("X-API-Key")) if request.url.path=="/mcp" else request.headers.get("X-API-Key","").strip()
         if token.startswith("wbsm_") and token!=API_KEY and DISABLE_AUTH:
             return JSONResponse({"detail":"Independent keys require API authentication"},status_code=403)
-        user = _independent_key(token)
+        user = await _offload(_independent_key,token) if token.startswith("wbsm_") and token!=API_KEY else None
         path = request.scope["path"].rstrip("/")
         if user:
             _principal.set(user)
             if not _route_allowed(user, request.method, path):
-                _audit_key_use(user, "denied route", 403)
+                await _offload(_audit_key_use,user,"denied route",403)
                 return JSONResponse({"detail":"Key scope denied"}, status_code=403)
-        if task_approval_required():
-            if path in APPROVAL_GATED_HTTP_PATHS or (path == "/program/update" and request.method == "POST"):
+        if path in APPROVAL_GATED_HTTP_PATHS or (path == "/program/update" and request.method == "POST"):
+            if await _offload(task_approval_required):
                 if user:
-                    _audit_key_use(user,"approval policy",403)
+                    await _offload(_audit_key_use,user,"approval policy",403)
                 return JSONResponse({"detail": APPROVAL_REQUIRED_MESSAGE}, status_code=403)
         response = await call_next(request)
         if user and path!="/mcp":
-            _audit_key_use(user, request.method+" "+path, response.status_code)
+            await _offload(_audit_key_use,user,request.method+" "+path,response.status_code)
         return response
 
     @app.get("/")
@@ -1287,7 +1700,7 @@ def create_app():
         return HTMLResponse(content=build_docs_html(request).replace('</body>', notice + '</body>'))
 
     @app.get("/health")
-    def api_health():
+    async def api_health():
         return {"status": "ok", "version": __version__, "mcp": "/mcp", "source": "/source", "license": "Apache-2.0"}
 
     @app.get("/capabilities")
@@ -1391,15 +1804,15 @@ def create_app():
                 return handle_mcp_message(item, enrollment_key)
             return handle_mcp_message(item)
 
-        if isinstance(body, list):
-            results = [r for r in (_dispatch(item) for item in body) if r is not None]
-            if not results:
-                return Response(status_code=202, headers=headers)
-            payload = results
-        else:
-            payload = _dispatch(body)
-            if payload is None:
-                return Response(status_code=202, headers=headers)
+        def dispatch_batch():
+            # Keep order within one JSON-RPC batch, including writes.
+            if isinstance(body,list):
+                return [r for r in map(_dispatch,body) if r is not None] or None
+            return _dispatch(body)
+
+        payload = await _offload(dispatch_batch)
+        if payload is None:
+            return Response(status_code=202, headers=headers)
 
         accept = (request.headers.get("accept") or "").lower()
         if "text/event-stream" in accept and "application/json" not in accept:
@@ -1447,8 +1860,14 @@ def create_app():
             return PlainTextResponse(out)
 
     @app.get("/status")
-    def api_status(id_or_name: str = Query(None), x_api_key: str = Header(None, alias="X-API-Key")):
+    def api_status(id_or_name: str = None, x_api_key: str = Header(None, alias="X-API-Key"), id: str = None):
         require_api_key(x_api_key)
+        if id is not None and id_or_name is not None and id!=id_or_name:
+            raise HTTPException(400,"Conflicting id and id_or_name")
+        if id is not None:
+            if not id.strip():
+                raise HTTPException(400,"Empty task ID")
+            id_or_name = id
         args = ["--status"] if not id_or_name else ["--status", id_or_name]
         out, err, code = run_cli(*args)
         if code != 0:
@@ -1457,6 +1876,21 @@ def create_app():
             return JSONResponse(content=__import__("json").loads(out))
         except Exception:
             return PlainTextResponse(out)
+
+    @app.post("/status/batch")
+    def api_status_batch(body: dict=Body(...),x_api_key: str=Header(None,alias="X-API-Key")):
+        require_api_key(x_api_key)
+        return batch_status(body)
+
+    @app.post("/jobs",status_code=202)
+    def submit_job(body: dict=Body(...),x_api_key: str=Header(None,alias="X-API-Key")):
+        require_api_key(x_api_key)
+        return query_job("submit_job",body)
+
+    @app.get("/jobs/{job_id}")
+    def get_job(job_id: str,x_api_key: str=Header(None,alias="X-API-Key")):
+        require_api_key(x_api_key)
+        return query_job("get_job",{"job_id":job_id})
 
     @app.get("/disk/status")
     def get_disk_status(x_api_key: str=Header(None,alias="X-API-Key")):
@@ -2029,7 +2463,11 @@ def create_app():
             """GET 执行 cmd 命令（需 ENABLE_GET_CMD_EXEC=True）。返回 stdout/stderr/returncode。"""
             require_api_key(x_api_key)
             tout = timeout if timeout is not None else _CMD_EXEC_TIMEOUT
-            out, err, code = run_shell_command(cmd, timeout=tout)
+            _invalidate_tasks()
+            try:
+                out, err, code = run_shell_command(cmd, timeout=tout)
+            finally:
+                _invalidate_tasks()
             return {
                 "ok": code == 0,
                 "returncode": code,
@@ -2128,6 +2566,8 @@ def main():
         base = f"http://localhost:{a.port}"
     auth_hint = "（需鉴权时加请求头 X-API-Key）" if not DISABLE_AUTH else ""
     print(f"""  GET  /list          - 列表{auth_hint}
+  POST /status/batch  - 批量查询任务状态
+  POST /jobs 和 GET /jobs/{{job_id}} - 异步查询和进度
   GET  /status?id=1   - 状态
   POST /start?id=1    - 启动
   POST /stop?id=1     - 停止

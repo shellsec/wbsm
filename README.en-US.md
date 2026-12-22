@@ -204,6 +204,26 @@ python WindowsBatchScriptManager_api_server.py --host 127.0.0.1 --port 8765 --ap
 
 MCP provides read-only tools `get_task_logs` and `get_task_result`. [Task diagnostics and limitations](docs/MCP_TASK_DIAGNOSTICS.md)
 
+### Batch status and asynchronous queries
+
+Use `GET /status?id=3` or MCP `script_status` for one task. The legacy `id_or_name` parameter still works. Values must agree when both are present. Omit both to query all tasks. For polling multiple tasks, submit the IDs together.
+
+| Purpose | HTTP | MCP | Example |
+|---|---|---|---|
+| Batch status | `POST /status/batch` | `batch_status` | `{"ids":[3,5,8]}` |
+| Submit a background read | `POST /jobs` | `submit_job` | `{"tool":"get_host_diagnostics","arguments":{}}` |
+| Check progress and result | `GET /jobs/{job_id}` | `get_job` | MCP takes `{"job_id":"returned ID"}` |
+
+- Send 1–100 positive integer task IDs. The response contains `items` and `missing`, deduplicated in first-seen order. Existing task status permissions apply. Independent keys cannot gain access through the batch endpoint.
+- Jobs require authentication with a custom primary key configured. HTTP 202 returns a `job_id`. Poll every 1–2 seconds with the same key. States are `queued`, `running`, `completed` and `failed`. Check the queue position for your key, elapsed time and final `result` or `error`. Results are limited to 1 MiB and available for 10 minutes after completion in the current API process only.
+- Supported queries are `get_host_diagnostics`, `scan_disk_cache`, `get_disk_usage`, `list_task_runs`, `diagnose_run` and `get_capabilities`. Each tool's original permissions apply. Two jobs can run concurrently. Queued plus running jobs are limited to four per key and eight per instance. Full queues or result storage return 429. Existing synchronous endpoints still work. Use the approval and receipt workflow below for task changes. Timeouts never trigger automatic replay of writes.
+
+Within an instance and authorization scope, list and status requests share a snapshot for up to 400 ms. Concurrent reads share a scan. The API invalidates the snapshot before and after task changes. External process changes may briefly lag. The reader exits after 8 seconds idle and is reused for up to 60 seconds. If busy, retry **reads** later.
+
+HTTP headers report server time via `X-WBSM-Duration-Ms` and read mode via `X-WBSM-Read` (`fresh`, `hit`, `joined`, `busy`). Local `logs/api-performance.log` records route templates, tool names, timings, statuses and exception types. It excludes keys, query strings and message bodies. Files rotate at 2 MiB with three backups.
+
+Local 20-task test with packaged EXEs. Median repeated list reads fell from 187.8 ms to 1.9 ms on cache hits. Five concurrent reads with an expired snapshot finished in 170.4 ms, down from 3,074.6 ms. [Method and cold-start results](docs/api-performance.md).
+
 ### From preflight to run results
 
 1. **Host Diagnostics** shows the execution account, tool file versions, free space, browsers and SSH service. A PATH match only indicates discovery. Verify SSH login, SFTP and effective permissions in the remote session.
