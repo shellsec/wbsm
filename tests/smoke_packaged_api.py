@@ -83,6 +83,9 @@ def run(binary, root):
                 time.sleep(.15)
                 job=mcp("get_job",{"job_id":job["job_id"]})
             assert job["state"]=="completed" and job["result"].get("executionAccount"),job["state"]
+            desktop = job["result"]["desktop"]
+            assert desktop["remote"] == "requires-local-share" and "mcpConfig" not in desktop
+            print("desktop diagnostics only:", desktop["status"], flush=True)
             assert call("/jobs/"+job["job_id"])["state"]=="completed"
             print("async HTTP -> MCP -> HTTP OK",flush=True)
             time.sleep(.15)

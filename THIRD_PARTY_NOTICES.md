@@ -32,6 +32,8 @@ Repository commit authors at this review were shellsec (two email identities). N
 
 The offline OpenSSH installer is `OpenSSH-Win64-v10.4.0.0.msi`, SHA-256 `788d8643464a01eb63640a2fd746f9ed23d106b5a901a35f88dc8cd40e446ac9`, from upstream tag **10.4.0.0p1-Preview**. It remains a preview upstream component, reused from the previous release; this release does not install or update system OpenSSH merely by starting WBSM.
 
+The optional [Cua Driver 0.85.0 prerelease](https://github.com/trycua/cua/releases/tag/cua-driver-rs-v0.85.0) (MIT, copyright 2025 Cua AI, Inc.) is downloaded separately. WBSM retains its LICENSE and THIRD_PARTY_NOTICES.md alongside the driver files.
+
 ## Corresponding source and build
 
 The GitHub release includes a source ZIP containing project source, tests, build configuration, license notices and instructions. See `PYINSTALLER.md`, `requirements-build.txt`, `build_exe.spec` and `docs/WINDOWS_REMOTE_ACCESS.md`. Build with Python 3.10 on Windows. Set `WBSM_ONEFILE=1` for the portable EXE. The optional offline installer is verified using `WBSM_OPENSSH_MSI` and `WBSM_OPENSSH_SHA256`. Set `WBSM_OPENSSH_CLIENT_ZIP` to the official `OpenSSH-Win64.zip` from the same release to include the portable verification client. The build checks the ZIP against its pinned SHA-256 before extracting `ssh.exe` and `libcrypto.dll`. No production credentials or machine configuration are needed to build.

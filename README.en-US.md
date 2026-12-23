@@ -178,6 +178,15 @@ With a session-capable runtime, **Copy AI Connection** includes the built-in WBS
 
 Install Windows-MCP on demand in **Remote Access**, then use **Copy Configuration** in an AI client on the same host. Windows-MCP uses stdio and requires an accessible interactive desktop session. **Uninstall Windows-MCP** removes the WBSM-managed components. If you added an entry to an AI client, remove that entry in the client.
 
+### Share one desktop app with an AI client (optional)
+
+Use Playwright for unattended web checks and screenshots. For an app on a signed-in Windows desktop, open **Remote Access → Install Cua → Share app**, select the application, then **Copy SSH MCP** or use `desktopEnvironment.mcpConfig` from **Copy AI Connection** in a stdio client.
+
+1. WBSM downloads and verifies the [Cua Driver 0.85.0 prerelease](https://github.com/trycua/cua/releases/tag/cua-driver-rs-v0.85.0) on demand. You can also import the matching Windows x86_64 / arm64 ZIP. Preflight requires Windows 10 / Server 2016 or later. Check the MCP verification result and desktop status. **Local MCP** gives a same-host client broader access than an app share. Keep that configuration local.
+2. Verify the SSH host key and key-based login from the client first. WBSM runs the driver on the interactive desktop and grants the designated local SSH account access to a temporary named pipe. The accounts can differ. No WBSM API, SSH forwarding or new network listener is required. All SSH keys for the account share its rights. Give the configuration only to a trusted operator.
+3. View-only by default. All windows of the selected process may be visible. Interaction requires local confirmation and can change data under the desktop user's identity. Avoid shells, privileged apps and sensitive windows. Elevated WBSM sessions allow viewing only.
+4. One connection per share, up to ten minutes. Keep the desktop unlocked and Remote Access open. Share again after stopping, locking, desktop or client disconnection, or application exit. **Remove Cua** removes only the managed driver. Remove any client configuration separately.
+
 ## Remote API and MCP
 
 Copy AI Connection includes the task API process status, access scope, port, and authentication requirement when available. The API key is provided separately. For a local-only API, run requests from the Windows target over SSH. When the API is stopped, start it from the main window or add the task manually.

@@ -9,6 +9,7 @@ import time
 
 # SHA-256 of LF-normalized, unmodified API scripts from project releases.
 RELEASES = {
+    "c8054e2d58a9fe7a15dde8d2823b25277b41653121c080e93068273b8cc05e7b": "1.3.71",
     "00712c1ac974d9a0c3ac0b57a45550f335b44e3426960606732585edcfe0fd06": "1.3.69",
     "3827ac9a441c433f5a398ef7e0e1cb98af119940624eeaa72b4872195f4842cc": "1.3.68",
     "22c398bf5eda6e9ef3d8363273033c5375d2e3ad8c2856c9f7c649e5bc66f314": "1.3.67",
@@ -163,6 +164,8 @@ def inventory(core):
             ssh["service"] = "unknown"
         ssh["enabled"] = connection.get("enabled") is True
         info["ssh"] = ssh
+        info["desktop"] = remote_access.cua_session.inventory(account)
+        info["desktop"]["windowsMcpInstalled"] = remote_access.desktop_mcp.is_ready(remote_access._desktop_mcp_root())
         if account:
             try:
                 handoff = remote_access._browser_handoff(account)
@@ -182,6 +185,7 @@ def describe(info, tr):
         tr("已发现", "Detected") + "  " + ", ".join(versions),
         tr("PATH 未发现", "Not in PATH") + "  " + (", ".join(missing) or "—"),
         f'SSH  {ssh.get("account") or "—"} · {ssh.get("service", "unknown")}    Playwright  {info["browser"]["status"]}',
+        'Cua Driver  ' + info.get("desktop",{}).get("status","—"),
         tr("SSH 登录、SFTP 及远程账号实际权限需要单独验证。", "Verify SSH, SFTP and remote account permissions separately."),
     ])
 

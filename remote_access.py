@@ -14,6 +14,7 @@ import socket
 import subprocess
 import tempfile
 import threading
+import time
 import tkinter as tk
 import webbrowser
 from tkinter import filedialog, messagebox, simpledialog, ttk
@@ -21,6 +22,8 @@ import winreg
 
 import browser_runtime
 import desktop_mcp
+import cua_session
+import cua_ui
 
 
 def _desktop_mcp_root():
@@ -237,7 +240,7 @@ def starts_with_wbsm():
         return None
 
 
-def _load_connection_info():
+def _load_connection_info(*, identity_only=False):
     try:
         with winreg.OpenKey(
             winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WindowsBatchScriptManager\RemoteAccess",
@@ -251,6 +254,8 @@ def _load_connection_info():
     info.pop("password", None)
     if not info.get("account") or not info.get("host"):
         return {}
+    if identity_only:
+        return info
     try:
         addresses = list(dict.fromkeys(
             item[4][0] for item in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET)
@@ -395,7 +400,8 @@ def _forward_handoff(connection):
         "目标端口只从 sshForwarding.ports 选择，确认目标服务和实例，实际请求验证，结束后关闭隧道。API 仍需按配置鉴权。")
 
 
-def _connection_handoff(connection, detected_public_ip=None, *, tailscale=None, service_status="Unknown", task_api=None):
+def _connection_handoff(connection, detected_public_ip=None, *, tailscale=None, service_status="Unknown", task_api=None,
+                        app_share=None):
     addresses = connection.get("addresses") or []
     hosts = addresses or [connection["host"]]
     if tailscale:
@@ -407,6 +413,20 @@ def _connection_handoff(connection, detected_public_ip=None, *, tailscale=None, 
     ports = connection.get("ports") or [22]
     account = connection["account"]
     browser = _browser_handoff(account)
+    desktop = cua_session.inventory(account)
+    desktop["windowsMcpInstalled"] = desktop_mcp.is_ready(_desktop_mcp_root())
+    if (app_share and app_share.account == account and service_status == "Running"
+            and connection.get("enabled") and not app_share.stop.is_set()
+            and app_share.state in ("waiting","connected")):
+        try:
+            if app_share.valid():
+                desktop.update(remote=app_share.state, processId=app_share.process.pid,
+                               permission="interact" if app_share.control else "view",
+                               expiresInSeconds=max(0,int(app_share.deadline-time.monotonic())))
+                if app_share.state=="waiting":
+                    desktop["mcpConfig"] = cua_session.ssh_config(account, hosts[0], ports[0], app_share.name)
+        except (OSError,ValueError):
+            desktop["remote"] = "check-account-or-endpoint"
     try:
         detected_ip = ipaddress.ip_address(detected_public_ip)
     except ValueError:
@@ -439,6 +459,7 @@ def _connection_handoff(connection, detected_public_ip=None, *, tailscale=None, 
         "directories": connection.get("directories") or [],
         "services": connection.get("services") or [],
         "browserEnvironment": browser,
+        "desktopEnvironment": desktop,
         "verification": connection.get("verification") or "Check SSH login and SFTP from the development machine.",
         "sshCommands": [f"ssh -p {port} -l {account} {host}" for host in hosts for port in ports],
         "sftpCommands": [f"sftp -P {port} {account}@{host}" for host in hosts for port in ports],
@@ -469,6 +490,12 @@ def _connection_handoff(connection, detected_public_ip=None, *, tailscale=None, 
             "如果 API 停止、状态未知或健康检查失败，可以先在授权目录保存并试跑脚本。"
             "请说明任务仍未登记，并提示操作者在主界面点「启动 API / MCP」或手工「添加」。"
             "登记后核对任务 ID 和执行状态。只有明确要求定时时才配置调度。"
+            + ("\n\n桌面应用仅在操作者明确共享后使用。先核对 SSH 主机指纹并完成密钥登录，"
+               "desktopEnvironment.mcpConfig 仅用于本次单应用连接，可按已验证的入口替换地址和端口。"
+               "不要同时启动多个客户端。首次使用 computer 观察，view 仅查看，interact 才能按授权操作并复查。"
+               "未提供配置或已到期时请操作者在远程运维重新共享应用。禁止跨账号提权或操作系统授权弹窗。"
+               "网页优先用 Playwright。"
+               if desktop["installed"] else "")
             + (
                 "\n\n需要截图时，在远程 PowerShell 使用 browserEnvironment 的命令示例，"
                 "将示例网址替换为已获授权的目标。命令会返回 PNG 路径，再通过 SFTP 取回。"
@@ -569,8 +596,8 @@ def show_remote_access(parent, get_public_ip=lambda: None, *, get_task_api=None)
     dialog.transient(parent)
     dialog.columnconfigure(0, weight=1)
     output = tk.Text(dialog, height=11, width=74, wrap="word", state="disabled")
-    output.grid(row=9, column=0, sticky="nsew", padx=8, pady=8)
-    dialog.rowconfigure(9, weight=1)
+    output.grid(row=10, column=0, sticky="nsew", padx=8, pady=8)
+    dialog.rowconfigure(10, weight=1)
     results = queue.Queue()
     connection = {}
     directory_drafts = {}
@@ -809,6 +836,7 @@ def show_remote_access(parent, get_public_ip=lambda: None, *, get_task_api=None)
             info, get_public_ip(), tailscale=selected_route,
             service_status=current_service_status,
             task_api=get_task_api() if get_task_api is not None else None,
+            app_share=get_share(),
         )
 
     def copy_connection():
@@ -1010,9 +1038,12 @@ def show_remote_access(parent, get_public_ip=lambda: None, *, get_task_api=None)
         uninstall_ssh.state(["!disabled"])
         startup.state(["!disabled"])
         refresh_browser()
+        refresh_cua()
         dialog.protocol("WM_DELETE_WINDOW", dialog.destroy)
 
     def start(action, **options):
+        if action not in ("status","key-list-for-copy","key-list","list-directories","ssh-audit","sftp-audit"):
+            stop_cua()
         request = {"action": action, **options}
         if action == "enable":
             request["startWithApp"] = start_with_app.get()
@@ -1787,5 +1818,14 @@ def show_remote_access(parent, get_public_ip=lambda: None, *, get_task_api=None)
     )
     ttk.Label(mcp_bar, textvariable=mcp_status).pack(side="left")
     ttk.Label(browser_bar, textvariable=browser_status).pack(side="left")
+    def can_share(account):
+        saved = _load_connection_info(identity_only=True)
+        return (bool(account) and saved.get("enabled") is True and saved.get("account")==account
+                and _service_status()=="Running")
+
+    refresh_cua, stop_cua, get_share = cua_ui.attach(
+        dialog, connection, lambda:current_service_status, can_share, copy_text,
+        lambda:current_handoff(connection) if connection else None,
+        lambda:show_result(connection_summary(connection)) if connection else None)
     start("status")
     refresh_tailscale()

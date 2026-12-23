@@ -84,7 +84,8 @@ def operate(node, action, batch, previous=None):
         data=request(node,"/capabilities")
         return "verified", {"host":data["host"],"instance":data["instance"],"version":data["wbsmVersion"],
                             "freeGiB":round(data["freeBytes"]/2**30,2),"ssh":data["ssh"].get("service"),
-                            "browser":data["browser"].get("status")}
+                            "browser":data["browser"].get("status"),
+                            "desktop":data.get("desktop",{}).get("status","unknown")}
     if action=="deploy":
         if not node["task"]:
             raise ValueError("Configure a deployment task first")
