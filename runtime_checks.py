@@ -9,6 +9,7 @@ import time
 
 # SHA-256 of LF-normalized, unmodified API scripts from project releases.
 RELEASES = {
+    "f41b280d0f46d1658afeddb340faea87b13d8408c8195564f48a9870d5664695": "1.3.79",
     "fd6af15e2ae7b2b230a3279bb1f9fea02e5053f403dbf50aeb3862b433d2a92c": "1.3.78",
     "2e0b5be6c2aee21f8cc65a239cfb82174ce2f7f9581cddb63dffb83dfd8d2d66": "1.3.77",
     "d064a8adacabd28c7f1384d3906212810eb0b1b2ad0a9662008b1ab71fc12743": "1.3.76",
@@ -201,7 +202,10 @@ def check_started(core, process, port):
     import http.client
     import json
     deadline = time.monotonic() + 12
-    while process.poll() is None and time.monotonic() < deadline:
+    def alive():
+        return process.poll() is None if hasattr(process, "poll") else process.is_running()
+
+    while alive() and time.monotonic() < deadline:
         connection = http.client.HTTPConnection("127.0.0.1", port, timeout=1)
         try:
             connection.request("GET", "/health")

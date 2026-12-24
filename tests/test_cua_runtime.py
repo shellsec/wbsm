@@ -177,7 +177,7 @@ class DesktopTests(unittest.TestCase):
     def test_selected_route_and_share_permissions_in_handoff(self):
         import remote_access as ra
         conn = dict(account="ops", enabled=True, host="host", addresses=["192.0.2.10", "192.0.2.20"], ports=[2222])
-        share = Mock(state="waiting", account="ops", deadline=self.cs.time.monotonic()+120, control=True)
+        share = Mock(state="waiting", account="ops", control=True)
         share.name = "wbsm-cua-" + "a"*32
         share.process.pid = 135
         share.stop.is_set.return_value = False
@@ -193,7 +193,10 @@ class DesktopTests(unittest.TestCase):
             self.assertEqual(desktop["endpoint"], "192.0.2.20:2222")
             self.assertIn("'192.0.2.20'", desktop["codexCommand"])
             self.assertIn("192.0.2.20", desktop["mcpConfig"]["mcpServers"]["wbsm-app"]["args"])
-            self.assertIn("expiresAtUtc", desktop)
+            self.assertTrue(desktop["singleUse"])
+            self.assertNotIn("expiresAtUtc", desktop)
+            self.assertNotIn("expiresInSeconds", desktop)
+            self.assertIn("不设时长上限", result["aiInstructions"])
             ts = info(tailscale={"name":"pc.example.ts.net","address":"100.64.1.2"})
             self.assertEqual(ts["sshCommands"][0], "ssh -p 2222 -l ops pc.example.ts.net")
             self.assertIn("pc.example.ts.net", ts["desktopEnvironment"]["codexCommand"])
@@ -204,7 +207,7 @@ class DesktopTests(unittest.TestCase):
             self.assertIn("不要重复连接", info()["aiInstructions"])
             self.assertNotIn("codexCommand", info()["desktopEnvironment"])
             share.state = "waiting"
-            share.deadline = 0
+            share.valid.return_value = False
             self.assertNotIn("mcpConfig", info()["desktopEnvironment"])
             self.assertNotIn("codexCommand", info()["desktopEnvironment"])
 
@@ -400,6 +403,16 @@ class DesktopTests(unittest.TestCase):
             rt.initialize_app_driver(driver,timeout=.05)
         driver.terminate.assert_called_once()
 
+    def test_worker_termination_does_not_repeat_pending_windows_call(self):
+        std = self.cs.standard
+        worker = std.Worker(42, None, None)
+        with patch.object(worker, "poll", return_value=None), \
+             patch.object(std._winapi, "TerminateProcess", side_effect=[PermissionError(), None]) as stop:
+            self.assertRaises(PermissionError, worker.terminate)
+            worker.terminate()
+            worker.terminate()
+            self.assertEqual(stop.call_count, 2)
+
     def test_worker_rejects_wrong_session_user_or_elevation(self):
         std = self.cs.standard
         own, child = 10, 20
@@ -443,7 +456,45 @@ class DesktopTests(unittest.TestCase):
             self.assertIn("request_app", text)
             self.assertNotIn("PID None", text)
 
-    def test_account_changed_lock_and_expiry(self):
+    def test_share_outlives_old_limit_while_waiting_and_controlling(self):
+        cs = self.cs
+        app = Mock(pid=123)
+        app.is_running.return_value = True
+        with patch.object(cs, "time") as clock, patch.object(cs, "desktop_open", return_value=True), \
+                patch.object(cs, "account_sid", return_value="S-1-5-123"), \
+                patch.object(cs.standard, "standard_target", return_value=True), \
+                patch.object(cs, "interact_reason", return_value=""):
+            for scope in (None, {123: app}):
+                with self.subTest(direct=scope is not None):
+                    clock.monotonic.return_value = 100
+                    share = cs.Share("wbsm-a", lambda _: True, apps=scope)
+                    share.state = "waiting"
+                    clock.monotonic.return_value += 3600
+                    self.assertTrue(share.valid())
+                    share.state, share.process, share.control = "connected", app, True
+                    clock.monotonic.return_value += 86400
+                    self.assertTrue(share.valid())
+                    share.close()
+                    self.assertFalse(share.valid())
+
+    def test_late_approval_still_denied_with_no_session_limit(self):
+        cs = self.cs
+        app = Mock(pid=42)
+        with patch.object(cs, "time") as clock, patch.object(cs, "account_sid", return_value="S-1-5-42"), \
+                patch.object(cs, "windows", return_value=[(app, "demo")]):
+            clock.monotonic.return_value = 100
+            share = cs.Share("wbsm-a", lambda _: True)
+            share.matches["ref"] = (app, "demo", "demo.exe", "demo")
+            req = cs.Request(app, "demo", False, "")
+            self.assertEqual(req.deadline, 145)
+            clock.monotonic.return_value = 146
+            req.decide("view")
+            with patch.object(cs, "Request", return_value=req), patch.object(share, "_connect") as bind:
+                reply = share._approve(None, dict(ref="ref", permission="view"))
+                self.assertTrue(reply["isError"])
+                bind.assert_not_called()
+
+    def test_account_changed_lock_and_process_exit(self):
         cs=self.cs
         with patch.object(cs,"account_sid",return_value="S-1-5-123") as sid, \
                 patch.object(cs,"desktop_open",return_value=True) as desktop, \
@@ -467,13 +518,13 @@ class DesktopTests(unittest.TestCase):
             grant.return_value=False
             self.assertFalse(share.valid())
             grant.return_value=True
-            share.deadline=0
+            share.process.is_running.return_value=False
             self.assertFalse(share.valid())
 
     def test_handoff_exposes_only_authorized_waiting_endpoint(self):
         import remote_access as ra
         conn=dict(account="wbsm-a",enabled=True,host="host",addresses=["127.0.0.1"],ports=[2222])
-        share=Mock(state="waiting",account="wbsm-a",deadline=1e12,control=False)
+        share=Mock(state="waiting",account="wbsm-a",control=False)
         share.name="wbsm-cua-"+"1"*32
         share.stop.is_set.return_value=False
         with patch.object(self.cs,"inventory",side_effect=lambda _:dict(installed=True)):

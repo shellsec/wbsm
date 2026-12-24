@@ -372,9 +372,75 @@ Run `wbsm.exe -m` from CMD to enter maintenance mode for the current launch.
 
 </details>
 
+## Remote management
+
+### Authorize once
+
+1. Enable SSH on the Windows target and import the controller's public SSH key. **More → Start with WBSM** starts SSH when WBSM opens. It does not register WBSM for Windows startup.
+2. Open **Remote Access → Management**. Access is off by default. Under **Forwarding & ports**, enter one approved destination per line, such as `linux.example.com:22`. Enter allowed SSH listener ports separately, for example `22, 5020`. An empty list disables that delegation. Under **Folders**, choose exact folders and maximum access. Saving these limits changes neither SSH configuration nor file permissions.
+3. To manage the local API, generate a local API key here or keep your existing custom key. Existing custom credentials are preserved. Configure a running API or a network listener through API authentication settings. Key changes and program updates are separate permissions. Click **Enable management** and copy the management key separately into the controller's secret store.
+4. Use Python 3 and the OpenSSH tools including `ssh-keyscan` on the controller. Unpack the matching [wbsm-operations plugin](https://github.com/shellsec/wbsm/releases/latest) and run these examples from the directory containing `remote_cli.py`. Place the trusted **Copy AI Connection** JSON on the clipboard. It may contain an account password. Keep it out of logs, tickets and source control.
+
+```powershell
+# Preserve Unicode paths in Windows PowerShell 5.1
+$OutputEncoding = New-Object System.Text.UTF8Encoding
+Get-Clipboard -Raw | python .\remote_cli.py office --enroll -
+# For multiple endpoints or an explicit private key, enroll with this command instead
+Get-Clipboard -Raw | python .\remote_cli.py office --enroll - --endpoint 192.0.2.10:22 --identity "$HOME\.ssh\id_ed25519"
+python .\remote_cli.py office --verify
+```
+
+Use the verified endpoint for your target. Enrollment pins only matching host keys and checks SSH hostname and SFTP `pwd` before saving the alias under `~/.wbsm/hosts`. Give each machine its own alias. Saved profiles contain the address, port, account, server public keys, instance ID and optional identity file path. They omit passwords, private key material and management secrets. Existing OpenSSH aliases work with preverified host keys.
+
+### Routine operation
+
+Configure `WBSM_MANAGEMENT_KEY_OFFICE` using your controller's secret store. The suffix is the uppercased alias with non-alphanumeric characters replaced by underscores. For a single target use `WBSM_MANAGEMENT_KEY`. Management, API and SSH keys are independent. Keep them out of chat. Pipe JSON via stdin to avoid quoting issues with Windows PowerShell.
+
+```powershell
+python .\remote_cli.py office --manage status
+python .\remote_cli.py office --manage api.start
+python .\remote_cli.py office --manage api.verify
+python .\remote_cli.py office --manage browser.info
+'{"enabled":true,"targets":["linux.example.com:22"]}' | python .\remote_cli.py office --manage ssh.forwarding --data -
+python .\remote_cli.py office --manage history
+```
+
+Check `status.actions` first. Use only operations requested by the user.
+
+| Purpose | Actions | Parameters and scope |
+|---|---|---|
+| State and audit | `status`, `history`, `operation` | Use `--manage operation --request-id <id>` for one receipt |
+| API | `api.verify`, `api.start`, `api.restart`, `api.stop`, `api.sync` | One instance. Launch on loopback with a custom API key and working Python dependencies. Sync recognized bundled versions only. Preserve custom scripts |
+| SSH | `ssh.start`, `ssh.restart`, `ssh.startup`, `ssh.port` | Startup accepts `{"enabled":true}`. Change ports using `{"previousPort":22,"port":5020}`. There is no remote SSH stop |
+| Forwarding | `ssh.forwarding` | `{"enabled":true}` applies all delegated targets. Add `targets` to select a subset. Disable with `{"enabled":false}`. Exact destinations and system restrictions apply |
+| Logs and public keys | `ssh.logs`, `ssh.audit`, `ssh.keys`, `ssh.key.add`, `ssh.key.revoke` | Audit uses boolean `enabled`. Add one `publicKey` line or revoke by `fingerprint`. Test the replacement first. The last public key cannot be removed remotely |
+| Directory permissions | `directories.list`, `directory.grant`, `directory.revoke` | Use `{"path":"D:\\Apps","permission":"modify"}` or `read`. Revoke by `path`. Only the original registered directory qualifies. Drive roots, arbitrary descendants and external ACLs are excluded |
+| Browser | `browser.info`, `browser.install`, `browser.verify`, `browser.stop`, `browser.start` | Installation and repair reuse verified components and test under the SSH account. Stop pauses new captures |
+| Cua | `desktop.info`, `desktop.install`, `desktop.verify`, `desktop.stop` | For an authorized, waiting app use `python remote_cli.py office --desktop` as the stdio MCP command. This cannot grant new desktop access |
+| WBSM | `program.check`, `program.update` | Request the latest official build. Verify the new version after restart. A queued update is pending |
+
+For keys, folders and logs, pass the returned `nextOffset` as `{"offset":32}` to read the next page. Pass `--no-wait` to get an immediate operation ID. If disconnected, look up the receipt before retrying. Repeating the same ID and parameters returns its receipt. New operations prune receipts completed more than 90 days ago, with 50 recent entries in the UI and `history`. The last 64 detailed results live only in the current process. Verify the actual state if a receipt says `interrupted`.
+
+### HTTP and MCP access
+
+Send both `X-API-Key` (custom primary key) and `X-WBSM-Management-Key` over loopback or a trusted HTTPS endpoint. SSH forwarding to loopback requires a separately allowed destination. Anonymous access, the public default API key and independent role keys cannot manage this channel.
+
+| Request | Purpose |
+|---|---|
+| `GET /remote-access/status` | Scope, available actions and component status |
+| `POST /remote-access/operations` | Example body `{"action":"browser.info","args":{}}`. Optional `id` takes 32 lowercase hex characters. HTTP 202 means pending |
+| `GET /remote-access/operations/{id}` | Operation result |
+| MCP `manage_remote_access` | Use the POST arguments. Query with `{"action":"operation","args":{"id":"operation-id"}}`. Set secrets in client headers |
+
+Use management over SSH to stop, restart or sync the API. Check access to the new SSH port, external NAT and a fallback route before changing ports. Wait for completion when changing a port on a built-in alias. The controller updates the alias only after verifying the pinned key, SSH and SFTP on the new port. If you used `--no-wait` or verification failed, confirm the active port and repeat `--enroll` with a trusted, current handoff. If both SSH and the API are unreachable, recover through an independent access path.
+
+**Privileges and lifetime**. Management runs with WBSM's current privileges. Remote calls never prompt for elevation. SSH administration, ACLs and browser verification as the remote account require an administrator session. SSH login alone grants no management rights. Maintenance and mandatory approval policies restrict changes. Windows user DPAPI protects the management key separately for each WBSM folder. Reset or disable under Management. In-flight operations may finish. Exiting WBSM pauses access until the same Windows user reopens it from the same installation directory. SSH runs independently.
+
+**Desktop sessions**. A direct grant accepts one active client at a time with no fixed time limit. After a client disconnect, reuse the same command to reach the original app. Observe the window again. Locking or disconnecting the Windows session, closing Remote Access, exiting the bound app or selecting Stop ends the grant. Per-request approval mode ends on client disconnect.
+
 ## Advanced remote access
 
-SSH and SFTP share TCP port 22 by default. In **Remote Access → Change Port**, change the port while OpenSSH is running. WBSM restarts OpenSSH, verifies the new listener, and rolls back on failure. **Copy AI Connection** includes the verified port and, when available, the password generated or changed in the current window. Treat that clipboard content as a credential. **Copy Password** prompts you to set or generate a password if none is available. The window shows the bundled OpenSSH installer version and offers official and faster download links.
+SSH and SFTP share TCP port 22 by default. In **Remote Access → More → Change Port**, change the port while OpenSSH is running. WBSM restarts OpenSSH, verifies the new listener, and rolls back on failure. **Copy AI Connection** includes the verified port and, when available, the password generated or changed in the current window. Treat that clipboard content as a credential. **More → Copy Password** prompts you to set or generate a password if none is available. The window shows the bundled OpenSSH installer version and offers official and faster download links.
 
 Enabling Remote Access and changing the port use the same **Copy AI Connection** format. The copied JSON retains the full `aiInstructions` prompt, and changing the port updates the port and both connection commands.
 
@@ -408,4 +474,4 @@ In the folder picker, Ctrl-select individual folders or use Shift or drag to sel
 
 ### Browser data and verification
 
-Components use pinned SHA-256 checks. Verification opens a local blank page and Windows may prompt for elevation. Uninstalling the browser runtime preserves the remote account's WBSM-Browser-Profiles and WBSM-Screenshots folders. Stop New Captures pauses new requests and lets active captures finish.
+Components use pinned SHA-256 checks. Verification opens a local blank page and Windows may prompt for elevation. Uninstalling the browser runtime preserves the remote account's WBSM-Browser-Profiles and WBSM-Screenshots folders. **More → Stop new captures** pauses new requests and lets active captures finish. Click **Resume** in the main view to allow new captures.

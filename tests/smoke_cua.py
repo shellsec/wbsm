@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import psutil
 import queue
+import re
 import subprocess
 import sys
 import tempfile
@@ -17,7 +18,7 @@ import cua_runtime as rt
 import cua_session as cs
 
 
-def run(folder, archive, control=False, *, direct=False):
+def run(folder, archive, control=False, *, direct=False, long_idle=False):
     rt.install(folder, print, archive)
     assert rt.installed(folder)
     assert rt.install(folder, print) == ["apps", "browser", "computer", "recording"]
@@ -25,7 +26,7 @@ def run(folder, archive, control=False, *, direct=False):
     assert cs.account_sid(account) == cs.identity()[0]
     print("interactive:",cs.desktop_open(), "elevated:",cs.identity()[1],flush=True)
     with subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "--target", str(folder),
-                           str(int(control))], creationflags=subprocess.CREATE_NO_WINDOW) as target:
+                           str(int(control)), str(int(long_idle))], creationflags=subprocess.CREATE_NO_WINDOW) as target:
         try:
             deadline = time.monotonic()+15
             while not (folder / "ready").exists():
@@ -33,7 +34,7 @@ def run(folder, archive, control=False, *, direct=False):
                 time.sleep(.1)
             # A venv launcher may have a different PID than the actual window.
             pid = int((folder / "window.pid").read_text())
-            check_share(folder, account, psutil.Process(pid), control, direct)
+            check_share(folder, account, psutil.Process(pid), control, direct, long_idle)
         finally:
             (folder / "stop").touch()
             try:
@@ -45,7 +46,7 @@ def run(folder, archive, control=False, *, direct=False):
     print("Stopped and uninstalled OK")
 
 
-def test_window(folder, control):
+def test_window(folder, control, long_idle):
     root = tk.Tk()
     root.title("WBSM disposable test")
     tk.Label(root,text="Test window for WBSM").pack()
@@ -76,11 +77,11 @@ def test_window(folder, control):
     (folder / "window.pid").write_text(str(os.getpid()))
     (folder / "ready").touch()
     watch()
-    root.after(90000, root.destroy)
+    root.after(720000 if long_idle else 90000, root.destroy)
     root.mainloop()
 
 
-def check_share(folder, account, target, control, direct=False):
+def check_share(folder, account, target, control, direct=False, long_idle=False):
     replies = queue.Queue()
 
     def wait_until(check):
@@ -106,7 +107,10 @@ def check_share(folder, account, target, control, direct=False):
             assert response["id"] == rid
             return response
 
-    with patch.object(rt,"home",return_value=folder):
+    # Advance only the share's clock. Keep the SSH connection and driver timeouts real.
+    offset = 0
+    with patch.object(rt,"home",return_value=folder), patch.object(cs, "time", wraps=time) as clock:
+        clock.monotonic.side_effect = lambda: time.monotonic() + offset
         apps = None
         if direct:
             with patch.object(cs, "windows", return_value=[(target, "WBSM disposable test")]):
@@ -117,12 +121,19 @@ def check_share(folder, account, target, control, direct=False):
         proxy = None
         try:
             wait_until(lambda: share.state=="waiting" and (folder / "ready").exists())
-            proxy = subprocess.Popen(cs.client_args(share.name),stdin=subprocess.PIPE,stdout=subprocess.PIPE,
-                                     stderr=subprocess.PIPE,creationflags=subprocess.CREATE_NO_WINDOW)
-            def read():
-                for line in proxy.stdout:
-                    replies.put(line)
-            threading.Thread(target=read,daemon=True).start()
+            if not long_idle:
+                offset += 3600
+            assert share.valid(), "the waiting session expired"
+            command = cs.client_args(share.name)
+            def connect():
+                child = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                         stderr=subprocess.PIPE, creationflags=subprocess.CREATE_NO_WINDOW)
+                def read():
+                    for line in child.stdout:
+                        replies.put(line)
+                threading.Thread(target=read,daemon=True).start()
+                return child
+            proxy = connect()
             init=send("initialize",1,protocolVersion="2025-06-18",capabilities={},clientInfo={"name":"Test","version":"1"})
             assert init["result"]["serverInfo"]["name"]=="wbsm-app"
             send("notifications/initialized")
@@ -151,21 +162,53 @@ def check_share(folder, account, target, control, direct=False):
             if not control:
                 assert send("tools/call",4,name="computer",arguments={"actions":[]})["result"]["isError"]
             print("MCP handshake, PID scope and permission checks passed",flush=True)
+            if long_idle:
+                first = send("tools/call", 14, name="computer", arguments={})["result"]
+                assert any(item.get("type") == "image" for item in first["content"])
+                driver = share.driver
+                before = time.monotonic()
+                print("First capture OK. Leaving this connection idle for 610 seconds.", flush=True)
+                assert not share.stop.wait(610), (share.state, share.error)
+                assert share.driver is driver and driver.poll() is None and proxy.poll() is None
+                print(f"Same client and driver after {time.monotonic()-before:.1f}s of real idle time", flush=True)
+            else:
+                offset += 86400
+                print("Session clock advanced by 1h waiting and 24h connected", flush=True)
+            assert share.valid(), "the bound app session expired"
             result=send("tools/call",5,name="computer",arguments={})["result"]
             assert not result.get("isError"),str(result.get("content"))[:260]
             assert any(part.get("type")=="image" for part in result["content"]),str(result)[:270]
             print("Selected test app image returned",flush=True)
             if control:
                 text = " ".join(part.get("text","") for part in result["content"])
-                assert "WBSM disposable test" in text and "[0] Edit" in text and "Current view 1" in text
-                result=send("tools/call",6,name="computer",arguments=dict(view=1,actions=[{"set":{"row":0,"value":"WBSM测试"}}]))["result"]
+                view = re.search(r"Current view (\d+)", text)
+                assert "WBSM disposable test" in text and "[0] Edit" in text and view
+                result=send("tools/call",6,name="computer",arguments=dict(view=int(view[1]),actions=[{"set":{"row":0,"value":"WBSM测试"}}]))["result"]
                 assert not result.get("isError"), str(result)[:200]
                 wait_until(lambda: (folder / "confirmed").exists())
                 print("Confirmed interaction in disposable text box",flush=True)
             proxy.stdin.close()
+            proxy.wait(10)
+            if direct:
+                wait_until(lambda: share.state == "waiting")
+                assert share.driver is None and share.process == target and share.control == control
+                proxy = connect()
+                hello = send("initialize", 21, protocolVersion="2025-06-18", capabilities={},
+                             clientInfo={"name":"Reconnect","version":"1"})
+                assert "already bound" in hello["result"]["instructions"]
+                send("notifications/initialized")
+                tools = send("tools/list", 22)["result"]["tools"]
+                assert [t["name"] for t in tools] == ["computer"]
+                assert ("actions" in tools[0]["inputSchema"]["properties"]) == control
+                assert send("tools/call", 23, name="find_app", arguments={"query":"other"})["result"]["isError"]
+                image = send("tools/call", 24, name="computer", arguments={})["result"]
+                assert any(part["type"] == "image" for part in image["content"])
+                assert share.process == target and share.control == control
+                share.close()
+                print("Reconnected with same command and original app scope, fresh view OK", flush=True)
             wait_until(lambda: share.state=="ended")
             assert not share.valid() and share.stop.is_set()
-            print("SSH client disconnect ended the share",flush=True)
+            print("Explicit stop ended share" if direct else "Per-app client disconnect ended share",flush=True)
         finally:
             share.close()
             if proxy and proxy.poll() is None:
@@ -176,8 +219,8 @@ def check_share(folder, account, target, control, direct=False):
 
 if __name__=="__main__":
     if sys.argv[1] == "--target":
-        test_window(Path(sys.argv[2]), bool(int(sys.argv[3])))
+        test_window(Path(sys.argv[2]), bool(int(sys.argv[3])), bool(int(sys.argv[4])))
     else:
         with tempfile.TemporaryDirectory(dir="build") as temp:
             run(Path(temp).resolve(),Path(sys.argv[1]).resolve(),control='--interact' in sys.argv,
-                direct='--direct' in sys.argv)
+                direct='--direct' in sys.argv, long_idle='--long-idle' in sys.argv)

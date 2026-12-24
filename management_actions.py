@@ -1,0 +1,364 @@
+"""The exact maintenance operations delegated by the local WBSM owner."""
+import ctypes
+import json
+import os
+from pathlib import Path
+import re
+import stat
+
+import browser_runtime
+import cua_runtime
+import cua_session
+import program_update
+import remote_access as ra
+import runtime_checks
+from version import __version__
+
+
+# READ denotes no change to user configuration. Network checks can still take time.
+READ = {"ssh.keys", "ssh.logs", "directories.list", "api.verify", "desktop.info",
+        "desktop.verify", "browser.info", "program.check"}
+BASE = {"browser.start", "browser.stop", "desktop.install", "desktop.stop", "api.start",
+        "api.restart", "api.stop", "api.sync"}
+ADMIN = {"browser.install", "browser.verify", "ssh.start", "ssh.restart", "ssh.startup", "ssh.audit"}
+REQUIRES_ADMIN = ADMIN | {"ssh.keys", "directories.list", "ssh.logs", "ssh.forwarding", "ssh.port",
+                          "ssh.key.add", "ssh.key.revoke", "directory.grant", "directory.revoke"}
+OPTIONAL = {
+    "keys": {"ssh.key.add", "ssh.key.revoke"},
+    "forwarding": {"ssh.forwarding"},
+    "directories": {"directory.grant", "directory.revoke"},
+    "ports": {"ssh.port"},
+    "updates": {"program.update"},
+}
+PARAMS = {
+    "directory.grant": {"path", "permission"}, "directory.revoke": {"path"},
+    "ssh.key.add": {"publicKey"}, "ssh.key.revoke": {"fingerprint"},
+    "ssh.port": {"port", "previousPort"}, "ssh.forwarding": {"enabled", "targets"},
+    "ssh.startup": {"enabled"}, "ssh.audit": {"enabled"},
+}
+
+
+def approved_directory(value, root):
+    """Pin exact folders, never a caller-controlled suffix, link or drive root."""
+    if not isinstance(value, str) or not re.fullmatch(r"[a-zA-Z]:[\\/][^:*?<>|\0]+", value):
+        raise ValueError("Select a local folder, not a drive or network path.")
+    path = Path(value)
+    if ".." in path.parts or any(part.endswith((".", " ")) for part in path.parts[1:]):
+        raise ValueError("Use an absolute directory without aliases.")
+    protected = [Path(root).resolve(), Path(os.environ["SystemRoot"]), Path(os.environ["ProgramData"]),
+                 Path(os.environ["LOCALAPPDATA"]) / "WindowsBatchScriptManager"]
+    protected.extend(Path(os.environ[k]) for k in ("ProgramFiles", "ProgramFiles(x86)") if k in os.environ)
+    if path == Path(path.anchor) or any(path.is_relative_to(p) or p.is_relative_to(path) for p in protected):
+        raise PermissionError("Choose a working directory outside Windows, application and WBSM directories.")
+    for folder in (path, *path.parents):
+        attrs = folder.lstat()
+        if not stat.S_ISDIR(attrs.st_mode) or attrs.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            raise PermissionError("Choose a regular folder without junctions or links.")
+    attrs = path.stat()
+    if not attrs.st_ino:
+        raise PermissionError("Cannot identify this folder.")
+    return {"path": str(path), "identity": [attrs.st_dev, attrs.st_ino]}
+
+
+def approved_targets(values):
+    if not isinstance(values, list) or len(values) > 32:
+        raise ValueError("Expected up to 32 approved host:port destinations.")
+    result = []
+    for value in values:
+        if not isinstance(value, str) or value.count(":") != 1:
+            raise ValueError("Use host:port.")
+        target = ra._forward_target(*value.split(":"))
+        if target in result:
+            raise ValueError("Duplicate destination.")
+        result.append(target)
+    return result
+
+
+def approvals_required(root):
+    if os.environ.get("WBSM_REQUIRE_TASK_APPROVAL") == "1":
+        return True
+    try:
+        data = json.loads((root / "api_config.json").read_text("utf-8-sig"))
+        return not isinstance(data, dict) or data.get("require_task_approval") is True
+    except FileNotFoundError:
+        return False
+    except (ValueError, OSError):
+        return True
+
+
+def custom_api(settings):
+    key = settings.get("api_key") or ""
+    return (settings.get("auth_enabled") is True and len(key) >= 16 and not any(c.isspace() for c in key)
+            and key != "change-me-in-production")
+
+
+def _page(rows, args):
+    offset = args.get("offset", 0)
+    result = {"total": len(rows), "offset": offset}
+    part = []
+    for item in rows[offset:offset + 32]:
+        if len(json.dumps(part + [item], ensure_ascii=False).encode()) > 35000:
+            break
+        part.append(item)
+    if offset + len(part) < len(rows):
+        if not part:
+            raise ValueError("Single record too large.")
+        result["nextOffset"] = offset + len(part)
+    return part, result
+
+
+class Operations:
+    def __init__(self, core, policy, share=lambda: None, maintenance=lambda: False,
+                 enrollment_current=lambda: True):
+        self.core, self.policy, self.share = core, policy, share
+        self.root = core.CONFIG_PATH.parent.resolve()
+        self.account = policy["account"]
+        self.maintenance = maintenance
+        self.enrollment_current = enrollment_current
+
+    def check_identity(self):
+        if not self.enrollment_current():
+            raise PermissionError("Management enrollment changed or was revoked.")
+        info = ra._load_connection_info(identity_only=True)
+        if (info.get("enabled") is not True or info.get("account") != self.account
+                or cua_session.account_sid(self.account) != self.policy["sid"]):
+            raise PermissionError("SSH enrollment changed or was disabled. Management suspended.")
+        return info
+
+    def available(self):
+        actions = set(READ)
+        if not self.maintenance() and not approvals_required(self.root):
+            actions.update(BASE | ADMIN)
+            for scope, names in OPTIONAL.items():
+                if self.policy.get(scope):
+                    actions.update(names)
+        if not ctypes.windll.shell32.IsUserAnAdmin():
+            actions.difference_update(REQUIRES_ADMIN)
+        if not cua_runtime.supported():
+            actions.difference_update({"desktop.install", "desktop.verify"})
+        if not program_update.installed_executable():
+            actions.discard("program.update")
+        return actions
+
+    def status(self):
+        info = self.check_identity()
+        settings = self.core.read_api_server_launch_settings()
+        session = self.share()
+        return {"version": __version__, "host": info["host"], "account": self.account,
+                "administrator": bool(ctypes.windll.shell32.IsUserAnAdmin()),
+                "maintenance": self.maintenance(), "approvalRequired": approvals_required(self.root),
+                "actions": sorted(self.available()), "sshService": ra._service_status(),
+                "ports": ra._connection_ports(info), "forwarding": ra._forward_status(info),
+                "allowedTargets": self.policy.get("forwarding", []), "allowedPorts": self.policy.get("ports", []),
+                "allowedDirectories": [{"path": d["path"], "permission": d["permission"]}
+                                       for d in self.policy.get("directories", [])],
+                "api": {"port": settings["port"], "customAuthentication": custom_api(settings)},
+                "browser": ra._browser_handoff(self.account)["status"],
+                "desktop": {"installed": cua_runtime.installed(cua_runtime.home()),
+                            "state": session.state if session and not session.stop.is_set() else "not-shared"}}
+
+    def validate(self, action, args):
+        if action not in self.available():
+            raise PermissionError("Action not available in the current Windows session or management scope.")
+        if action in ("ssh.keys", "directories.list", "ssh.logs"):
+            offset = args.get("offset", 0)
+            if set(args) - {"offset"} or type(offset) is not int or not 0 <= offset <= 100000:
+                raise ValueError("Provide an optional non-negative offset.")
+            return
+        if action == "ssh.forwarding" and set(args) == {"enabled"}:
+            pass
+        elif set(args) != PARAMS.get(action, set()):
+            raise ValueError("Unexpected or missing arguments for " + action)
+        if "enabled" in args and type(args["enabled"]) is not bool:
+            raise ValueError("enabled must be a boolean.")
+        if action == "ssh.forwarding":
+            if not args["enabled"] and "targets" in args:
+                raise ValueError("Disable forwarding without changing the saved targets.")
+            if args["enabled"]:
+                targets = approved_targets(args.get("targets", self.policy["forwarding"]))
+                if not targets or not set(targets).issubset(self.policy["forwarding"]):
+                    raise PermissionError("Use only allowedTargets from management status.")
+        if action == "ssh.port":
+            if not all(type(v) is int and 1 <= v <= 65535 for v in args.values()):
+                raise ValueError("Specify the current and new port.")
+            if args["port"] not in self.policy["ports"]:
+                raise PermissionError("Port outside the authorized list.")
+        if action.startswith("directory."):
+            path = args["path"]
+            grant = next((g for g in self.policy["directories"] if isinstance(path, str)
+                          and g["path"].casefold() == path.casefold()), None)
+            if grant is None or args.get("permission", "read") not in {"read", grant["permission"]}:
+                raise PermissionError("Directory or permission exceeds the local grant.")
+            if approved_directory(path, self.root)["identity"] != grant["identity"]:
+                raise PermissionError("The approved directory has been replaced.")
+        if action == "ssh.key.revoke" and not re.fullmatch(r"SHA256:[A-Za-z0-9+/]{43}", args["fingerprint"]):
+            raise ValueError("Expected an SSH public key fingerprint.")
+        if action == "ssh.key.add" and not isinstance(args["publicKey"], str):
+            raise ValueError("Provide one SSH public key line.")
+
+    def _configure(self, action, **args):
+        # Never bring up a local UAC dialog on behalf of a remote request.
+        result = ra._configure(dict(action=action, account=self.account, expectedSid=self.policy["sid"], **args),
+                               elevate=False, timeout=90)
+        if result.get("error"):
+            raise RuntimeError(result["error"])
+        return result
+
+    def _ssh(self, action, args):
+        if action in ("ssh.keys", "ssh.key.revoke"):
+            if action == "ssh.key.revoke":
+                data = self._configure("key-revoke", **args, keepOne=True)
+            else:
+                data = self._configure("key-list-for-copy")
+            rows = [{k: row.get(k) for k in ("fingerprint", "comment")} for row in data["keys"]]
+            part, page = _page(rows, args)
+            return dict(page, keys=part)
+        if action == "ssh.key.add":
+            return ra.import_ssh_key(self.account, args["publicKey"], expected_sid=self.policy["sid"])
+        if action in ("ssh.logs", "ssh.audit"):
+            result = self._configure("ssh-audit") if action == "ssh.logs" else self._configure("sftp-audit", **args)
+            events = [{"source": "OpenSSH", "message": item} for item in result.get("events", [])]
+            events.extend({"source": f["name"], "message": line}
+                          for f in result.get("files", []) for line in f.get("lines", []))
+            rows, page = _page(events, args)
+            return dict(events=rows, sftpAudit=result.get("sftpAudit"), eventError=result.get("eventError"), **page)
+        if action == "directories.list":
+            result = self._configure("list-directories")
+            rows, page = _page(result.pop("directories"), args)
+            return dict(result, directories=rows, **page)
+        if action.startswith("directory."):
+            name = "grant-directory" if action.endswith(".grant") else "revoke-directory"
+            result = self._configure(name, **args)
+            return dict(args, existingRule=bool(result.get("directoryGrantConflict")),
+                        directories=result.get("directories", []))
+        if action == "ssh.startup":
+            return self._configure("service-startup", startWithApp=args["enabled"])
+        if action in ("ssh.start", "ssh.restart"):
+            return self._configure("service-" + action.split(".")[1])
+        if action == "ssh.port":
+            current = ra._connection_ports(self.check_identity())
+            if current != [args["previousPort"]]:
+                raise ValueError("SSH port changed. Refresh status first.")
+            if current != [args["port"]]:
+                self._configure("port", **args)
+            ports = ra._connection_ports(self.check_identity())
+            if ports != [args["port"]]:
+                raise RuntimeError("The requested port is not active.")
+            return {"ports": ports}
+        if action == "ssh.forwarding":
+            original = ra._saved_targets()
+            if set(original) - set(self.policy["forwarding"]):
+                raise PermissionError("Local destinations changed. Do not overwrite another administrator's policy.")
+            enabled = args["enabled"]
+            options = {}
+            if enabled:
+                targets = approved_targets(args.get("targets", self.policy["forwarding"]))
+                options = dict(targets=targets, previous=original)
+            current = ra._forward_status(self.check_identity())
+            if ((not enabled and current.get("mode") == "disabled") or
+                    (enabled and current.get("mode") == "approved" and current.get("targets") == targets)):
+                return {"forwarding": current, "changed": False}
+            applied = self._configure("forwarding", enabled=enabled, **options)["forwarding"]
+            return {"forwarding": applied, "changed": True, "reconnect": True}
+        raise ValueError("Unknown SSH operation.")
+
+    def _api(self, action):
+        core = self.core
+        if not core.HAS_PSUTIL:
+            raise RuntimeError("Install psutil to verify API ownership.")
+        settings = core.read_api_server_launch_settings()
+        port = settings["port"]
+        pids = core.find_api_server_pids()
+        if len(pids) > 1:
+            raise RuntimeError("Multiple API processes found for this instance.")
+        if action == "api.verify":
+            healthy = bool(pids) and runtime_checks.check_started(core, core.psutil.Process(pids[0]), port)
+            return {"running": bool(pids), "healthy": healthy, "port": port}
+        if not custom_api(settings):
+            raise PermissionError("Use a custom API key and enable authentication before delegating API controls.")
+        if action == "api.sync":
+            outcome = runtime_checks.update_api(core, None, "local")
+            state = outcome.get("status")
+            if state not in {"updated", "current"}:
+                reason = outcome.get("reason", state)
+                raise RuntimeError(f"API sync not applied ({reason}). Existing script and settings preserved.")
+            # A restarted API returns a Popen object. Only serialize its public PID.
+            result = {k: v for k, v in outcome.items() if k != "process"}
+            if outcome.get("process") is not None:
+                result["pid"] = outcome["process"].pid
+            return result
+        if action == "api.start" and pids:
+            state = self._api("api.verify")
+            if not state["healthy"]:
+                raise RuntimeError("An API process exists but failed verification. Check api.verify before restarting.")
+            return state
+        script = core.ensure_api_server_script_path()
+        target = self.root / core.API_SERVER_SCRIPT_NAME
+        bundled = Path(getattr(core.sys, "_MEIPASS", self.root)) / target.name
+        if not script or Path(script) != target or runtime_checks.component(target, bundled)["status"] != "current":
+            raise PermissionError("Only the current bundled API can be started. Run api.sync for an older stock copy.")
+        if pids:
+            cmd = core.psutil.Process(pids[0]).cmdline()
+            if (len(cmd) < 2 or Path(cmd[1]).resolve() != target
+                    or cmd[2:] != core.api_server_launch_args("local", settings)):
+                raise PermissionError("Only the standard local API startup configuration can be restarted remotely.")
+            if core.find_api_server_pids() != pids:
+                raise RuntimeError("API process changed. Check status first.")
+            core.stop_api_server_processes(None)
+            if core.find_api_server_pids():
+                raise RuntimeError("Could not stop the API.")
+        if action == "api.stop":
+            return {"running": False, "port": port}
+        process = core.start_api_server("local")
+        if not process or not runtime_checks.check_started(core, process, port):
+            raise RuntimeError("Local API not healthy. Check the Python runtime and port owner.")
+        return {"running": True, "healthy": True, "port": port, "pid": process.pid}
+
+    def _browser(self, action, report):
+        root = ra._browser_root()
+        if action == "browser.install":
+            browser_runtime.install_online(root, lambda path, exe: ra._probe_browser(path, exe, self.account),
+                                           report, account=self.account)
+        elif action == "browser.verify":
+            record = browser_runtime.active_runtime(root)
+            if not record or record.get("account") != self.account:
+                raise RuntimeError("Install a verified browser for the current SSH account first.")
+            runtime = root / record["directory"]
+            ra._probe_browser(runtime, runtime / record["browser"], self.account)
+        elif action in {"browser.start", "browser.stop"}:
+            browser_runtime.toggle_captures(root, self.account, enabled=action == "browser.start")
+        info = ra._browser_handoff(self.account)
+        return {k: v for k, v in info.items() if k != "skill"}
+
+    def _desktop(self, action, report):
+        root, session = cua_runtime.home(), self.share()
+        if action == "desktop.install":
+            cua_runtime.install(root, report)
+        elif action == "desktop.verify":
+            cua_runtime.verify(cua_runtime.executable(root).parent)
+        elif action == "desktop.stop" and session:
+            session.close()
+        desktop = cua_session.inventory(self.account)
+        if session and not session.stop.is_set() and session.account.casefold() == self.account.casefold() and session.valid():
+            desktop["remote"] = session.state
+            desktop["canReconnect"] = session.preapproved is True
+            if session.state == "waiting":
+                desktop["pipe"] = session.name
+        return desktop
+
+    def run(self, action, args, report):
+        if action.startswith("api."):
+            return self._api(action)
+        if action.startswith(("ssh.", "director")):
+            return self._ssh(action, args)
+        if action.startswith("browser."):
+            return self._browser(action, report)
+        if action.startswith("desktop."):
+            return self._desktop(action, report)
+        if action == "program.check":
+            release = program_update.check_release(__version__)
+            return {"installed": __version__, "latest": release.version if release else __version__}
+        if action == "program.update":
+            program_update.request_update(program_update.installed_executable(), __version__, "latest")
+            return {"requested": "latest", "installed": __version__, "state": "queued"}
+        raise ValueError("Unsupported management operation.")

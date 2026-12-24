@@ -2609,6 +2609,26 @@ def restore_bundled_api_server_script(bundle: Path, target: Path) -> Optional[Pa
             temporary.unlink(missing_ok=True)
 
 
+def _api_process_roots(pids):
+    """A Windows venv launcher and its Python child represent one API instance."""
+    if len(pids) < 2 or not HAS_PSUTIL:
+        return pids
+    children = set()
+    for pid in pids:
+        try:
+            child = psutil.Process(pid)
+            if child.ppid() not in pids:
+                continue
+            parent = child.parent()  # Also checks creation times against PID reuse.
+            if parent and parent.pid in pids:
+                left, right = parent.cmdline(), child.cmdline()
+                if len(left) > 1 and left[1:] == right[1:]:
+                    children.add(pid)
+        except (OSError, psutil.Error):
+            continue  # If identity is ambiguous keep the multiple-instance guard.
+    return [pid for pid in pids if pid not in children] or pids
+
+
 def find_api_server_pids(owned_popen=None) -> list:
     """查找 API 服务进程 PID（含本工具刚启动的实例）。"""
     pids = []
@@ -2637,7 +2657,7 @@ def find_api_server_pids(owned_popen=None) -> list:
                 pid = x.get("pid")
                 if pid and pid not in pids:
                     pids.append(pid)
-    return pids
+    return _api_process_roots(pids)
 
 
 def stop_api_server_processes(owned_popen=None) -> int:
@@ -11833,7 +11853,9 @@ class BatchManagerApp(TaskFeatureMixin):
     def _restart_waits_for_tasks(self):
         pending = getattr(self, "_task_queue", None)
         active = getattr(self, "_task_active", {})
-        return bool(getattr(self, "_sync_busy", False) or getattr(self, "_disk_jobs", {}) or getattr(self, "_schedule_timers", 0)
+        manager = getattr(self, "_management", None)
+        return bool((manager and manager.service and manager.service.active)
+                    or getattr(self, "_sync_busy", False) or getattr(self, "_disk_jobs", {}) or getattr(self, "_schedule_timers", 0)
                     or (pending and pending.pending)) or any(
             _is_http_task_item(run["item"]) or run["item"].get("on_success") or run["item"].get("on_failure")
             or run["process"].poll() is not None
@@ -12077,6 +12099,11 @@ class BatchManagerApp(TaskFeatureMixin):
             if _atomic_write_json(self._maintenance_path, {"state": "active"}):
                 self._maintenance_state = "active"
         if sys.platform == "win32":
+            from management_ui import Management
+            self._management = self.root.wbsm_management = Management(
+                sys.modules[__name__], lambda: self._maintenance_active or getattr(self, "_restart_pending", False)
+                or getattr(self, "_update_busy", False) or getattr(self, "_sync_busy", False),
+                api_settings=self._api_config if hasattr(self, "_api_config") else None)
             self._refresh_remote_access_title(start_if_configured=not self._maintenance_active)
         restarted = self._restore_restarted_tasks()
         if self._should_start_minimized():
@@ -12094,7 +12121,11 @@ class BatchManagerApp(TaskFeatureMixin):
             self.root.after_idle(lambda: threading.Thread(
                 target=prune_update_backups, name="update-backups", daemon=True).start())
             self.root.after(1500, self._poll_api_update_request)
-        self.root.mainloop()
+        try:
+            self.root.mainloop()
+        finally:
+            if manager := getattr(self.root, "wbsm_management", None):
+                manager.close()
 
 
 def _running_restart_targets(items, get_pid):
@@ -13021,6 +13052,9 @@ def _read_worker():
 
 
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--internal-management"]:
+        from management_client import local_worker
+        sys.exit(local_worker(CONFIG_PATH.parent, sys.stdin, sys.stdout))
     if sys.argv[1:] == ["--internal-read-worker"]:
         sys.exit(_read_worker())
     if sys.argv[1:] == ["--internal-http-worker"]:

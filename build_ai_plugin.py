@@ -18,7 +18,7 @@ def build_plugin(output, mcp_url):
     output.mkdir(parents=True, exist_ok=False)
     manifest = {
         "name": "wbsm-operations",
-        "version": "0.3.0",
+        "version": "0.4.0",
         "description": "Windows task receipts and approved maintenance workflows for WBSM.",
     }
     schema = "https://agent-plugins.org/schemas/1.0.0/"
@@ -49,6 +49,8 @@ def build_plugin(output, mcp_url):
         path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
     for name in ("wbsm-browser", "wbsm-operations"):
         shutil.copytree(source / "skills" / name, output / "skills" / name)
+    for name in ("remote_cli.py", "management_client.py"):
+        shutil.copyfile(source / name, output / name)
     shutil.copyfile(source / "LICENSE", output / "LICENSE")
 
 

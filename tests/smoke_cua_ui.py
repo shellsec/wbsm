@@ -44,8 +44,8 @@ def run(archive):
                 addresses=["192.0.2.1", "192.0.2.2"])
     proc = Mock(pid=42)
     share = Mock(state="waiting", account=info["account"], process=None, control=False,
-                 request=None, can_control=True, preapproved=False,
-                 stop=threading.Event(), deadline=time.monotonic()+600, error="")
+                 request=None, can_control=True, preapproved=False, has_connected=False,
+                 stop=threading.Event(), error="")
     share.name = "wbsm-cua-" + "a"*32
 
     def end():
@@ -77,10 +77,18 @@ def run(archive):
         ra.show_remote_access(root)
         until(lambda: button("启用桌面操作").instate(["!disabled"]))
         assert button("允许本次控制").winfo_viewable()
+        assert not button("启用 SSH").winfo_viewable()
+        assert not button("停止服务").winfo_viewable()
+        assert not any(w.winfo_viewable() for w in widgets(root) if isinstance(w, tk.Text))
+        ra.show_remote_access(root)
+        assert len([w for w in root.winfo_children() if isinstance(w, tk.Toplevel)]) == 1
         assert not button("修改密码").winfo_viewable()
         assert not button("启用桌面操作").winfo_viewable()
         button("更多设置").invoke()
         until(lambda: button("修改密码").winfo_viewable())
+        assert button("停止服务").winfo_viewable()
+        assert any(w.winfo_viewable() and "aiInstructions" in w.get("1.0","end")
+                   for w in widgets(root) if isinstance(w, tk.Text))
         assert not button("安装本机 Windows-MCP") and not button("复制配置")
         button("卸载 Windows-MCP").invoke()
         until(lambda: not button("卸载 Windows-MCP"))
@@ -100,6 +108,7 @@ def run(archive):
         button("复制 AI 接入信息").invoke()
         until(lambda: len(copies) == 3)
         desktop = json.loads(copies[2])["desktopEnvironment"]
+        assert desktop["singleUse"] and "expiresAtUtc" not in desktop and "expiresInSeconds" not in desktop
         assert json.loads(copies[2])["sftpCommands"][0] == "sftp -P 2222 wbsm-test@192.0.2.2"
         assert desktop["endpoint"] == "192.0.2.2:2222" and desktop["permission"] == "discover"
         assert desktop["processId"] is None and desktop["requiresLocalApproval"]
@@ -107,6 +116,7 @@ def run(archive):
         assert desktop["codexCommand"] == copies[0] and desktop["mcpConfig"] == json.loads(copies[1])
         share.state = "connected"
         until(lambda: button("复制 Codex").instate(["disabled"]))
+        assert not button("复制 Codex").winfo_viewable()
         assert button("复制远程 MCP").instate(["disabled"])
         button("复制 AI 接入信息").invoke()
         until(lambda: len(copies) == 4)
@@ -128,7 +138,7 @@ def run(archive):
         button("复制 AI 接入信息").invoke()
         until(lambda: len(copies) == 5)
         assert json.loads(copies[-1])["desktopEnvironment"]["permission"] == "interact"
-        button("停止 / Stop").invoke()
+        button("停止控制").invoke()
         until(lambda: share.stop.is_set() and button("启用桌面操作").instate(["!disabled"]))
         button("收起设置").invoke()
         until(lambda:not button("修改密码").winfo_viewable())
@@ -140,15 +150,24 @@ def run(archive):
             button("允许本次控制").invoke()
             until(lambda: len(copies) == 6)
         assert copies[-1].startswith('codex -c ') and "192.0.2.2" in copies[-1] and "'2222'" in copies[-1]
-        assert button("停止 / Stop").winfo_viewable()
+        assert button("停止控制").winfo_viewable()
         assert not button("允许本次控制").winfo_viewable()
         button("复制 AI 接入信息").invoke()
         until(lambda: len(copies) == 7)
         direct = json.loads(copies[-1])
         assert direct["desktopEnvironment"]["requiresLocalApproval"] is False
+        assert direct["desktopEnvironment"]["singleUse"] is False
+        assert "不设时长上限" in direct["aiInstructions"]
         assert direct["desktopEnvironment"]["codexCommand"] == copies[-2]
         assert "无需回到目标机确认" in direct["aiInstructions"]
-        button("停止 / Stop").invoke()
+        share.state, share.process, share.has_connected = "connected", proc, True
+        until(lambda: not button("复制 Codex").winfo_viewable())
+        share.state = "waiting"
+        until(lambda: button("复制 Codex").winfo_viewable())
+        assert len(copies) == 7, "disconnect must not overwrite the clipboard"
+        button("复制 Codex").invoke()
+        assert copies[-1] == direct["desktopEnvironment"]["codexCommand"]
+        button("停止控制").invoke()
         until(lambda: share.stop.is_set() and button("允许本次控制").winfo_viewable())
         print("Legacy removal, first-use setup, discovery, approvals, SSH endpoint, all copy modes and stop OK")
 

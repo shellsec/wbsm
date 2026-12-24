@@ -10,21 +10,23 @@ from tkinter import ttk, filedialog, messagebox
 
 import cua_runtime as rt
 import cua_session as cs
+from managed_dialog import ManagedDialog
 
 
-def attach(dialog, connection, service, authorized, copy, handoff, display, endpoints=lambda: [], *, extras=None):
+def attach(dialog, connection, service, authorized, copy, handoff, display, endpoints,
+           *, extras, endpoint_row, tr):
     bar = ttk.Frame(dialog)
-    bar.grid(row=8, column=0, sticky="ew", padx=8, pady=(0, 6))
-    setup = ttk.Frame(extras if extras is not None else bar)
+    bar.grid(row=8, column=0, sticky="ew", padx=12, pady=(0, 10))
+    setup = ttk.Frame(extras)
     setup.pack(anchor="w", pady=3)
     sharing = ttk.Frame(bar)
     sharing.pack(anchor="w", pady=(3, 0))
-    status = tk.StringVar(master=dialog)
-    hint = tk.StringVar(master=dialog)
+    status = dialog.variable()
+    hint = dialog.variable()
     root = rt.home()
     share = None
     busy = False
-    title = "桌面自动化 / Cua Driver"
+    title = tr("桌面控制", "Desktop control")
     choices = {}
     copied_until = 0
     auto_copied = False
@@ -34,11 +36,15 @@ def attach(dialog, connection, service, authorized, copy, handoff, display, endp
 
     def sync_remote_buttons():
         waiting = (share and share.state == "waiting" and not share.stop.is_set()
-                   and time.monotonic() < share.deadline and endpoint()
+                   and endpoint()
                    and service() == "Running" and connection.get("enabled")
                    and connection.get("account") == share.account)
         for b in (remote, codex):
             b.state(["!disabled" if waiting else "disabled"])
+        if waiting and not codex.winfo_manager():
+            codex.pack(side="left", before=end, padx=(0,5))
+        elif not waiting:
+            codex.pack_forget()
         editable = waiting or not share or share.state == "ended"
         picker.configure(state="readonly" if editable and len(choices)>1 else "disabled")
 
@@ -57,40 +63,46 @@ def attach(dialog, connection, service, authorized, copy, handoff, display, endp
         if previous_endpoint != endpoint():
             auto_copied, copied_until = False, 0
         if len(choices) > 1:
-            picker.pack(side="left", before=actions, padx=(0,5))
+            single.pack_forget()
+            picker.pack(side="left")
         else:
             picker.pack_forget()
-        sync_remote_buttons()
-        install.configure(text="检查 / Verify" if ready else "准备 Cua / Set up")
+            single.configure(text=picker.get() if connection else "")
+            single.pack(side="left")
+        install.configure(text=tr("检查 Cua", "Verify Cua") + f" {rt.VERSION}" if ready else tr("准备 Cua", "Set up Cua"))
         supported = rt.supported()
         available = supported and cs.desktop_open()
         online = connection.get("enabled") and service()=="Running" and choices
+        if active or (connection.get("enabled") and service()=="Running"):
+            bar.grid()
+        else:
+            bar.grid_remove()
         if active:
             direct.pack_forget()
-            codex.pack(side="left", padx=(0,5))
             end.pack(side="left", padx=(0,5))
         else:
             codex.pack_forget()
             end.pack_forget()
             direct.pack(side="left", padx=(0,5))
-        for button, enabled in ((install, not active and rt.supported()), (offline, not active and rt.supported()),
+        sync_remote_buttons()
+        for button, enabled in ((install, not active and supported), (offline, not active and supported),
                                 (remove, not active and os.path.lexists(rt.executable(root).parent)),
                                 (local, ready and not active), (select, available and not active and online),
                                 (direct, available and not active and online), (end, active)):
             button.state(["!disabled" if enabled else "disabled"])
         if active:
             return
-        status.set(f"Cua {rt.VERSION} · 已就绪 / Ready" if ready else
-                   "首次使用自动准备 / On demand" if rt.supported() else "系统不支持 / Unsupported")
+        status.set(tr("已就绪", "Ready") if ready else
+                   tr("首次使用自动安装", "Installs on first use") if supported else tr("系统不支持", "Unsupported"))
         if not supported:
-            hint.set("需要 Windows 10 / Server 2016 或更高版本（x64 / ARM64）")
+            hint.set(tr("需要 Windows 10 / Server 2016 或更高版本（x64 / ARM64）", "Requires Windows 10 / Server 2016 or later (x64 / ARM64)."))
         elif not available:
-            hint.set("需要可用且已解锁的桌面 / Interactive desktop required")
+            hint.set(tr("请先解锁目标机桌面，再点刷新。", "Unlock the target desktop and refresh."))
         elif not online:
-            hint.set("请启用账号并检查 SSH 地址和服务 / Check SSH access")
+            hint.set(tr("请检查 SSH 地址和端口。", "Check the SSH address and port."))
         else:
-            hint.set(f"授权 {connection.get('account')} 在 10 分钟内查看和操作一个已打开的普通应用，无需再次确认。\n"
-                     "Allow control of one open app for 10 minutes without another prompt.")
+            hint.set(tr("先打开应用。通过 SSH 控制一个普通应用，不限时，可重连。用完点「停止控制」。",
+                        "Open the app first. Control one app over SSH and reconnect without a time limit. Click Stop control when finished."))
 
     def operate(action, apps=None):
         nonlocal busy
@@ -109,7 +121,7 @@ def attach(dialog, connection, service, authorized, copy, handoff, display, endp
         busy = True
         for button in buttons:
             button.state(["disabled"])
-        status.set("处理中 / Working…")
+        status.set(tr("正在准备…", "Preparing…"))
         reports = queue.Queue()
 
         def run():
@@ -156,13 +168,13 @@ def attach(dialog, connection, service, authorized, copy, handoff, display, endp
             share.close()
 
     def prompt(current, req):
-        win = tk.Toplevel(dialog)
+        win = ManagedDialog(dialog)
         win.title("确认应用访问 / Approve app access")
         win.transient(dialog)
         win.resizable(False, False)
         body = ttk.Frame(win, padding=14)
         body.pack()
-        remaining = tk.StringVar(master=win)
+        remaining = win.variable()
         ttk.Label(body, textvariable=remaining).pack(anchor="w")
         label = "".join(ch for ch in req.label if ch.isprintable())
         ttk.Label(body, text=label, padding=(0,10), wraplength=480).pack(anchor="w")
@@ -193,7 +205,7 @@ def attach(dialog, connection, service, authorized, copy, handoff, display, endp
         win.lift()
 
         def tick():
-            seconds = min(req.deadline, current.deadline)-time.monotonic()
+            seconds = req.deadline - time.monotonic()
             if (current is not share or current.stop.is_set() or req.done.is_set() or seconds <= 0
                     or not req.process.is_running()):
                 decide(None)
@@ -210,8 +222,7 @@ def attach(dialog, connection, service, authorized, copy, handoff, display, endp
         if phase == "ended":
             update()
             display()
-            status.set("已到期，请重新启用 / Expired" if time.monotonic() >= current.deadline
-                       else "桌面操作已结束 / Session ended")
+            status.set(tr("桌面操作已结束", "Session ended"))
             if current.error:
                 messagebox.showerror(title,current.error,parent=dialog)
             return
@@ -223,36 +234,46 @@ def attach(dialog, connection, service, authorized, copy, handoff, display, endp
         snapshot = (phase, process, current.control)
         if snapshot != previous and phase in ("waiting", "connected"):
             display()
-            if phase == "waiting" and current.preapproved is True:
+            if phase == "waiting" and current.preapproved is True and not current.has_connected:
                 auto_copied = remote_config(True, automatic=True)
-        state = {"starting":"准备中 / Starting","waiting":"待接入 / Waiting","connected":"已连接 / Connected"}
+        state = {"starting":tr("准备中", "Starting"),"waiting":tr("待接入", "Waiting"),"connected":tr("已连接", "Connected")}
         if process is None:
-            mode = "等待确认 / Approval" if req else (
-                "本次已授权" if current.preapproved is True else
-                "按应用授权 / Per app" if current.can_control else "仅查看 / View only")
+            mode = tr("等待确认", "Approval") if req else (
+                tr("本次已授权", "Authorized") if current.preapproved is True else
+                tr("按应用授权", "Per app") if current.can_control else tr("仅查看", "View only"))
         else:
-            mode = ("可操作" if current.control else "只读") + f" · PID {process.pid}"
-        status.set(f"{state[phase]} · {mode} · {max(0,int(current.deadline-time.monotonic()))}s")
-        if snapshot != previous or time.monotonic() >= copied_until:
+            mode = tr("可操作", "Control") if current.control else tr("只读", "View only")
+        if phase == "waiting" and current.has_connected:
+            state["waiting"] = tr("待重连", "Reconnect")
+        status.set(f"{state[phase]} · {mode}" if phase != "starting" else state[phase])
+        if time.monotonic() >= copied_until or (snapshot != previous and (phase != "waiting" or current.has_connected)):
             if phase == "waiting":
                 if not endpoint():
-                    hint.set("请核对 SSH 地址和端口 / Check SSH endpoint")
+                    hint.set(tr("请核对 SSH 地址和端口", "Check SSH endpoint"))
+                elif current.has_connected:
+                    hint.set(tr("可在开发机重新运行原命令，或点「停止控制」结束授权。",
+                                "Run the same command on the controller or click Stop control."))
                 elif current.preapproved is True:
-                    hint.set("在开发机 PowerShell 运行本次命令。保持本窗口打开。/ Run on controller, keep this window open."
-                             if auto_copied else "请点「复制 Codex 命令」，在开发机终端运行。")
+                    hint.set(tr("在开发机 PowerShell 运行本次命令，保持本窗口打开。",
+                                "Run the command in PowerShell on your controller and keep this window open.")
+                             if auto_copied else tr("请复制 Codex 命令，在开发机 PowerShell 运行。", "Copy the command and run it on your controller."))
                 else:
-                    hint.set("复制命令后在本机确认应用 / Approve per app" if current.can_control else
-                             "需普通权限才能操作 / View only")
+                    hint.set(tr("复制命令后在本机确认应用。", "Approve the requested app here.") if current.can_control else
+                             tr("仅能查看应用。", "View only."))
             elif process is None and phase == "connected":
-                hint.set("在本机确认应用 / Approve here" if req else "等待 AI 查找应用 / Finding app")
+                hint.set(tr("请在本机确认应用。", "Approve the app here.") if req else
+                         tr("等待 AI 查找应用。", "Waiting for the AI to find the app."))
             elif process is not None:
-                hint.set("授权一个应用 / One app only")
+                hint.set(tr("客户端断开后可重连此应用。点「停止控制」结束授权，SSH/SFTP 继续运行。",
+                            "Reconnect to this app after disconnecting. Stop control ends the grant and leaves SSH running.")
+                         if current.preapproved else tr("关闭窗口仅结束桌面控制，SSH/SFTP 继续运行。",
+                                                       "Closing this window stops desktop control only."))
             else:
-                hint.set("准备中 / Starting")
+                hint.set(tr("准备中", "Starting"))
         dialog.after(250,lambda:monitor(current,snapshot))
 
     def enable(*, direct_control=False, apps=None):
-        nonlocal share, auto_copied
+        nonlocal share, auto_copied, copied_until
         if busy or (share and share.state != "ended"):
             return
         account = connection.get("account")
@@ -270,6 +291,7 @@ def attach(dialog, connection, service, authorized, copy, handoff, display, endp
             if not cs.psutil:
                 raise ValueError("缺少 psutil / Install psutil")
             auto_copied = False
+            copied_until = 0
             share = cs.Share(account, authorized, apps=apps)
             share.start()
         except Exception as exc:
@@ -290,39 +312,42 @@ def attach(dialog, connection, service, authorized, copy, handoff, display, endp
                 hint.set("剪贴板正忙，请重试 / Clipboard busy")
                 return False
             copied_until = time.monotonic() + 3
-            if as_command:
-                auto_copied = True
-            hint.set("命令已复制，在开发机终端粘贴并回车 / Paste on controller" if as_command else "已复制远程 MCP / Copied")
+            auto_copied = as_command
+            hint.set(tr("命令已复制。在开发机 PowerShell 粘贴并回车，保持本窗口打开。",
+                        "Command copied. Paste in PowerShell on your controller and keep this window open.")
+                     if as_command else tr("已复制远程 MCP 配置。", "Remote MCP configuration copied."))
             return True
         elif not automatic:
-            messagebox.showinfo(title,"请先启用桌面操作并确认 SSH 地址，已连接的会话不能重复使用。\n"
-                                "Enable desktop and check the SSH endpoint first. A connection is single-use.",parent=dialog)
+            messagebox.showinfo(title, tr("请确认已启用桌面控制并选好 SSH 地址，同时只允许一个客户端接入。",
+                                          "Enable desktop control and check the SSH endpoint. Only one client can connect at a time."),
+                                parent=dialog)
 
     def button(row, text, command):
         b=ttk.Button(row,text=text,command=command)
         b.pack(side="left",padx=(0,5))
         return b
-    ttk.Label(sharing,text="Cua · 桌面 / Desktop").pack(side="left",padx=(0,6))
-    select = button(setup,"启用桌面操作（逐次确认）/ Ask first",enable)
+    ttk.Label(sharing,text=tr("Cua 桌面", "Cua desktop"),width=12).pack(side="left")
+    select = button(setup,tr("启用桌面操作（逐次确认）", "Ask per app"),enable)
     install = button(setup,"",lambda:operate("install"))
-    offline = button(setup,"离线 ZIP / ZIP",lambda:operate("zip"))
-    local = button(setup,"本机配置 / Local MCP",lambda:operate("copy"))
-    remove = button(setup,"卸载 Cua / Remove",lambda:operate("remove"))
-    remote = button(setup,"复制远程 MCP / Copy SSH MCP",remote_config)
+    offline = button(setup,tr("离线 ZIP", "Offline ZIP"),lambda:operate("zip"))
+    local = button(setup,tr("本机配置", "Local MCP"),lambda:operate("copy"))
+    remove = button(setup,tr("卸载 Cua", "Remove Cua"),lambda:operate("remove"))
+    remote = button(setup,tr("复制远程 MCP", "Copy SSH MCP"),remote_config)
     actions = ttk.Frame(sharing)
     actions.pack(side="left")
-    picker = ttk.Combobox(sharing, width=21, state="disabled")
+    single = ttk.Label(endpoint_row)
+    picker = ttk.Combobox(endpoint_row, width=22, state="disabled")
     def selected(_):
         nonlocal auto_copied, copied_until
         auto_copied, copied_until = False, 0
         display()
     picker.bind("<<ComboboxSelected>>", selected)
-    direct = button(actions,"允许本次控制并复制 Codex 命令 / Allow & copy",lambda:enable(direct_control=True))
-    codex = button(actions,"复制 Codex 命令 / CLI",lambda:remote_config(True))
-    end = button(actions,"停止 / Stop",end_share)
+    direct = button(actions,tr("允许本次控制并复制 Codex 命令", "Allow & copy Codex command"),lambda:enable(direct_control=True))
+    codex = button(actions,tr("复制 Codex 命令", "Copy Codex command"),lambda:remote_config(True))
+    end = button(actions,tr("停止控制", "Stop control"),end_share)
     buttons = (install,offline,local,select,direct,remote,codex,end,remove)
     ttk.Label(sharing,textvariable=status).pack(side="left")
-    ttk.Label(bar,textvariable=hint,wraplength=680).pack(anchor="w", pady=(3,0))
+    ttk.Label(bar,textvariable=hint,wraplength=530).pack(anchor="w", pady=(4,0))
     dialog.bind("<Destroy>",lambda event:end_share() if event.widget==dialog else None,add="+")
     update()
     return update, end_share, lambda: share, endpoint

@@ -14,7 +14,6 @@ import socket
 import subprocess
 import tempfile
 import threading
-import time
 import tkinter as tk
 import webbrowser
 from tkinter import filedialog, messagebox, simpledialog, ttk
@@ -24,6 +23,7 @@ import browser_runtime
 import desktop_mcp
 import cua_session
 import cua_ui
+from managed_dialog import ManagedDialog
 
 
 def _desktop_mcp_root():
@@ -216,7 +216,7 @@ def _configure(request, *, elevate=True, timeout=None):
         return {"error": prefix + f"{reason} ({number})."}
 
 
-def import_ssh_key(account, public_key):
+def import_ssh_key(account, public_key, *, expected_sid=None):
     if not isinstance(account, str) or not re.fullmatch(r"[a-z][a-z0-9-]{0,19}", account):
         raise ValueError("Provide the current WBSM remote account.")
     if not isinstance(public_key, str) or not 1 <= len(public_key) <= 16384 or not re.fullmatch(
@@ -226,7 +226,10 @@ def import_ssh_key(account, public_key):
         raise ValueError("Provide one OpenSSH public key line.")
     if not ctypes.windll.shell32.IsUserAnAdmin():
         raise PermissionError("This WBSM process has no Windows authorization to import SSH keys.")
-    result = _configure({"action": "key", "account": account, "publicKey": public_key}, elevate=False)
+    request = {"action": "key", "account": account, "publicKey": public_key}
+    if expected_sid is not None:
+        request["expectedSid"] = expected_sid
+    result = _configure(request, elevate=False)
     if error := result.get("error"):
         raise OSError(error)
     return {"account": result["account"], "importedKeyFingerprint": result["importedKeyFingerprint"]}
@@ -439,7 +442,7 @@ def _ssh_endpoints(connection, tailscale=None):
 
 
 def _connection_handoff(connection, detected_public_ip=None, *, tailscale=None, service_status="Unknown", task_api=None,
-                        app_share=None, desktop_endpoint=None):
+                        app_share=None, desktop_endpoint=None, management=None):
     addresses = _connection_addresses(connection)
     endpoints = _ssh_endpoints(connection, tailscale)
     # Use the same selection for the SSH copy button, AI handoff and Cua.
@@ -461,13 +464,11 @@ def _connection_handoff(connection, detected_public_ip=None, *, tailscale=None, 
         try:
             if app_share.valid() and endpoints:
                 phase = app_share.state
-                remaining = min(cua_session.LIMIT, int(app_share.deadline - time.monotonic()))
-                if remaining > 0 and phase in ("waiting", "connected") and not app_share.stop.is_set():
+                if phase in ("waiting", "connected") and not app_share.stop.is_set():
                     process = app_share.process
                     desktop.update(remote=phase, processId=process.pid if process else None,
                                    permission=("interact" if app_share.control else "view") if process else "discover",
-                                   expiresInSeconds=remaining, singleUse=True,
-                                   expiresAtUtc=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time()+remaining)))
+                                   singleUse=app_share.preapproved is not True)
                     if process is None:
                         desktop.update(appDiscovery=True, requiresLocalApproval=app_share.preapproved is not True,
                                        controlAllowed=bool(app_share.can_control))
@@ -489,8 +490,19 @@ def _connection_handoff(connection, detected_public_ip=None, *, tailscale=None, 
         if detected_ip and detected_ip.is_global and not detected_ip.is_multicast else {}
     )
     mode, forwarding, hint = _forward_handoff(connection)
+    access_help = (
+        "\n\n本实例已授权远程管理。使用 wbsm-operations 包的 remote_cli.py 和已验证的 SSH 别名。"
+        "首次可从本接入 JSON 登记别名并核对主机指纹，已登记时先 --verify。"
+        "管理密钥只从控制端 WBSM_MANAGEMENT_KEY 或该别名专用的环境变量读取，不要在聊天中索取。"
+        "先 --manage status 核对主机、账号、可用操作和范围，仅按用户要求使用对应操作。"
+        "API 未运行时可经 SSH 调用 api.start 并用 api.verify 验证。浏览器未就绪时使用 browser.install。"
+        "中转仅限 allowedTargets，目录仅限 allowedDirectories。重启或断线后用操作编号查回执，勿重复提交。"
+        "已授权桌面断线时可用 desktop.info 查看可重连状态。管理密钥本身不授予桌面权限。"
+        if management else ""
+    )
     return {
         **forwarding,
+        **({"remoteManagement": management} if management else {}),
         "accessStatus": {
             "route": "tailscale" if tailscale else "configured-addresses",
             "openSshService": service_status,
@@ -535,13 +547,14 @@ def _connection_handoff(connection, detected_public_ip=None, *, tailscale=None, 
             "失败时报告试过的入口、失败阶段和操作者下一步要做什么。区分 TCP 连通、主机指纹、SSH 登录、SFTP 和文件权限。"
             "文件操作权限不足时，报告具体路径和所需权限，请操作者在 WBSM 授权。"
             "\n\naccessStatus 中的 OpenSSH 是目标机服务状态，SSH 登录和 SFTP 仍需从控制端验证。"
-            + hint +
+            + hint + access_help +
             "\n\n仅在用户明确要求登记、启动或查询 WBSM 任务时使用 taskApi。若已启用且有权限，先用 get_capabilities 核对环境，SSH 账号权限需另验。用 list_task_runs 查找历史，再按编号查询，避免重复启动。"
             "如果状态是 process-running，请通过 SSH 在目标机请求 targetLocalBaseUrl 的 /health 验证服务，"
             "再根据 API 文档操作。目标机的 127.0.0.1 不能在开发机直接访问。"
             "启用鉴权时使用操作者提供的 API Key，报告中省略密钥。"
             "如果 API 停止、状态未知或健康检查失败，可以先在授权目录保存并试跑脚本。"
-            "请说明任务仍未登记，并提示操作者在主界面点「启动 API / MCP」或手工「添加」。"
+            + ("如有管理权限，优先远程恢复 API。未恢复前请说明任务仍未登记。" if management else
+               "请说明任务仍未登记，并提示操作者在主界面点「启动 API / MCP」或手工「添加」。") +
             "登记后核对任务 ID 和执行状态。只有明确要求定时时才配置调度。"
             + "\n\n桌面应用使用 WBSM 内置 Cua。网页巡检优先用 Playwright。" + cua_session.instructions(desktop)
             + (
@@ -638,23 +651,34 @@ def _pick_grant_directories(parent):
     return selected
 
 
-def show_remote_access(parent, get_public_ip=lambda: None, *, get_task_api=None):
-    dialog = tk.Toplevel(parent)
-    dialog.title("远程运维 / Remote Access")
+def show_remote_access(parent, get_public_ip=lambda: None, *, get_task_api=None, tr=lambda zh, en: zh):
+    existing = getattr(parent, "_wbsm_remote_window", None)
+    if existing is not None and existing.winfo_exists():
+        existing.deiconify()
+        existing.lift()
+        return
+    dialog = ManagedDialog(parent)
+    parent._wbsm_remote_window = dialog
+    manager = getattr(parent, "wbsm_management", None)
+    dialog.title(tr("远程运维", "Remote Access"))
     dialog.transient(parent)
     dialog.columnconfigure(0, weight=1)
-    output = tk.Text(dialog, height=11, width=74, wrap="word", state="disabled")
-    output.grid(row=10, column=0, sticky="nsew", padx=8, pady=8)
-    dialog.rowconfigure(10, weight=1)
+    notice = dialog.variable()
+    notice_label = ttk.Label(dialog, textvariable=notice, wraplength=570, justify="left")
+    notice_label.grid(row=4, column=0, sticky="w", padx=12, pady=(4, 6))
+    output = tk.Text(dialog, height=5, width=63, wrap="word", state="disabled")
+    output.grid(row=5, column=0, sticky="nsew", padx=12, pady=4)
+    output.grid_remove()
+    dialog.rowconfigure(9, weight=1)
     results = queue.Queue()
     connection = {}
     directory_drafts = {}
     current_password = None
-    start_with_app = tk.BooleanVar(master=dialog, value=bool(starts_with_wbsm()))
+    start_with_app = dialog.variable(tk.BooleanVar, bool(starts_with_wbsm()))
     saved_startup = start_with_app.get()
     current_service_status = "Unknown"
-    service_status = tk.StringVar(master=dialog, value="正在查看服务 / Checking service")
-    browser_status = tk.StringVar(master=dialog, value="未安装或未验收 / Not ready")
+    service_status = dialog.variable(value=tr("正在检查 SSH…", "Checking SSH…"))
+    browser_status = dialog.variable()
     browser_busy = False
     browser_results = queue.Queue()
 
@@ -665,19 +689,24 @@ def show_remote_access(parent, get_public_ip=lambda: None, *, get_task_api=None)
         stopped = browser["status"] == "stopped"
         if not browser_busy:
             if ready:
-                source = "系统 / System" if browser["browserSource"] == "system" else "下载 / Download"
-                browser_status.set(f"已就绪 / Ready · Playwright {browser['playwrightVersion']} · {source}")
+                source = tr("系统浏览器", "System browser") if browser["browserSource"] == "system" else tr("内置浏览器", "Managed browser")
+                browser_status.set(tr("已就绪", "Ready") + f" · Playwright {browser['playwrightVersion']} · {source}")
             else:
-                browser_status.set("已停止 / Stopped" if stopped else "未安装或未验收 / Not ready")
-        browser_button.configure(text="修复或更新 / Repair or Update" if ready or stopped else
-                                 "启用浏览器自动化 / Enable Browser Automation")
+                browser_status.set(tr("已停止", "Stopped") if stopped else "")
         if ready or stopped:
-            browser_toggle_button.pack(side="left", before=browser_label, padx=(0, 8))
+            browser_button.pack_forget()
+            repair_browser.pack(side="left", before=browser_zip_button, padx=(0, 6))
+            if ready:
+                browser_toggle_button.pack(in_=browser_options, side="left", before=browser_remove_button, padx=(0, 6))
+            else:
+                browser_toggle_button.pack(in_=browser_bar, side="left", before=browser_label, padx=(0, 8))
         else:
+            repair_browser.pack_forget()
             browser_toggle_button.pack_forget()
-        browser_button.state(["!disabled"] if account and not browser_busy else ["disabled"])
-        browser_zip_button.state(["!disabled"] if account and not browser_busy else ["disabled"])
-        browser_toggle_button.configure(text="继续接入 / Resume" if stopped else "停止新截图 / Stop New Captures")
+            browser_button.pack(side="left", before=browser_label, padx=(0, 8))
+        for button in (browser_button, repair_browser, browser_zip_button):
+            button.state(["!disabled"] if account and current_service_status == "Running" and not browser_busy else ["disabled"])
+        browser_toggle_button.configure(text=tr("继续接入", "Resume") if stopped else tr("停止新截图", "Stop new captures"))
         browser_toggle_button.state(["!disabled"] if (ready or stopped) and not browser_busy else ["disabled"])
         browser_remove_button.state(["!disabled"] if not browser_busy and
                                     any(_browser_root().glob("runtime-*")) else ["disabled"])
@@ -692,8 +721,9 @@ def show_remote_access(parent, get_public_ip=lambda: None, *, get_task_api=None)
                 if result:
                     show_result(result)
                     messagebox.showerror(dialog.title(), result, parent=dialog)
-                elif connection.get("account"):
-                    show_result(connection_summary(connection))
+                else:
+                    output.grid_remove()
+                    refresh_preview()
                 return
             browser_status.set(result)
         dialog.after(150, poll_browser)
@@ -735,9 +765,8 @@ def show_remote_access(parent, get_public_ip=lambda: None, *, get_task_api=None)
             )
         show_result("\n".join(detection))
         browser_busy = True
-        browser_button.state(["disabled"])
-        browser_zip_button.state(["disabled"])
-        browser_status.set("正在准备 / Preparing…")
+        refresh_browser()
+        browser_status.set(tr("正在准备…", "Preparing…"))
 
         def run():
             try:
@@ -801,7 +830,7 @@ def show_remote_access(parent, get_public_ip=lambda: None, *, get_task_api=None)
         except OSError as error:
             messagebox.showerror(dialog.title(), str(error), parent=dialog)
         refresh_browser()
-        show_result(connection_summary(connection))
+        refresh_preview()
 
     def uninstall_legacy_mcp():
         if not messagebox.askyesno(
@@ -836,29 +865,66 @@ def show_remote_access(parent, get_public_ip=lambda: None, *, get_task_api=None)
                 return
             mcp_bar.destroy()
             if connection:
-                show_result(connection_summary(connection))
+                refresh_preview()
 
         threading.Thread(target=run, daemon=True).start()
         dialog.after(150, poll_remove)
 
-    port_status = tk.StringVar(master=dialog, value="SSH/SFTP: —")
+    account_label = dialog.variable()
 
     def display_service_status(status):
         nonlocal current_service_status
         current_service_status = status
         labels = {
-            "Running": "运行中 / Running",
-            "Stopped": "已停止 / Stopped",
-            "Paused": "已暂停 / Paused",
-            "Missing": "未安装 / Not installed",
+            "Running": tr("运行中", "Running"),
+            "Stopped": tr("已停止", "Stopped"),
+            "Paused": tr("已暂停", "Paused"),
+            "Missing": tr("未安装", "Not installed"),
         }
-        service_status.set("OpenSSH: " + labels.get(status, status or "状态未知 / Unknown"))
+        service_status.set("SSH/SFTP · " + labels.get(status, tr("检查中", "Checking")))
         for button, allowed in (
             (start_service, status == "Stopped"),
             (stop_service, status in ("Running", "Paused")),
             (restart_service, status in ("Running", "Paused")),
         ):
             button.state(["!disabled"] if allowed else ["disabled"])
+
+    def access_overview():
+        configured = bool(connection.get("enabled"))
+        if manager:
+            refresh_management()
+        state = current_service_status
+        if not configured:
+            enable.pack(side="left", padx=(0, 8))
+            access_bar.grid_remove()
+            browser_bar.grid_remove()
+            notice.set(tr("点击「启用 SSH」，自动准备 SSH/SFTP 和运维账号。",
+                          "Enable SSH to set up SSH/SFTP and an access account."))
+        else:
+            enable.pack_forget()
+            access_bar.grid()
+            if state == "Running":
+                browser_bar.grid()
+            else:
+                browser_bar.grid_remove()
+            if state == "Stopped":
+                notice.set(tr("点击「启动服务」恢复 SSH/SFTP，账号和授权保持不变。",
+                              "Select Start to resume SSH/SFTP with your existing account and permissions."))
+            elif state == "Missing":
+                enable.pack(side="left", padx=(0, 8))
+                notice.set(tr("未检测到 OpenSSH，请重新启用 SSH。", "OpenSSH is missing. Enable SSH again."))
+            elif state == "Running":
+                notice.set(tr("复制接入信息给 AI，即可通过 SSH/SFTP 运行命令、传文件。",
+                              "Copy the connection details for your AI to run commands and transfer files."))
+            else:
+                notice.set(tr("请刷新服务状态，或在「更多设置」中检查 SSH。",
+                              "Refresh the status or check SSH in More settings."))
+        if state == "Stopped":
+            start_service.pack(in_=buttons if configured else service_bar, side="left", padx=(0, 8))
+        else:
+            start_service.pack_forget()
+        account_label.set(connection.get("account", ""))
+        refresh_preview()
 
     def copy_text(value):
         if value:
@@ -868,6 +934,7 @@ def show_remote_access(parent, get_public_ip=lambda: None, *, get_task_api=None)
     def copy_current_password():
         if current_password:
             copy_text(current_password)
+            notice.set(tr("密码已复制，请妥善保管。", "Password copied. Keep it private."))
             return
         messagebox.showinfo(
             dialog.title(),
@@ -886,10 +953,11 @@ def show_remote_access(parent, get_public_ip=lambda: None, *, get_task_api=None)
             task_api=get_task_api() if get_task_api is not None else None,
             app_share=get_share(),
             desktop_endpoint=get_desktop_endpoint(),
+            management=manager.handoff(info["account"]) if manager else None,
         )
 
     def copy_connection():
-        if current_handoff(connection) is None:
+        if use_tailscale.get() and tailscale.get("status") != "ready":
             messagebox.showwarning(dialog.title(), "请先刷新 Tailscale，或明确选择原有地址。", parent=dialog)
             return
         start("key-list-for-copy", account=connection["account"])
@@ -906,7 +974,14 @@ def show_remote_access(parent, get_public_ip=lambda: None, *, get_task_api=None)
             ]
         if current_password:
             handoff["password"] = current_password
-        copy_text(json.dumps(handoff, ensure_ascii=False, indent=2))
+        try:
+            copy_text(json.dumps(handoff, ensure_ascii=False, indent=2))
+        except tk.TclError:
+            notice.set(tr("剪贴板正忙，请重新复制。", "Clipboard busy. Copy again."))
+            return
+        notice.set(tr("已复制（含密码），请只粘贴到可信会话。", "Copied with password. Paste only into a trusted session.")
+                   if current_password else tr("已复制，粘贴给 Codex 或 Claude Code 即可。",
+                                              "Copied. Paste into Codex or Claude Code."))
 
     def copy_ssh_command():
         handoff = current_handoff(connection)
@@ -919,19 +994,25 @@ def show_remote_access(parent, get_public_ip=lambda: None, *, get_task_api=None)
         copy_text(handoff["sshCommands"][0])
 
     def show_result(message):
+        output.grid()
         output.configure(state="normal")
         output.delete("1.0", "end")
         output.insert("1.0", message)
         output.configure(state="disabled")
 
-    def connection_summary(info):
-        handoff = current_handoff(info)
-        if handoff is None:
-            return "已选择 Tailscale，地址暂不可用。请刷新，或取消选择以使用原有地址。"
-        prompt = handoff["aiInstructions"]
-        return f"给 Codex / Claude Code 的提示词\n{prompt}\n\n" + json.dumps(
-            handoff, ensure_ascii=False, indent=2,
-        )
+    def refresh_preview():
+        # Build the full AI handoff only for explicit copying or an open preview.
+        if not details.grid_info() or not connection:
+            preview_box.pack_forget()
+            return
+        handoff = current_handoff(connection)
+        text = (json.dumps(handoff, ensure_ascii=False, indent=2) if handoff else
+                tr("所选 Tailscale 地址暂不可用，请刷新。", "Refresh the Tailscale connection."))
+        preview_box.pack(fill="both", expand=True, pady=(6, 0))
+        preview.configure(state="normal")
+        preview.delete("1.0", "end")
+        preview.insert("1.0", text)
+        preview.configure(state="disabled")
 
     pending_public_key = None
 
@@ -940,33 +1021,46 @@ def show_remote_access(parent, get_public_ip=lambda: None, *, get_task_api=None)
         if results.empty():
             dialog.after(150, poll)
             return
-        action, result, status = results.get_nowait()
+        action, result, status, latest = results.get_nowait()
+        if manager and not result.get("error") and action in ("disable", "uninstall-ssh", "rename"):
+            try:
+                manager.disable()
+            except OSError as exc:
+                messagebox.showerror(dialog.title(), str(exc), parent=dialog)
         display_service_status(status)
+        if not browser_busy:
+            output.grid_remove()
         if action == "status":
             if not result.get("enabled") or connection.get("account") != result.get("account"):
                 current_password = None
             connection.clear()
             if result.get("enabled") is True:
                 connection.update(result)
-                show_result(connection_summary(result))
-            elif result.get("enabled") is False:
-                current_password = None
-                show_result("远程账号已禁用 / Remote account disabled.")
-            else:
-                show_result("尚无保存的接入信息，请点击启用 / No saved connection information. Click Enable.")
+            if result.get("error"):
+                show_result(result["error"])
         elif action in ("ssh-audit", "sftp-audit"):
             if result.get("error"):
                 messagebox.showerror(dialog.title(), result["error"], parent=dialog)
             else:
                 dialog.after_idle(lambda: show_ssh_audit(result))
         elif action == "key-list-for-copy":
-            latest = _load_connection_info()
-            if not latest.get("enabled") or latest.get("account") != connection.get("account"):
+            access_overview()
+            if latest is None:
+                notice.set(tr("读取接入信息失败，请刷新后重试。", "Could not read the connection. Refresh and try again."))
+            elif not latest.get("enabled") or latest.get("account") != connection.get("account"):
                 current_password = None
-                messagebox.showwarning(dialog.title(),"账号已变化，请刷新 / Account changed. Refresh.",parent=dialog)
-            elif result.get("error"):
+                connection.clear()
+                if latest.get("enabled") is True:
+                    connection.update(latest)
+                access_overview()
+                notice.set(tr("账号已变化，已刷新。请核对后重新复制。", "Account changed. Check the refreshed account before copying again."))
+            else:
+                connection.clear()
                 connection.update(latest)
-                if messagebox.askyesno(
+                refresh_cua()
+                if not result.get("error"):
+                    copy_connection_result(result.get("keys") or [])
+                elif messagebox.askyesno(
                     dialog.title(),
                     "无法读取授权公钥。是否继续复制基础接入信息？\n"
                     "Could not read authorized keys. Copy the connection details anyway?\n\n"
@@ -974,12 +1068,7 @@ def show_remote_access(parent, get_public_ip=lambda: None, *, get_task_api=None)
                     parent=dialog,
                 ):
                     copy_connection_result(None)
-            else:
-                connection.update(latest)
-                copy_connection_result(result.get("keys") or [])
         elif action in ("key-list", "key-revoke", "key-revoke-all"):
-            if action in ("key-revoke", "key-revoke-all") and not result.get("error"):
-                show_result(connection_summary(connection))
             if result.get("error"):
                 dialog.after_idle(lambda: manage_public_keys(error=result["error"]))
             else:
@@ -1008,7 +1097,6 @@ def show_remote_access(parent, get_public_ip=lambda: None, *, get_task_api=None)
                     "or choose a specific subfolder in WBSM.",
                     parent=dialog,
                 )
-            show_result(connection_summary(connection))
         elif action.startswith("service-"):
             if action == "service-startup":
                 if "startWithApp" in result:
@@ -1018,7 +1106,6 @@ def show_remote_access(parent, get_public_ip=lambda: None, *, get_task_api=None)
                 messagebox.showerror(dialog.title(), result["error"], parent=dialog)
         elif action == "key" and result.get("error"):
             draft, pending_public_key = pending_public_key, None
-            show_result(connection_summary(connection))
             dialog.after_idle(lambda: select_public_key(draft, result["error"]))
         elif action != "status":
             if action=="key":
@@ -1042,10 +1129,8 @@ def show_remote_access(parent, get_public_ip=lambda: None, *, get_task_api=None)
                     "重启 Windows 后完成移除 / Restart Windows to complete removal."
                     if result.get("restartRequired") else "已移除完成 / Removal complete."
                 )
-            elif result.get("enabled") is True:
-                details = connection_summary(result)
             else:
-                details = json.dumps(result, ensure_ascii=False, indent=2)
+                details = result.get("error", "")
             if grant_results:
                 labels = {
                     "granted": "已授权 / Granted",
@@ -1059,19 +1144,17 @@ def show_remote_access(parent, get_public_ip=lambda: None, *, get_task_api=None)
                         details += f" · {entry['error']}"
             if action == "key" and result.get("importedKeyFingerprint"):
                 details += f"\n\n已导入公钥 / Imported key: {result['importedKeyFingerprint']}"
-            if password:
-                details += f"\n\n新密码 / New password: {password}"
-            show_result(details)
+            if details:
+                show_result(details.strip())
         ports = _connection_ports(connection) if connection else []
-        port_status.set("SSH/SFTP: " + (", ".join(map(str, ports)) if ports else "22 (default)" if status == "Missing" else "—"))
         change_port.state(["!disabled"] if status == "Running" and len(ports) == 1 else ["disabled"])
         policy = connection.get("forwarding") or {}
         active = policy.get("mode") in ("approved","api","custom")
         forward_enabled.set(active)
-        label = "待核对" if policy.get("mode")=="unknown" else ""
+        label = tr("待核对", "Unverified") if policy.get("mode")=="unknown" else ""
         if policy.get("source")=="saved":
             label += "*"
-        forward_button.configure(text=f"启用 SSH 转发 / Enable forwarding {label}".rstrip())
+        forward_button.configure(text=(tr("启用 SSH 转发", "Enable SSH forwarding") + " " + label).rstrip())
         forward_button.state(["!disabled"] if status=="Running" and connection else ["disabled"])
         target_button.state(["!disabled"] if status=="Running" and connection else ["disabled"])
         if action=="forwarding" and "Target denied by global" in result.get("error",""):
@@ -1081,11 +1164,9 @@ def show_remote_access(parent, get_public_ip=lambda: None, *, get_task_api=None)
         copy_button.state(["!disabled"] if connection else ["disabled"])
         copy_ssh.state(["!disabled"] if ports else ["disabled"])
         copy_account.state(["!disabled"] if connection.get("account") else ["disabled"])
-        copy_password.state(["!disabled"])
         enable.state(["!disabled"])
-        disable.state(["!disabled"])
-        change_account.state(["!disabled"])
-        change_password.state(["!disabled"])
+        for control in (disable, change_account, change_password, copy_password):
+            control.state(["!disabled"] if connection else ["disabled"])
         import_key.state(["!disabled"] if connection else ["disabled"])
         grant_directory.state(["!disabled"] if connection else ["disabled"])
         refresh_service.state(["!disabled"])
@@ -1094,6 +1175,15 @@ def show_remote_access(parent, get_public_ip=lambda: None, *, get_task_api=None)
         startup.state(["!disabled"])
         refresh_browser()
         refresh_cua()
+        if action != "key-list-for-copy":
+            access_overview()
+        else:
+            refresh_preview()
+        if action == "status" and result.get("enabled") is False:
+            notice.set(tr("远程账号已禁用。点击「启用 SSH」恢复接入。", "Account disabled. Select Enable SSH to reconnect."))
+        if action in ("enable", "password") and current_password and not result.get("error"):
+            notice.set(tr("已设置密码。「复制 AI 接入信息」包含密码，请仅发给可信 AI。单独复制请打开「更多设置」。",
+                          "Password set. Copy AI Connection includes it. Share only with trusted clients. Copy Password is under More."))
         dialog.protocol("WM_DELETE_WINDOW", dialog.destroy)
 
     def start(action, **options):
@@ -1106,24 +1196,34 @@ def show_remote_access(parent, get_public_ip=lambda: None, *, get_task_api=None)
             enable, disable, change_account, change_password, import_key,
             copy_button, copy_account, copy_password, copy_ssh, startup,
             start_service, stop_service, restart_service, refresh_service, ssh_audit_button,
-            uninstall_ssh, change_port, forward_button, target_button, grant_directory, browser_button, browser_zip_button, browser_remove_button,
+            uninstall_ssh, change_port, forward_button, target_button, grant_directory, browser_button, repair_browser, browser_zip_button, browser_remove_button,
             browser_toggle_button,
         ):
             control.state(["disabled"])
         dialog.protocol("WM_DELETE_WINDOW", lambda: None)
         if action == "status" or action.startswith("service-"):
-            service_status.set("OpenSSH: 正在处理 / Working")
+            service_status.set(tr("正在检查 SSH…", "Checking SSH…"))
+        elif action == "key-list-for-copy":
+            notice.set(tr("正在读取公钥并复制接入信息…", "Reading public keys and copying…"))
         elif action not in ("key-list", "key-list-for-copy", "key-revoke", "key-revoke-all", "list-directories", "remove-external-drive-rule"):
-            show_result("等待管理员授权 / Waiting for administrator approval.")
+            notice.set(tr("正在处理，如有权限提示请确认。", "Working. Confirm the Windows prompt if shown."))
 
         def run():
+            latest = None
             try:
                 result = _load_connection_info() if action == "status" else _configure(request)
-            except (OSError, ValueError) as exc:
+                if action == "key-list-for-copy":
+                    # Updating the endpoint can involve DNS and reading sshd_config.
+                    latest = _load_connection_info()
+                status = result.get("serviceStatus") or _service_status()
+            except (OSError, ValueError, subprocess.SubprocessError) as exc:
                 result = {"error": str(exc)}
-            results.put((
-                action, result, result.get("serviceStatus") or _service_status(),
-            ))
+                status = "Unknown"
+            except Exception as exc:
+                # A failed worker must still release the disabled controls and the window.
+                result = {"error": f"[OpenSSH/{action}] {type(exc).__name__}"}
+                status = "Unknown"
+            results.put((action, result, status, latest))
 
         threading.Thread(target=run, daemon=True).start()
         dialog.after(150, poll)
@@ -1283,7 +1383,7 @@ def show_remote_access(parent, get_public_ip=lambda: None, *, get_task_api=None)
         table.bind("<<TreeviewSelect>>", update_directory_actions)
 
     def choose_directory_grant(return_to_list):
-        editor = tk.Toplevel(dialog)
+        editor = ManagedDialog(dialog)
         editor.title("新增授权 / Add Directory Grants")
         editor.transient(dialog)
         editor.grab_set()
@@ -1294,7 +1394,7 @@ def show_remote_access(parent, get_public_ip=lambda: None, *, get_task_api=None)
         draft_paths, draft_mode = directory_drafts.get(account, ([], "read"))
         for path in draft_paths:
             paths.insert("end", path)
-        permission = tk.StringVar(master=editor, value=draft_mode)
+        permission = editor.variable(value=draft_mode)
 
         def cancel_edit():
             directory_drafts[account] = (list(paths.get(0, "end")), permission.get())
@@ -1362,7 +1462,7 @@ def show_remote_access(parent, get_public_ip=lambda: None, *, get_task_api=None)
             messagebox.showerror(dialog.title(),str(exc),parent=dialog)
             return
         targets = list(original)
-        window = tk.Toplevel(dialog)
+        window = ManagedDialog(dialog)
         window.title("SSH 转发授权 / Forwarding targets")
         window.transient(dialog)
         window.grab_set()
@@ -1382,14 +1482,14 @@ def show_remote_access(parent, get_public_ip=lambda: None, *, get_task_api=None)
         view.pack(fill="both",expand=True)
         form = ttk.Frame(box)
         form.pack(fill="x")
-        host = tk.StringVar(window)
-        port = tk.StringVar(window,"22")
+        host = window.variable()
+        port = window.variable(value="22")
         ttk.Label(form,text="主机 / Host").pack(side="left",padx=(0,4))
         field = ttk.Entry(form,textvariable=host,width=31)
         field.pack(side="left",fill="x",expand=True)
         ttk.Label(form,text="端口 / Port").pack(side="left",padx=(5,0))
         ttk.Entry(form,textvariable=port,width=9).pack(side="left",padx=4)
-        status = tk.StringVar(window)
+        status = window.variable()
         ttk.Label(box,textvariable=status,wraplength=480).pack(anchor="w",pady=5)
         actions = ttk.Frame(box)
         actions.pack(fill="x")
@@ -1680,8 +1780,14 @@ def show_remote_access(parent, get_public_ip=lambda: None, *, get_task_api=None)
         entry.focus_set()
 
     buttons = ttk.Frame(dialog)
-    buttons.grid(row=0, column=0, sticky="ew", padx=8, pady=(8, 0))
-    details = ttk.LabelFrame(dialog, text="更多设置 / More settings", padding=5)
+    buttons.grid(row=0, column=0, sticky="ew", padx=12, pady=(12, 4))
+    ttk.Label(buttons, textvariable=service_status).pack(side="left", padx=(0, 10))
+    ttk.Label(buttons, textvariable=account_label).pack(side="left")
+    endpoint_row = ttk.Frame(buttons)
+    endpoint_row.pack(side="left", padx=(6, 8))
+    details = ttk.LabelFrame(dialog, text=tr("更多设置", "More settings"), padding=6)
+    service_bar = ttk.Frame(details)
+    service_bar.pack(anchor="w", pady=(0, 3))
     credentials = ttk.Frame(details)
     credentials.pack(anchor="w")
     ssh_options = ttk.Frame(details)
@@ -1689,43 +1795,45 @@ def show_remote_access(parent, get_public_ip=lambda: None, *, get_task_api=None)
     def toggle_details():
         if details.grid_info():
             details.grid_remove()
-            more.configure(text="更多设置 ▾ / More")
+            more.configure(text=tr("更多设置 ▾", "More ▾"))
         else:
-            details.grid(row=9, column=0, sticky="ew", padx=8, pady=4)
-            more.configure(text="收起设置 ▴ / Less")
-    more = ttk.Button(buttons, text="更多设置 ▾ / More", command=toggle_details)
-    more.pack(side="right", padx=4)
-    enable = ttk.Button(buttons, text="启用 SSH / Enable SSH", command=lambda: start("enable"))
-    disable = ttk.Button(credentials, text="禁用账号 / Disable Account", command=lambda: start("disable"))
-    enable.pack(side="left", padx=4)
+            details.grid(row=9, column=0, sticky="nsew", padx=10, pady=(4, 10))
+            more.configure(text=tr("收起设置 ▴", "Less ▴"))
+            if not tailscale:
+                refresh_tailscale()
+        refresh_preview()
+    more = ttk.Button(buttons, text=tr("更多设置 ▾", "More ▾"), command=toggle_details)
+    more.pack(side="right")
+    enable = ttk.Button(buttons, text=tr("启用 SSH", "Enable SSH"), command=lambda: start("enable"))
+    disable = ttk.Button(credentials, text=tr("禁用账号", "Disable Account"), command=lambda: start("disable"))
     change_account = ttk.Button(
-        credentials, text="修改账号 / Account",
+        credentials, text=tr("修改账号", "Account"),
         command=lambda: edit_credential("rename", "修改账号 / Change account", "name"),
     )
     change_account.pack(side="left", padx=4)
     change_password = ttk.Button(
-        credentials, text="修改密码 / Password",
+        credentials, text=tr("修改密码", "Password"),
         command=lambda: edit_credential("password", "修改密码 / Change password", "password"),
     )
     change_password.pack(side="left", padx=4)
     disable.pack(side="left", padx=4)
     access_bar = ttk.Frame(dialog)
     access_bar.grid(row=3, column=0, sticky="ew", padx=8, pady=(6, 0))
+    access_bar.grid_remove()
     tailscale_bar = ttk.Frame(details)
     tailscale_bar.pack(anchor="w")
     tailscale = {}
     tailscale_results = queue.Queue()
-    use_tailscale = tk.BooleanVar(master=dialog, value=False)
-    tailscale_status = tk.StringVar(master=dialog)
+    use_tailscale = dialog.variable(tk.BooleanVar, False)
+    tailscale_status = dialog.variable()
 
     def refresh_selected_address():
         refresh_cua()
-        if connection:
-            show_result(connection_summary(connection))
+        refresh_preview()
 
     def refresh_tailscale():
         tailscale["status"] = "checking"
-        tailscale_status.set("正在检测 / Checking…")
+        tailscale_status.set(tr("正在检测…", "Checking…"))
         refresh_tail_button.state(["disabled"])
         refresh_selected_address()
 
@@ -1737,12 +1845,12 @@ def show_remote_access(parent, get_public_ip=lambda: None, *, get_task_api=None)
             state = tailscale["status"]
             if state == "ready":
                 endpoint = tailscale.get("name") or tailscale["address"]
-                label = f"{endpoint} · Tailscale 已加入，SSH/SFTP 待控制端验证 / Joined, verify SSH/SFTP from client"
+                label = endpoint + tr(" · 已加入，请在控制端验证连接", " · Joined. Verify on controller.")
             else:
                 label = {
-                    "missing": "未安装 / Not installed",
-                    "disconnected": "请在客户端登录或检查设备审批 / Sign in or check device approval",
-                    "unavailable": "无法检测地址 / Address unavailable",
+                    "missing": tr("未安装", "Not installed"),
+                    "disconnected": tr("请登录或检查设备审批", "Sign in or check device approval"),
+                    "unavailable": tr("无法检测地址", "Address unavailable"),
                 }[state]
             tailscale_status.set(label)
             refresh_tail_button.state(["!disabled"])
@@ -1751,128 +1859,143 @@ def show_remote_access(parent, get_public_ip=lambda: None, *, get_task_api=None)
         threading.Thread(target=lambda: tailscale_results.put(_detect_tailscale()), daemon=True).start()
         dialog.after(120, finish)
 
-    ttk.Checkbutton(tailscale_bar, text="使用 Tailscale / Use Tailscale",
+    ttk.Checkbutton(tailscale_bar, text=tr("使用 Tailscale", "Use Tailscale"),
                     variable=use_tailscale, command=refresh_selected_address).pack(side="left", padx=4)
-    refresh_tail_button = ttk.Button(tailscale_bar, text="刷新 / Refresh", command=refresh_tailscale)
+    refresh_tail_button = ttk.Button(tailscale_bar, text=tr("刷新", "Refresh"), command=refresh_tailscale)
     refresh_tail_button.pack(side="left", padx=4)
-    ttk.Button(tailscale_bar, text="安装与登录 / Setup",
+    ttk.Button(tailscale_bar, text=tr("安装与登录", "Setup"),
                command=lambda: webbrowser.open("https://tailscale.com/docs/install/windows")).pack(side="left")
-    ttk.Label(tailscale_bar, textvariable=tailscale_status).pack(side="left", padx=6)
+    ttk.Label(tailscale_bar, textvariable=tailscale_status, wraplength=265).pack(side="left", padx=6)
     copy_bar = ttk.Frame(access_bar)
     copy_bar.pack(anchor="w")
     copy_account = ttk.Button(
-        credentials, text="复制账号 / Copy Account", command=lambda: copy_text(connection.get("account")),
+        credentials, text=tr("复制账号", "Copy Account"), command=lambda: copy_text(connection.get("account")),
     )
     copy_password = ttk.Button(
-        credentials, text="复制密码 / Copy Password", command=copy_current_password,
+        credentials, text=tr("复制密码", "Copy Password"), command=copy_current_password,
     )
-    copy_ssh = ttk.Button(credentials, text="复制 SSH 命令 / Copy SSH", command=copy_ssh_command)
-    copy_button = ttk.Button(copy_bar, text="复制 AI 接入信息 / Copy AI Connection", command=copy_connection)
+    copy_ssh = ttk.Button(credentials, text=tr("复制 SSH 命令", "Copy SSH"), command=copy_ssh_command)
+    copy_button = ttk.Button(copy_bar, text=tr("复制 AI 接入信息", "Copy AI Connection"), command=copy_connection)
     for button in (copy_account, copy_password, copy_ssh, copy_button):
         button.state(["disabled"])
         button.pack(side="left", padx=4)
     import_key = ttk.Button(
-        copy_bar, text="管理公钥 / Manage Keys",
+        copy_bar, text=tr("管理公钥", "Manage Keys"),
         command=manage_public_keys,
     )
     import_key.state(["disabled"])
     import_key.pack(side="left", padx=4)
     startup = ttk.Checkbutton(
-        buttons, text="随 WBSM 启动 / Start with WBSM",
+        service_bar, text=tr("随 WBSM 启动", "Start with WBSM"),
         variable=start_with_app, command=change_startup,
     )
     startup.pack(side="left", padx=6)
 
-    service_bar = ttk.Frame(dialog)
-    service_bar.grid(row=2, column=0, sticky="ew", padx=8, pady=(6, 0))
-    ttk.Label(service_bar, textvariable=service_status).pack(side="left", padx=(0, 8))
     package_bar = ttk.Frame(details)
     package_bar.pack(anchor="w", pady=3)
     bundled = _bundled_installer()
     installer = bundled.name if bundled else ""
     match = re.search(r"-v([\d.]+)\.msi$", installer, re.IGNORECASE)
-    package_version = match[1] if match else installer or "未内置 / Not bundled"
-    ttk.Label(package_bar, text=f"OpenSSH 内置离线包 / Bundled package: {package_version}").pack(side="left")
+    package_version = match[1] if match else installer or tr("未内置", "Not bundled")
+    ttk.Label(package_bar, text=tr("OpenSSH 离线包", "Bundled OpenSSH") + f" · {package_version}").pack(side="left")
     ttk.Button(
-        package_bar, text="加速下载 / Faster Download",
+        package_bar, text=tr("加速下载", "Faster Download"),
         command=lambda: webbrowser.open("https://github.com/shellsec/gh-release-fetch"),
     ).pack(side="left", padx=6)
 
     ttk.Button(
-        package_bar, text="官方下载 / Official Downloads",
+        package_bar, text=tr("官方下载", "Official Downloads"),
         command=lambda: webbrowser.open("https://github.com/PowerShell/Win32-OpenSSH/releases"),
     ).pack(side="left")
 
-    start_service = ttk.Button(service_bar, text="启动服务 / Start", command=lambda: control_service("service-start"))
-    stop_service = ttk.Button(service_bar, text="停止服务 / Stop", command=lambda: control_service("service-stop"))
-    restart_service = ttk.Button(ssh_options, text="重启服务 / Restart", command=lambda: control_service("service-restart"))
-    refresh_service = ttk.Button(service_bar, text="刷新 / Refresh", command=lambda: start("status"))
-    ssh_audit_button = ttk.Button(ssh_options, text="SSH/SFTP 日志 / Logs", command=lambda: start("ssh-audit"))
-    ttk.Label(service_bar, textvariable=port_status).pack(side="left", padx=(0, 4))
-    change_port = ttk.Button(ssh_options, text="修改端口 / Change Port", command=edit_port)
+    start_service = ttk.Button(dialog, text=tr("启动服务", "Start SSH"), command=lambda: control_service("service-start"))
+    stop_service = ttk.Button(service_bar, text=tr("停止服务", "Stop SSH"), command=lambda: control_service("service-stop"))
+    restart_service = ttk.Button(service_bar, text=tr("重启服务", "Restart SSH"), command=lambda: control_service("service-restart"))
+    refresh_service = ttk.Button(buttons, text=tr("刷新", "Refresh"), width=8, command=lambda: start("status"))
+    refresh_service.pack(side="right", padx=5)
+    ssh_audit_button = ttk.Button(service_bar, text=tr("SSH/SFTP 日志", "SSH/SFTP logs"), command=lambda: start("ssh-audit"))
+    change_port = ttk.Button(ssh_options, text=tr("修改端口", "Change Port"), command=edit_port)
     change_port.state(["disabled"])
     change_port.pack(side="left", padx=(0, 4))
-    forward_enabled = tk.BooleanVar(dialog,False)
-    forward_button = ttk.Checkbutton(ssh_options, text="启用 SSH 转发 / Enable forwarding",
+    forward_enabled = dialog.variable(tk.BooleanVar, False)
+    forward_button = ttk.Checkbutton(ssh_options, text=tr("启用 SSH 转发", "Enable forwarding"),
                                      variable=forward_enabled,command=edit_forwarding)
     forward_button.pack(side="left", padx=(0,4))
     forward_button.state(["disabled"])
-    target_button = ttk.Button(ssh_options,text="管理授权 / Targets",command=manage_targets)
+    target_button = ttk.Button(ssh_options, text=tr("管理授权目标", "Forwarding targets"), command=manage_targets)
     target_button.pack(side="left",padx=(0,4))
     target_button.state(["disabled"])
-    for button in (start_service, stop_service, restart_service, refresh_service, ssh_audit_button):
+    for button in (stop_service, restart_service, ssh_audit_button):
         button.pack(side="left", padx=4)
-    help_text = ttk.Label(
-        dialog,
-        text="关闭此窗口会结束桌面控制，SSH/SFTP 继续运行。 / Closing ends desktop control only.",
-        wraplength=720,
-        justify="left",
-    )
-    help_text.grid(row=4, column=0, sticky="w", padx=8, pady=(8, 0))
     cleanup_bar = ttk.Frame(details)
     cleanup_bar.pack(anchor="w", pady=3)
     grant_directory = ttk.Button(
-        copy_bar, text="授权目录 / Directory Access",
+        copy_bar, text=tr("授权目录", "Directory Access"),
         command=lambda: start("list-directories", account=connection["account"]),
     )
     grant_directory.state(["disabled"])
     grant_directory.pack(side="left", padx=4)
+    def refresh_management():
+        label = tr("远程管理", "Management")
+        if manager.active():
+            label += tr(" · 开", " · On")
+        elif manager.settings or manager.fault:
+            label += tr(" · 待检查", " · Check")
+        management_button.configure(text=label)
+
+    def open_management():
+        from management_ui import show
+        if manager and connection:
+            show(manager, dialog, connection["account"], tr, access_overview)
+
+    if manager:
+        management_button = ttk.Button(copy_bar, command=open_management)
+        management_button.pack(side="left", padx=4)
     uninstall_ssh = ttk.Button(
-        cleanup_bar, text="一键移除远程运维 / Remove Remote Access", command=confirm_removal,
+        cleanup_bar, text=tr("一键移除远程运维", "Remove Remote Access"), command=confirm_removal,
     )
     uninstall_ssh.pack(side="left", padx=4)
     ttk.Button(
-        cleanup_bar, text="复制生产审批约定 / Copy Production Approval",
+        cleanup_bar, text=tr("复制生产审批约定", "Copy Production Approval"),
         command=lambda: copy_text(PRODUCTION_APPROVAL_INSTRUCTIONS),
     ).pack(side="left", padx=4)
     browser_bar = ttk.Frame(dialog)
-    browser_bar.grid(row=7, column=0, sticky="w", padx=8, pady=(0, 6))
+    browser_bar.grid(row=7, column=0, sticky="ew", padx=12, pady=(3, 5))
+    browser_bar.grid_remove()
+    ttk.Label(browser_bar, text=tr("浏览器", "Browser"),width=12).pack(side="left")
     browser_options = ttk.Frame(details)
     browser_options.pack(anchor="w")
     browser_button = ttk.Button(
-        browser_bar, text="安装浏览器环境 / Install Browser Environment", command=install_browser,
+        browser_bar, text=tr("启用浏览器自动化", "Enable browser automation"), command=install_browser,
     )
     browser_button.pack(side="left", padx=(0, 8))
+    repair_browser = ttk.Button(browser_options, text=tr("修复或更新浏览器", "Repair or update browser"), command=install_browser)
     browser_zip_button = ttk.Button(
-        browser_options, text="浏览器离线安装 / Browser ZIP", command=install_browser_zip,
+        browser_options, text=tr("浏览器离线安装", "Browser ZIP"), command=install_browser_zip,
     )
     browser_zip_button.pack(side="left", padx=(0, 8))
-    browser_toggle_button = ttk.Button(browser_bar, command=toggle_browser)
+    browser_toggle_button = ttk.Button(dialog, command=toggle_browser)
     browser_remove_button = ttk.Button(
-        browser_options, text="卸载浏览器环境 / Uninstall Browser", command=uninstall_browser,
+        browser_options, text=tr("卸载浏览器环境", "Uninstall Browser"), command=uninstall_browser,
     )
     browser_remove_button.pack(side="left", padx=(0, 8))
     if desktop_mcp.has_installation(_desktop_mcp_root()):
         mcp_bar = ttk.Frame(details)
         mcp_bar.pack(anchor="w", pady=3)
         uninstall_mcp_button = ttk.Button(
-            mcp_bar, text="卸载 Windows-MCP / Uninstall Windows-MCP", command=uninstall_legacy_mcp,
+            mcp_bar, text=tr("卸载 Windows-MCP", "Uninstall Windows-MCP"), command=uninstall_legacy_mcp,
         )
         uninstall_mcp_button.pack(side="left", padx=(0, 8))
-        mcp_status = ttk.Label(mcp_bar, text="旧版组件 / Legacy component")
+        mcp_status = ttk.Label(mcp_bar, text=tr("旧版组件", "Legacy component"))
         mcp_status.pack(side="left")
-    browser_label = ttk.Label(browser_bar, textvariable=browser_status)
+    browser_label = ttk.Label(browser_bar, textvariable=browser_status, wraplength=380)
     browser_label.pack(side="left")
+    preview_box = ttk.LabelFrame(details, text=tr("接入信息预览（不含密码）", "Connection preview (no password)"))
+    preview = tk.Text(preview_box, height=7, width=65, wrap="word", state="disabled")
+    scroll = ttk.Scrollbar(preview_box, command=preview.yview)
+    preview.configure(yscrollcommand=scroll.set)
+    scroll.pack(side="right",fill="y")
+    preview.pack(side="left",fill="both",expand=True)
     def can_share(account):
         saved = _load_connection_info(identity_only=True)
         return (bool(account) and saved.get("enabled") is True and saved.get("account")==account
@@ -1887,7 +2010,26 @@ def show_remote_access(parent, get_public_ip=lambda: None, *, get_task_api=None)
     refresh_cua, stop_cua, get_share, get_desktop_endpoint = cua_ui.attach(
         dialog, connection, lambda:current_service_status, can_share, copy_text,
         lambda:current_handoff(connection) if connection else None,
-        lambda:show_result(connection_summary(connection)) if connection else None,
-        desktop_endpoints, extras=details)
+        refresh_preview, desktop_endpoints, extras=details, endpoint_row=endpoint_row, tr=tr)
+    if manager:
+        manager.share = get_share
+        last_management = None
+
+        def observe_management():
+            nonlocal last_management
+            service = manager.service
+            event = (service, service.last_event, service.active) if service else None
+            if event != last_management and refresh_service.instate(["!disabled"]) and not browser_busy:
+                last_management = event
+                if service and not service.active and service.last_event:
+                    start("status")
+            refresh_management()
+            dialog.after(1200, observe_management)
+
+        def detach_management(event):
+            if event.widget is dialog and manager.share is get_share:
+                manager.share = lambda: None
+
+        dialog.bind("<Destroy>", detach_management, add="+")
+        observe_management()
     start("status")
-    refresh_tailscale()

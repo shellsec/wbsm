@@ -1,0 +1,168 @@
+"""Authenticated, instance-bound maintenance RPC for WBSM. Stdlib only.
+
+SSH carries one signed record on stdin. The remote bridge has no credentials,
+does not accept commands and can only address the local WBSM management pipe.
+The same client is used locally by the bundled API worker.
+"""
+import base64
+import hashlib
+import hmac
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import subprocess
+import time
+
+
+KEY = re.compile(r"wbsm-m1-([a-f0-9]{20})-([A-Za-z0-9_-]{43})")
+IDENT = re.compile(r"[a-f0-9]{32}")
+ACTION = re.compile(r"[a-z][a-z.]{1,39}")
+MAX_REQUEST = 24576
+MAX_RESPONSE = 60000
+CLOCK_SKEW = 120
+PIPE_PREFIX = "wbsm-maintenance-"
+
+
+def instance_id(root):
+    normalized = os.path.normcase(os.path.realpath(root))
+    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:20]
+
+
+def key_instance(key):
+    match = KEY.fullmatch(key) if isinstance(key, str) else None
+    if not match:
+        raise ValueError("Expected a WBSM management key, not an API key or SSH password.")
+    return match[1]
+
+
+def sign(key, purpose, data):
+    payload = base64.b64encode(json.dumps(data, ensure_ascii=False, separators=(",", ":"),
+                                           allow_nan=False).encode())
+    tag = hmac.digest(key.encode("ascii"), purpose + payload, "sha256").hex().encode()
+    return tag + b"." + payload
+
+
+def verify(key, purpose, record):
+    tag, separator, payload = record.partition(b".")
+    expected = hmac.digest(key.encode("ascii"), purpose + payload, "sha256").hex().encode()
+    if not separator or not hmac.compare_digest(expected, tag):
+        raise PermissionError("Management key rejected or the response could not be verified.")
+    value = json.loads(base64.b64decode(payload, validate=True))
+    if not isinstance(value, dict):
+        raise ValueError("Invalid management message.")
+    return value
+
+
+# No script, path, credentials or user input is interpolated into the bridge.
+BRIDGE = r"""
+$line=[Console]::ReadLine()
+if ($line -cnotmatch '^([a-f0-9]{20}) ([a-f0-9]{64}\.[A-Za-z0-9+/=]+)$') { exit 32 }
+$name='wbsm-maintenance-'+$Matches[1]
+$body=$Matches[2]
+$pipe=New-Object IO.Pipes.NamedPipeClientStream -ArgumentList '.', $name, ([IO.Pipes.PipeDirection]::InOut), ([IO.Pipes.PipeOptions]::None), ([Security.Principal.TokenImpersonationLevel]::Anonymous)
+try {
+    $pipe.Connect(3000)
+    $bytes=[Text.Encoding]::ASCII.GetBytes($body+[char]10)
+    $pipe.Write($bytes,0,$bytes.Length)
+    $line=New-Object Text.StringBuilder
+    while ($line.Length -le 60000) {
+        $n=$pipe.ReadByte()
+        if ($n -lt 0) { exit 34 }
+        if ($n -eq 10) { [Console]::WriteLine($line.ToString()); exit 0 }
+        [void]$line.Append([char]$n)
+    }
+    exit 35
+} catch { exit 33 } finally { $pipe.Dispose() }
+"""
+
+
+def desktop_args(name):
+    if not re.fullmatch("wbsm-cua-[0-9a-f]{32}", name):
+        raise ValueError("Invalid pipe")
+    script = """
+$ErrorActionPreference='Stop'
+$p=[IO.Pipes.NamedPipeClientStream]::new('.', 'PIPE_NAME', [IO.Pipes.PipeDirection]::InOut,
+    [IO.Pipes.PipeOptions]::None,[Security.Principal.TokenImpersonationLevel]::Anonymous)
+try {
+    $p.Connect(4500)
+    $utf=[Text.UTF8Encoding]::new($false)
+    [Console]::InputEncoding=$utf
+    $dst=[IO.StreamWriter]::new([Console]::OpenStandardOutput(),$utf)
+    $read=[IO.StreamReader]::new($p,$utf)
+    $write=[IO.StreamWriter]::new($p,$utf)
+    $input | ForEach-Object {
+        $write.WriteLine([string]$_)
+        $write.Flush()
+        $reply=$read.ReadLine()
+        if ($null -eq $reply) { exit 1 }
+        if ($reply) { $dst.WriteLine($reply); $dst.Flush() }
+    }
+} finally { $p.Dispose() }
+""".replace("PIPE_NAME", name)
+    return ["powershell.exe", "-NoProfile", "-NonInteractive", "-InputFormat", "Text", "-EncodedCommand",
+            base64.b64encode(script.encode("utf-16le")).decode("ascii")]
+
+
+def local_command():
+    powershell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    return [str(powershell), "-NoProfile", "-NonInteractive", "-EncodedCommand",
+            base64.b64encode(BRIDGE.encode("utf-16-le")).decode("ascii")]
+
+
+def call(key, action, args=None, *, operation_id=None, command=None, timeout=18):
+    instance = key_instance(key)
+    if not isinstance(action, str) or not ACTION.fullmatch(action):
+        raise ValueError("Invalid management action.")
+    if args is None:
+        args = {}
+    if not isinstance(args, dict):
+        raise ValueError("Management arguments must be a JSON object.")
+    request = secrets.token_hex(16) if operation_id is None else operation_id
+    if not isinstance(request, str) or not IDENT.fullmatch(request):
+        raise ValueError("Expected a 32-character lowercase hexadecimal operation ID.")
+    nonce = secrets.token_hex(16)
+    record = sign(key, b"request:", {"id": request, "nonce": nonce, "time": int(time.time()),
+                                      "action": action, "args": args})
+    if len(record) > MAX_REQUEST:
+        raise ValueError("Request too large. Send a smaller batch.")
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("WBSM_MANAGEMENT_KEY")}
+    result = subprocess.run(command or local_command(), input=instance.encode() + b" " + record + b"\n", env=env,
+                            capture_output=True, timeout=timeout, shell=False,
+                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    if result.returncode or not result.stdout:
+        detail = {
+            33: "WBSM management is offline or this account is not enrolled. Check the instance, SSH account and WBSM status.",
+            34: "Management channel closed. Check the management key, instance or running WBSM.",
+            255: "SSH failed. Check the alias, host fingerprint, port and authorized SSH key.",
+        }.get(result.returncode, "No management response. Check SSH and the WBSM session.")
+        raise ConnectionError(detail + " Check operation " + request + " before retrying a change.")
+    reply = result.stdout.strip()
+    if reply == b"denied":
+        raise PermissionError("Management key rejected. Check the saved key for this instance.")
+    if len(reply) > MAX_RESPONSE:
+        raise ValueError("Management response too large.")
+    data = verify(key, b"response:", reply)
+    if data.pop("nonce", None) != nonce:
+        raise PermissionError("The management response belongs to another request.")
+    return data
+
+
+def local_worker(root, stdin, stdout):
+    """Consume credentials only through a private child stdin, never argv."""
+    try:
+        payload = json.loads(stdin.readline(32769))
+        key = payload["key"]
+        if key_instance(key) != instance_id(root):
+            raise PermissionError("The management key belongs to another instance.")
+        data = call(key, payload["action"], payload.get("args"), operation_id=payload.get("id"),
+                    timeout=9)
+    except PermissionError as exc:
+        data = {"error": str(exc), "status": 403}
+    except (KeyError, TypeError, ValueError, RecursionError):
+        data = {"error": "Invalid management request or key.", "status": 400}
+    except (OSError, subprocess.SubprocessError):
+        data = {"error": "Management unavailable. Check the running instance and its authorization.", "status": 503}
+    print(json.dumps(data, ensure_ascii=True), file=stdout, flush=True)
+    return 0

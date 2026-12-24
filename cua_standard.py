@@ -5,6 +5,7 @@ from ctypes import wintypes as w
 import msvcrt
 import os
 import subprocess
+import threading
 import _winapi
 
 import cua_runtime as runtime
@@ -172,15 +173,21 @@ class ProcessInfo(c.Structure):
 class Worker:
     def __init__(self, handle, stdin, stdout):
         self.handle, self.stdin, self.stdout = handle, stdin, stdout
+        self._termination_lock = threading.Lock()
+        self._terminating = False
 
     def poll(self):
         if _winapi.WaitForSingleObject(self.handle, 0) != _winapi.WAIT_TIMEOUT:
             return _winapi.GetExitCodeProcess(self.handle)
 
     def terminate(self):
-        if self.poll() is None:
+        # TerminateProcess is asynchronous. A second call during teardown can get ERROR_ACCESS_DENIED.
+        with self._termination_lock:
+            if self._terminating or self.poll() is not None:
+                return
             try:
                 _winapi.TerminateProcess(self.handle, 1)
+                self._terminating = True
             except PermissionError:
                 if self.poll() is None:
                     raise

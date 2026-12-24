@@ -1,0 +1,328 @@
+"""Local opt-in and ongoing visibility for this instance's delegated operations."""
+import ctypes
+from contextlib import closing
+import os
+import json
+import secrets
+import sqlite3
+import time
+import tkinter as tk
+from tkinter import messagebox, ttk
+
+from management_service import Enrollment, Service
+from management_actions import Operations, approved_directory, approved_targets, custom_api, approvals_required
+import cua_session
+import remote_access as ra
+from managed_dialog import ManagedDialog
+
+
+class Management:
+    def __init__(self, core, maintenance, *, data=None, api_settings=None):
+        self.core = core
+        self.maintenance = maintenance
+        self.api_settings = api_settings
+        self.store = Enrollment(core.CONFIG_PATH.parent, data)
+        self.share = lambda: None
+        self.settings = None
+        self.service = None
+        self.fault = ""
+        try:
+            self.settings = self.store.read()
+            if self.settings:
+                self._start()
+        except (OSError, ValueError, TypeError, KeyError, RuntimeError) as exc:
+            self.fault = str(exc)
+
+    def _start(self):
+        # A second window may revoke or narrow this enrollment while we are running.
+        settings = self.settings
+        operations = Operations(self.core, settings, lambda: self.share(), self.maintenance,
+                                enrollment_current=lambda: self.store.read() == settings)
+        operations.check_identity()
+        self.service = Service(self.settings, self.store.database, operations)
+        self.service.start()
+
+    def configure(self, settings, *, rotate=False):
+        if self.service and self.service.active:
+            raise RuntimeError("请等待当前操作完成。 / Wait for the active operation.")
+        saved = self.store.save(settings, rotate=rotate)
+        self.close()
+        self.settings, self.fault = saved, ""
+        try:
+            self._start()
+        except (ValueError, OSError) as exc:
+            self.fault = str(exc)
+            raise
+
+    def close(self):
+        if self.service:
+            self.service.close()
+            self.service = None
+
+    def disable(self):
+        self.close()
+        self.store.clear()
+        self.settings, self.fault = None, ""
+
+    def active(self):
+        return bool(self.service and self.service.ready.is_set() and not self.service.stopped.is_set())
+
+    def handoff(self, account):
+        if not self.active() or self.settings["account"] != account:
+            return None
+        return {"instance": self.store.instance, "transport": "SSH", "keyEnvironment": "WBSM_MANAGEMENT_KEY",
+                "enrollCommand": "python remote_cli.py <alias> --enroll -",
+                "statusCommand": "python remote_cli.py <alias> --manage status",
+                "operationsCommand": "python remote_cli.py <alias> --manage history",
+                "desktopCommand": "python remote_cli.py <alias> --desktop",
+                "mcpTool": "manage_remote_access", "keyIncluded": False}
+
+    def history(self):
+        if not self.store.database.exists():
+            return []
+        uri = self.store.database.resolve().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=.2)) as db:
+            return db.execute("SELECT started,action,state,id FROM receipts ORDER BY rowid DESC LIMIT 50").fetchall()
+
+    def prepare_api(self):
+        """Only on explicit local request, only for an idle local API with no custom key."""
+        core = self.core
+        if self.api_settings is None or self.api_settings.get("access_scope", "local") != "local":
+            raise PermissionError("请在 API 鉴权设置中单独配置。 / Use API authentication settings.")
+        if self.maintenance() or not core.HAS_PSUTIL or core.find_api_server_pids():
+            raise PermissionError("API 正在运行或暂时不可修改。 / Stop the API or finish maintenance first.")
+        current = core.read_api_server_launch_settings()
+        if current["api_key"] not in ("", "change-me-in-production", None):
+            raise PermissionError("保留已有自定义密钥。 / Existing API key preserved.")
+        config = json.loads(core.API_CONFIG_PATH.read_text("utf-8-sig")) if core.API_CONFIG_PATH.exists() else {}
+        if not isinstance(config, dict) or config.get("access_scope", "local") != "local":
+            raise PermissionError("请检查现有 API 配置。 / Check API settings.")
+        auth = {"enabled": True, "key": secrets.token_urlsafe(32), "default_key_confirmed": False}
+        if not core.save_api_config(dict(config, auth=auth)):
+            raise OSError("无法保存 API 配置。 / Cannot save API settings.")
+        self.api_settings["auth"] = auth
+
+
+def show(manager, parent, account, tr, changed):
+    saved = manager.settings or {}
+    if saved.get("account") != account:
+        saved = {}
+    top = ManagedDialog(parent)
+    top.transient(parent)
+    top.grab_set()
+    top.title(tr("远程管理", "Remote management"))
+    body = ttk.Frame(top, padding=12)
+    body.pack(fill="both", expand=True)
+    title = top.variable()
+    note = top.variable()
+    ttk.Label(body, textvariable=title, font=("", 10, "bold")).pack(anchor="w", pady=(0, 7))
+    tabs = ttk.Notebook(body)
+    tabs.pack(fill="both", expand=True)
+    basic, tunnel, directories, history = [ttk.Frame(tabs, padding=10) for _ in range(4)]
+    for pane, label in [(basic, tr("管理范围", "Scope")), (tunnel, tr("中转与端口", "Forwarding & ports")),
+                        (directories, tr("工作目录", "Folders")), (history, tr("操作记录", "History"))]:
+        tabs.add(pane, text=label)
+
+    def label(pane, zh, en):
+        ttk.Label(pane, text=tr(zh, en), wraplength=535, justify="left").pack(anchor="w", pady=(0, 7))
+
+    admin = bool(ctypes.windll.shell32.IsUserAnAdmin())
+    label(basic, "授权后，持有管理密钥的运维人员可经 SSH，或通过已鉴权的本机 API/MCP 管理本实例。关闭此窗口后仍可用，退出 WBSM 时暂停。重新打开 WBSM 后恢复。",
+          "With the management key, use SSH or the authenticated local API/MCP to manage this instance. Closing this dialog keeps access active. Exiting WBSM pauses it until you reopen WBSM.")
+    label(basic, "可查询状态和记录、管理本机 API、准备浏览器和 Cua。管理员模式还允许启停审计、查看 SSH 日志与授权、启动和重启 SSH。控制桌面仍需本机授权。",
+          "Inspect status and history, manage the local API and prepare browser and Cua components. Administrator mode also permits SSH logs, audit settings, grant lists and SSH start/restart. Desktop control needs a separate local grant.")
+    if not admin:
+        label(basic, "当前为普通权限。需要系统权限的操作不会弹出提权请求，启动管理员版 WBSM 后才可用。",
+              "Standard user session. System actions require WBSM running as administrator. No remote elevation prompts.")
+    if approvals_required(manager.core.CONFIG_PATH.parent) or manager.maintenance():
+        label(basic, "维护模式或审批策略已限制为只读。", "Maintenance mode or approval policy currently permits reads only.")
+    def prepare_api():
+        if not messagebox.askyesno(top.title(), tr(
+                "启用本机 API 鉴权并生成新的 API Key？原来使用默认密钥的调用需要更新。不会启动 API。",
+                "Enable local API authentication and replace the default key? Existing clients need the new key. This does not start the API."),
+                parent=top, default="no"):
+            return
+        try:
+            manager.prepare_api()
+            api_button.state(["disabled"])
+            note.set(tr("已保存独立 API Key，可在「设置 → API / MCP 鉴权」复制。", "API key saved. Copy it in Settings → API / MCP authentication."))
+        except (ValueError, OSError) as exc:
+            note.set(str(exc))
+
+    if not custom_api(manager.core.read_api_server_launch_settings()):
+        label(basic, "API 控制需要独立的自定义 API Key。SSH 管理不依赖 API。",
+              "API controls require a custom API key. SSH management works independently.")
+        api_button = ttk.Button(basic, text=tr("生成本机 API Key", "Generate local API key"), command=prepare_api)
+        api_button.pack(anchor="w", pady=(0, 6))
+    keys = top.variable(tk.BooleanVar, bool(saved.get("keys")))
+    updates = top.variable(tk.BooleanVar, bool(saved.get("updates")))
+    ttk.Checkbutton(basic, text=tr("允许添加和撤销 SSH 公钥（保留最后一把）", "Allow SSH key changes (keep the last key)"),
+                    variable=keys).pack(anchor="w")
+    ttk.Checkbutton(basic, text=tr("允许请求 WBSM 官方更新", "Allow official WBSM update requests"),
+                    variable=updates).pack(anchor="w")
+    label(tunnel, "允许中转的目标，每行一个主机名或 IPv4 和端口，如 linux.example.com:22。留空禁止远程调整转发。保存管理范围不会立即修改 SSH。",
+          "Enter one allowed host:port per line, e.g. linux.example.com:22. Leave empty to disallow remote forwarding changes. Saving this scope does not modify SSH.")
+    targets = tk.Text(tunnel, height=6, width=54, wrap="none")
+    targets.pack(fill="x")
+    targets.insert("1.0", "\n".join(saved.get("forwarding", [])))
+
+    def existing():
+        try:
+            values = ra._saved_targets()
+            targets.delete("1.0", "end")
+            targets.insert("1.0", "\n".join(values))
+        except (OSError, ValueError) as exc:
+            note.set(str(exc))
+
+    ttk.Button(tunnel, text=tr("填入现有中转目标", "Use saved destinations"), command=existing).pack(anchor="w", pady=3)
+    label(tunnel, "可切换的 SSH 入口端口，用逗号分隔。留空禁止远程改端口。切换前需先确认网络可达。",
+          "Allowed SSH listener ports, comma-separated. Leave empty to prevent port changes. Verify the network route first.")
+    ports = ttk.Entry(tunnel)
+    ports.pack(fill="x")
+    ports.insert(0, ", ".join(map(str, saved.get("ports", []))))
+    label(directories, "仅委托下列具体目录。保存范围不会更改现有文件权限。移出列表会阻止后续远程变更，已有授权请在「授权目录」撤销。",
+          "Delegate only these exact folders. Saving this list does not change file permissions. Removing a folder blocks future remote changes. Revoke existing access under Directory Access.")
+    grants = list(saved.get("directories", []))
+    table = ttk.Treeview(directories, columns=("path", "mode"), show="headings", height=6)
+    table.heading("path", text=tr("目录", "Folder"))
+    table.heading("mode", text=tr("最高权限", "Maximum access"))
+    table.column("path", width=350)
+    table.column("mode", width=130)
+    table.pack(fill="both", expand=True)
+    controls = ttk.Frame(directories)
+    controls.pack(fill="x", pady=5)
+
+    def draw():
+        table.delete(*table.get_children())
+        for i, item in enumerate(grants):
+            mode = tr("允许修改", "Modify") if item["permission"] == "modify" else tr("只读", "Read only")
+            table.insert("", "end", iid=str(i), values=(item["path"], mode))
+
+    def add(permission):
+        try:
+            selected = ra._pick_grant_directories(top)
+            if not selected:
+                return
+            items = [approved_directory(path, manager.core.CONFIG_PATH.parent) for path in selected]
+            new = {os.path.normcase(item["path"]): item for item in grants}
+            for item in items:
+                new[os.path.normcase(item["path"])] = dict(item, permission=permission)
+            if len(new) > 100:
+                raise ValueError("最多 100 个目录 / Up to 100 folders")
+            grants[:] = new.values()
+            draw()
+        except (ValueError, OSError) as exc:
+            note.set(str(exc))
+        finally:
+            top.grab_set()
+
+    def remove():
+        for idx in sorted(map(int, table.selection()), reverse=True):
+            grants.pop(idx)
+        draw()
+
+    draw()
+    for name, command in [(tr("添加只读目录", "Add read only"), lambda: add("read")),
+                          (tr("添加可修改目录", "Add modify"), lambda: add("modify")),
+                          (tr("移出列表", "Remove"), remove)]:
+        ttk.Button(controls, text=name, command=command).pack(side="left", padx=(0, 5))
+    events = ttk.Treeview(history, columns=("time", "action", "state", "id"), show="headings", height=8)
+    for key, heading, width in [("time", tr("时间", "Time"), 130), ("action", tr("操作", "Operation"), 140),
+                                ("state", tr("状态", "State"), 100), ("id", tr("编号", "ID"), 120)]:
+        events.heading(key, text=heading)
+        events.column(key, width=width)
+    events.pack(fill="both", expand=True)
+
+    def refresh(event=None):
+        if tabs.index("current") != 3:
+            return
+        events.delete(*events.get_children())
+        try:
+            for ts, action, state, ident in manager.history():
+                events.insert("", "end", iid=ident, values=(time.strftime("%m-%d %H:%M:%S", time.localtime(ts)),
+                                                            action, state, ident[:12]))
+        except sqlite3.Error as exc:
+            note.set(str(exc))
+
+    def copy_value(value):
+        top.clipboard_clear()
+        top.clipboard_append(value)
+
+    ttk.Button(history, text=tr("刷新", "Refresh"), command=refresh).pack(side="left")
+    ttk.Button(history, text=tr("复制操作编号", "Copy operation ID"),
+               command=lambda: events.selection() and copy_value(events.selection()[0])).pack(side="left", padx=6)
+    tabs.bind("<<NotebookTabChanged>>", refresh)
+    ttk.Label(body, textvariable=note, wraplength=535, justify="left").pack(anchor="w", pady=8)
+    bar = ttk.Frame(body)
+    bar.pack(fill="x")
+
+    def display():
+        state = (tr("已开启", "On") if manager.active() else
+                 tr("未就绪", "Not ready") if manager.settings else tr("未开启", "Off"))
+        title.set(f"{account}   ·   {state}   ·   {manager.store.instance[:10]}")
+        copy.state(["!disabled"] if manager.active() else ["disabled"])
+        off.state(["!disabled"] if manager.settings or manager.fault else ["disabled"])
+        rotate.state(["!disabled"] if manager.settings else ["disabled"])
+        save.configure(text=tr("保存范围", "Save scope") if manager.settings else tr("启用远程管理", "Enable management"))
+        problem = manager.fault or (manager.service and manager.service.fault)
+        if problem:
+            note.set(problem)
+
+    def finish():
+        if manager.service and not manager.service.ready.is_set():
+            top.after(80, finish)
+            return
+        display()
+        changed()
+
+    def apply(renew=False):
+        if renew and not messagebox.askyesno(top.title(), tr("重置后旧管理密钥将失效。继续？",
+                "Reset the management key and invalidate the old one?"), parent=top, default="no"):
+            return
+        try:
+            values = approved_targets([v.strip() for v in targets.get("1.0", "end").splitlines() if v.strip()])
+            ports_text = [p.strip() for p in ports.get().replace("，", ",").split(",") if p.strip()]
+            if len(ports_text) > 32 or any(not p.isascii() or not p.isdecimal() or not 1 <= int(p) <= 65535 for p in ports_text):
+                raise ValueError(tr("请输入不超过 32 个有效端口。", "Enter up to 32 valid ports."))
+            fresh = ra._load_connection_info(identity_only=True)
+            if fresh.get("enabled") is not True or account != fresh.get("account"):
+                raise ValueError(tr("请先启用 SSH 并刷新账号。", "Enable SSH and refresh the account."))
+            for item in grants:
+                if approved_directory(item["path"], manager.core.CONFIG_PATH.parent)["identity"] != item["identity"]:
+                    raise ValueError(tr("目录已变化，请重新选择。", "A directory changed. Select it again."))
+            manager.configure(dict(account=account, sid=cua_session.account_sid(account), keys=keys.get(),
+                                   updates=updates.get(), forwarding=values, ports=sorted(set(map(int, ports_text))),
+                                   directories=grants), rotate=renew or bool(manager.fault))
+            note.set(tr("请单独复制管理密钥，保存在控制端的 WBSM_MANAGEMENT_KEY 中。接入提示词不包含它。",
+                        "Copy the management key separately to WBSM_MANAGEMENT_KEY on the controller. It is excluded from AI handoffs."))
+            finish()
+        except (ValueError, RuntimeError, OSError) as exc:
+            note.set(str(exc))
+            display()
+
+    def copy_key():
+        if manager.active() and manager.settings["account"] == account:
+            copy_value(manager.settings["key"])
+            note.set(tr("管理密钥已复制。请存入控制端的安全环境变量，勿粘贴到聊天。", "Copied. Use a secret environment variable. Do not paste into chat."))
+
+    def disable():
+        if messagebox.askyesno(top.title(), tr("关闭远程管理并作废密钥？SSH/SFTP 保持原状。已开始的操作可能继续完成。",
+                "Disable management and revoke its key? SSH/SFTP stays unchanged. In-flight work may finish."),
+                default="no", parent=top):
+            try:
+                manager.disable()
+                note.set(tr("远程管理已关闭，旧密钥已失效。", "Management disabled and key revoked."))
+                finish()
+            except OSError as exc:
+                note.set(str(exc))
+
+    copy = ttk.Button(bar, text=tr("复制管理密钥", "Copy key"), command=copy_key)
+    rotate = ttk.Button(bar, text=tr("重置密钥", "Reset key"), command=lambda: apply(True))
+    off = ttk.Button(bar, text=tr("关闭管理", "Disable"), command=disable)
+    save = ttk.Button(bar, command=apply)
+    for btn in (copy, rotate, off):
+        btn.pack(side="left", padx=(0, 6))
+    save.pack(side="right")
+    note.set(tr("管理密钥和 SSH 登录凭据分开保管。关闭管理可作废密钥。", "Store management and SSH credentials separately. Disable management to revoke access."))
+    display()
+    return top

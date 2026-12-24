@@ -739,6 +739,9 @@ function Update-DeploymentKeys($Request) {
         $remaining = @(for ($i = 0; $i -lt $lines.Count; $i++) {
             if ($i -notin $indices) { $lines[$i] }
         })
+        if ($Request.keepOne -eq $true -and @(Get-DeploymentKeyRows $remaining).Count -eq 0) {
+            throw 'Cannot remotely remove the last SSH public key. Enroll and test a replacement first.'
+        }
         Write-DeploymentKeyLines $file ([string[]]$remaining)
         $rows = @(Get-DeploymentKeyRows $remaining)
     }
@@ -924,6 +927,14 @@ function Invoke-WbsmBrowserProbe($Request, $User) {
 
 try {
     $request = Read-WbsmJson (Get-Content -LiteralPath $RequestPath -Raw -Encoding UTF8) 'remote access request'
+    if ($request.expectedSid) {
+        $who = New-Object Security.Principal.NTAccount($env:COMPUTERNAME, [string]$request.account)
+        $currentSid = $who.Translate([Security.Principal.SecurityIdentifier]).Value
+        $active = Read-WbsmJson (Get-ItemProperty -LiteralPath $registry -Name ConnectionInfo).ConnectionInfo 'ConnectionInfo'
+        if ($currentSid -ne $request.expectedSid -or !$active.enabled -or $active.account -ne $request.account) {
+            throw 'Remote enrollment changed. Refresh the management policy.'
+        }
+    }
     if ($request.action -in 'ssh-audit', 'sftp-audit') {
         if ($request.action -eq 'sftp-audit') {
             if ($request.enabled -isnot [bool]) { throw 'An SFTP logging setting is required.' }

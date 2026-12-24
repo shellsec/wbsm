@@ -1,0 +1,359 @@
+import ctypes
+import json
+import os
+from pathlib import Path
+import secrets
+import subprocess
+import tempfile
+import threading
+import time
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+
+import main
+import management_client as wire
+import management_service as service
+import remote_cli
+import WindowsBatchScriptManager_api_server as api
+
+
+class ProtocolTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.key = "wbsm-m1-" + wire.instance_id(self.root) + "-" + secrets.token_urlsafe(32)
+        self.policy = dict(key=self.key, sid="S-1-5-1")
+        self.ops = Mock()
+        self.ops.status.return_value = {"account": "fixture"}
+        self.ops.run.return_value = {"done": True}
+        self.database = self.root / "history.sqlite3"
+        self.server = service.Service(self.policy, self.database, self.ops)
+        self.server._prepare()
+        self.addCleanup(self.server.close)
+
+    def run_request(self, action="status", args=None, **options):
+        data = {"nonce": secrets.token_hex(16), "id": secrets.token_hex(16),
+                "action": action, "args": args or {}, "time": int(time.time()), **options}
+        result = self.server.handle(wire.sign(self.key, b"request:", data))
+        reply = wire.verify(self.key, b"response:", result)
+        self.assertEqual(reply.pop("nonce"), data["nonce"])
+        return reply
+
+    def done(self):
+        deadline = time.monotonic() + 5
+        while self.server.active and time.monotonic() < deadline:
+            time.sleep(.01)
+        self.assertIsNone(self.server.active)
+
+    def test_reject_wrong_key_tampered_payload_and_reflection(self):
+        valid = wire.sign(self.key, b"request:", {"test": 1})
+        for record in (valid[:-1] + b"!", wire.sign("different", b"request:", {}),
+                       wire.sign(self.key, b"response:", {})):
+            with self.assertRaises(PermissionError):
+                self.server.handle(record)
+        self.ops.run.assert_not_called()
+
+    def test_unsupported_result_leaves_a_readable_failed_receipt(self):
+        self.ops.run.return_value = {"process": object()}
+        job = self.run_request("api.sync")
+        self.done()
+        result = self.run_request("operation", {"id": job["operationId"]})
+        self.assertEqual(result["state"], "failed")
+        self.assertIn("error", result)
+
+    def test_timestamps_and_replays_even_after_restart(self):
+        nonce = secrets.token_hex(16)
+        self.assertEqual(self.run_request(nonce=nonce)["account"], "fixture")
+        self.assertEqual(self.run_request(nonce=nonce)["status"], 409)
+        self.server = service.Service(self.policy, self.database, self.ops)
+        self.server._prepare()
+        self.assertEqual(self.run_request(nonce=nonce)["status"], 409)
+        for stamp in (False, 0, time.time(), int(time.time()) + 130):
+            self.assertEqual(self.run_request(time=stamp)["status"], 400)
+
+    def test_concurrent_requests_and_idempotency(self):
+        proceed = threading.Event()
+        self.ops.run.side_effect = lambda *args: {"done": proceed.wait(5)}
+        try:
+            job = self.run_request("api.start")
+            ident = job["operationId"]
+            self.assertEqual(job["status"], 202)
+            self.assertEqual(self.run_request("api.start", id=ident)["operationId"], ident)
+            self.assertEqual(self.run_request("api.stop", id=ident)["status"], 409)
+            self.assertEqual(self.run_request("api.start")["status"], 409)
+            self.assertEqual(self.run_request()["activeOperation"], ident)
+        finally:
+            proceed.set()
+            self.done()
+        self.assertTrue(self.run_request("operation", {"id": ident})["result"]["done"])
+        self.assertEqual(self.run_request("api.start", id=ident)["state"], "succeeded")
+        self.ops.run.assert_called_once()
+        self.assertEqual(len(self.run_request("history")["operations"]), 1)
+
+    def test_failure_and_restart_are_not_reported_as_success(self):
+        self.ops.run.side_effect = RuntimeError("API failed verification")
+        receipt = self.run_request("api.start")
+        self.done()
+        result = self.run_request("operation", {"id": receipt["operationId"]})
+        self.assertEqual(result["state"], "failed")
+        self.assertIn("verification", result["error"])
+        self.assertEqual(self.run_request("operation", {"id": secrets.token_hex(16)})["status"], 404)
+        self.server._prepare()
+        self.server.results.clear()
+        self.assertEqual(self.run_request("operation", {"id": receipt["operationId"]})["status"], 409)
+
+    def test_receipts_only_store_metadata(self):
+        sensitive = secrets.token_hex(20)
+        self.ops.run.return_value = {"data": sensitive}
+        job = self.run_request("dummy", {"arg": sensitive})
+        self.done()
+        self.assertEqual(self.run_request("operation", {"id": job["operationId"]})["result"]["data"], sensitive)
+        self.assertNotIn(sensitive.encode(), self.database.read_bytes())
+        self.assertNotIn(self.key.encode(), self.database.read_bytes())
+        self.assertNotIn(sensitive, json.dumps(self.run_request("history")))
+
+    def test_revocation_and_bad_arguments(self):
+        self.ops.validate.side_effect = PermissionError("Not in the approved scope")
+        result = self.run_request("ssh.port", {"port": 2022})
+        self.assertEqual(result["status"], 403)
+        self.assertEqual(self.run_request("history")["operations"][0]["state"], "denied")
+        self.assertEqual(self.run_request("test;injection")["status"], 400)
+        self.server.close()
+        self.assertEqual(self.run_request()["status"], 403)
+        self.ops.run.assert_not_called()
+
+    def test_request_signature_and_argv_are_secret_free(self):
+        args = {"path": "D:\\测试目录"}
+        command = ["ssh", "fixture"]
+        def invoke(argv, **kwargs):
+            self.assertEqual(command, argv)
+            self.assertNotIn(self.key.encode(), kwargs["input"])
+            self.assertNotIn("WBSM_MANAGEMENT_KEY", kwargs["env"])
+            data = wire.verify(self.key, b"request:", kwargs["input"].strip().split(b" ")[1])
+            self.assertEqual(data["args"], args)
+            return SimpleNamespace(returncode=0, stdout=wire.sign(self.key, b"response:", {"nonce": data["nonce"]}))
+        with patch.dict(os.environ, WBSM_MANAGEMENT_KEY=self.key), patch.object(subprocess, "run", side_effect=invoke):
+            self.assertEqual(wire.call(self.key, "directory.revoke", args, command=command), {})
+        with self.assertRaises(ValueError):
+            wire.call(self.key, "bad", {"x": "a" * 30000}, command=command)
+        with self.assertRaises(ValueError):
+            wire.desktop_args("name;extra")
+
+    def test_response_must_match_request(self):
+        old = wire.sign(self.key, b"response:", {"nonce": secrets.token_hex(16)})
+        with patch.object(subprocess, "run", return_value=SimpleNamespace(returncode=0, stdout=old)):
+            with self.assertRaises(PermissionError):
+                wire.call(self.key, "status", command=["ssh"])
+
+    def test_instance_binding_and_local_worker_fail_closed(self):
+        from io import StringIO
+        output = StringIO()
+        with patch.object(wire, "call") as call:
+            wire.local_worker(self.root / "different", StringIO(json.dumps({"key": self.key, "action": "status"})), output)
+            call.assert_not_called()
+        self.assertEqual(json.loads(output.getvalue())["status"], 403)
+        self.assertNotIn(self.key, output.getvalue())
+
+    def test_ssh_handoff_can_include_examples_and_unicode(self):
+        data = dict(enabled=True, host="TEST", hostKeyFingerprints=["key"], comment="说明")
+        text = 'Example {}\n{"example":true}\n\n' + json.dumps(data, ensure_ascii=False, indent=2)
+        self.assertEqual(remote_cli._read_handoff(text), data)
+        for invalid in ('{}', '[]', '{"host":"bad","enabled":true}', text + ' {}'):
+            with self.assertRaises(ValueError):
+                remote_cli._read_handoff(invalid)
+
+    def test_new_port_must_verify_before_saving_alias(self):
+        args = SimpleNamespace(target="office", data='{"port":2600,"previousPort":22}', manage="ssh.port",
+                               timeout=20, no_wait=False, request_id=secrets.token_hex(16))
+        initial = {"port": 22}
+        with patch.dict(os.environ, WBSM_MANAGEMENT_KEY_OFFICE=self.key), \
+                patch.object(remote_cli, "command_arguments"), patch.object(remote_cli, "_save") as save, \
+                patch.object(remote_cli, "_verify", side_effect=ConnectionError("SFTP verification failed")), \
+                patch.object(wire, "call", return_value={"state": "succeeded"}):
+            result = remote_cli._manage(args, initial)
+            self.assertFalse(result["aliasPortUpdated"])
+            self.assertIn("SFTP verification failed", result["error"])
+            save.assert_not_called()
+
+    def test_controller_pins_alias_and_never_forwards_credentials(self):
+        profile = dict(host="192.0.2.1", port=2222, account="wbsm-demo", pin="a"*32)
+        args = remote_cli._endpoint("demo", profile)
+        self.assertEqual(args[-2:], ["--", "wbsm-demo@192.0.2.1"])
+        self.assertIn("GlobalKnownHostsFile=none", args)
+        self.assertIn("UpdateHostKeys=no", args)
+        for bad in (dict(account="-o"), dict(host="example.com"), dict(port=True), dict(pin="../test")):
+            with self.assertRaises(ValueError):
+                remote_cli._endpoint("demo", {**profile, **bad})
+
+    def test_api_does_not_let_weak_or_scoped_keys_manage_access(self):
+        with patch.object(api, "API_KEY", "a" * 20), patch.object(api, "DISABLE_AUTH", False):
+            self.assertFalse(api.management_available())
+            marker = api._management_key.set(self.key)
+            self.addCleanup(api._management_key.reset, marker)
+            self.assertTrue(api.management_available())
+            with patch.object(api, "API_KEY", "change-me-in-production"):
+                self.assertFalse(api.management_available())
+            with patch.object(api, "DISABLE_AUTH", True):
+                self.assertFalse(api.management_available())
+            marker = api._principal.set({"role": "request", "actor": "user", "tasks": []})
+            self.addCleanup(api._principal.reset, marker)
+            self.assertFalse(api.management_available())
+            self.assertFalse(api._route_allowed(api._principal.get(), "POST", "/remote-access/operations"))
+            self.assertFalse(api._tool_allowed(api._principal.get(), "manage_remote_access"))
+
+    @unittest.skipUnless(api.HAS_FASTAPI, "Optional API package")
+    def test_approval_and_self_restart_are_not_bypassed_by_http(self):
+        marker = api._management_key.set(self.key)
+        self.addCleanup(api._management_key.reset, marker)
+        with patch.object(api, "API_KEY", "a"*24), patch.object(api, "DISABLE_AUTH", False), \
+                patch.object(api, "task_approval_required", return_value=True), patch.object(subprocess, "run") as invoke:
+            for action, status in (("ssh.forwarding", 403), ("api.restart", 409), ("api.stop", 409)):
+                with self.assertRaises(api.HTTPException) as error:
+                    api.management_request({"action": action})
+                self.assertEqual(error.exception.status_code, status)
+            invoke.assert_not_called()
+
+    def test_api_process_tree_separates_different_instances(self):
+        def process(pid, parent=None, port="8765"):
+            return SimpleNamespace(pid=pid, parent=lambda: parent, ppid=lambda: parent.pid if parent else 1,
+                                   cmdline=lambda: ["python.exe", "api.py", "--port", port])
+        launcher = process(10)
+        by_id = {10: launcher, 11: process(11, launcher), 12: process(12), 13: process(13, launcher, "9900")}
+        with patch.object(main, "HAS_PSUTIL", True), patch.object(main.psutil, "Process", side_effect=by_id.get):
+            self.assertEqual(main._api_process_roots([11, 10, 12, 13]), [10, 12, 13])
+
+
+@unittest.skipUnless(os.name == "nt", "Windows management actions")
+class ScopeTests(unittest.TestCase):
+    def setUp(self):
+        import management_actions as actions
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+        self.act = actions
+        self.policy = dict(account="wbsm-test", sid="S-1-5-7", forwarding=["localhost:22"],
+                           ports=[5000], keys=True)
+        self.core = SimpleNamespace(CONFIG_PATH=self.root / "wbsm/tasks.json")
+        self.core.CONFIG_PATH.parent.mkdir()
+        self.ops = actions.Operations(self.core, self.policy)
+        self.admin = patch.object(ctypes.windll.shell32, "IsUserAnAdmin", return_value=True)
+        self.admin.start()
+        self.addCleanup(self.admin.stop)
+        env = patch.dict(os.environ, WBSM_REQUIRE_TASK_APPROVAL="0")
+        env.start()
+        self.addCleanup(env.stop)
+
+    def test_saved_scope_is_detached_and_external_revocation_suspends_running_manager(self):
+        store = service.Enrollment(self.core.CONFIG_PATH.parent, self.root)
+        saved = store.save(self.policy)
+        self.policy["ports"].append(2222)
+        self.assertEqual(saved["ports"], [5000])
+        ops = self.act.Operations(self.core, saved, enrollment_current=lambda: store.read() == saved)
+        with patch.object(self.act.ra, "_load_connection_info", return_value=dict(enabled=True, account="wbsm-test")), \
+                patch.object(self.act.cua_session, "account_sid", return_value=self.policy["sid"]):
+            ops.check_identity()
+            store.save(self.policy, rotate=True)
+            with self.assertRaises(PermissionError):
+                ops.check_identity()
+            store.clear()
+            with self.assertRaises(PermissionError):
+                ops.check_identity()
+
+    def test_key_import_rechecks_current_sid_in_helper(self):
+        data = dict(account="wbsm-test", importedKeyFingerprint="fp")
+        with patch.object(self.act.ra, "_configure", return_value=data) as helper:
+            self.ops._ssh("ssh.key.add", {"publicKey": "ssh-ed25519 AAAA fixture"})
+        self.assertEqual(helper.call_args.args[0]["expectedSid"], self.policy["sid"])
+        self.assertIs(helper.call_args.kwargs["elevate"], False)
+
+    def test_api_sync_does_not_return_process_or_claim_deferred_success(self):
+        self.core.HAS_PSUTIL = True
+        self.core.find_api_server_pids = lambda: [212]
+        self.core.read_api_server_launch_settings = lambda: dict(port=4567, auth_enabled=True, api_key="x" * 24)
+        self.core.psutil = Mock()
+        with patch.object(self.act.runtime_checks, "update_api") as update:
+            update.return_value = dict(status="updated", process=SimpleNamespace(pid=345))
+            self.assertEqual(self.ops._api("api.sync"), {"status": "updated", "pid": 345})
+            for status in ("custom", "deferred", "unavailable"):
+                update.return_value = dict(status=status)
+                with self.assertRaisesRegex(RuntimeError, status):
+                    self.ops._api("api.sync")
+        with patch.object(self.act.runtime_checks, "check_started", return_value=False):
+            with self.assertRaisesRegex(RuntimeError, "failed verification"):
+                self.ops._api("api.start")
+
+    def test_requires_exact_account_and_sid(self):
+        with patch.object(self.act.ra, "_load_connection_info", return_value=dict(enabled=True, account="wbsm-test")), \
+                patch.object(self.act.cua_session, "account_sid", return_value="S-1-5-8"):
+            with self.assertRaises(PermissionError):
+                self.ops.check_identity()
+
+    def test_scopes_not_arbitrary_commands(self):
+        for action in ["shell", "service.stop", "enable", "desktop.open", "ssh.key.revoke.all",
+                       "api.expose", "directory.grant", "program.update"]:
+            with self.assertRaises(PermissionError):
+                self.ops.validate(action, {})
+        with self.assertRaises(ValueError):
+            self.ops.validate("api.start", {"args": ["--no-auth"]})
+        with patch.object(ctypes.windll.shell32, "IsUserAnAdmin", return_value=False):
+            self.assertFalse(self.ops.available() & self.act.REQUIRES_ADMIN)
+
+    def test_exact_forwarding_targets_and_port_binding(self):
+        self.ops.validate("ssh.forwarding", {"enabled": True})
+        self.ops.validate("ssh.forwarding", {"enabled": True, "targets": ["localhost:22"]})
+        self.ops.validate("ssh.port", {"port": 5000, "previousPort": 22})
+        for value in ["*", "0.0.0.0", "linux:22", "localhost:999", "localhost:*", "other:22"]:
+            with self.assertRaises((ValueError, PermissionError)):
+                self.ops.validate("ssh.forwarding", {"enabled": True, "targets": [value]})
+        with self.assertRaises(PermissionError):
+            self.ops.validate("ssh.port", {"port": 1234, "previousPort": 22})
+        with patch.object(self.ops, "check_identity", return_value={"ports": [2000]}), \
+                patch.object(self.ops, "_configure") as apply:
+            with self.assertRaises(ValueError):
+                self.ops.run("ssh.port", {"port": 5000, "previousPort": 22}, None)
+            apply.assert_not_called()
+
+    def test_no_downgrade_of_local_approval_policy(self):
+        path = self.core.CONFIG_PATH.parent / "api_config.json"
+        for text in ('{"require_task_approval":true}', "malformed"):
+            path.write_text(text)
+            with self.assertRaises(PermissionError):
+                self.ops.validate("browser.stop", {})
+            self.ops.validate("ssh.keys", {})
+        path.unlink()
+        self.ops.maintenance = lambda: True
+        with self.assertRaises(PermissionError):
+            self.ops.validate("api.start", {})
+
+    def test_directory_identity_and_scope(self):
+        path = self.root / "allowed"
+        path.mkdir()
+        grant = self.act.approved_directory(str(path), self.core.CONFIG_PATH.parent)
+        self.policy["directories"] = [dict(grant, permission="read")]
+        self.ops.validate("directory.grant", {"path": str(path), "permission":"read"})
+        with self.assertRaises(PermissionError):
+            self.ops.validate("directory.grant", {"path": str(path), "permission":"modify"})
+        for bad in (str(path / "child"), str(self.root), path.anchor, r"\\share\folder"):
+            with self.assertRaises(PermissionError):
+                self.ops.validate("directory.revoke", {"path": bad})
+        path.rename(self.root / "old")
+        path.mkdir()
+        with self.assertRaises(PermissionError):
+            self.ops.validate("directory.revoke", {"path": str(path)})
+
+    def test_sensitive_paths_are_not_delegated(self):
+        for path in (self.core.CONFIG_PATH.parent, self.root, os.environ["SystemRoot"], os.environ["ProgramData"]):
+            with self.assertRaises(PermissionError):
+                self.act.approved_directory(str(path), self.core.CONFIG_PATH.parent)
+
+    def test_paged_results_and_key_filtering(self):
+        rows = [dict(fingerprint=str(i), comment="key", publicKey="sensitive") for i in range(55)]
+        with patch.object(self.ops, "_configure", return_value={"keys": rows}):
+            first = self.ops.run("ssh.keys", {}, None)
+            self.assertNotIn("publicKey", json.dumps(first))
+            self.assertEqual(first["nextOffset"], 32)
+            last = self.ops.run("ssh.keys", {"offset":32}, None)
+            self.assertNotIn("nextOffset", last)
+            self.assertEqual(len(last["keys"]), 23)

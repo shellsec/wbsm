@@ -73,8 +73,13 @@ class TkSmoke(unittest.TestCase):
             app._edit_completion_rules();app._show_task_queue();app._choose_task_environment();app._preview_script_import([])
             root.update_idletasks()
             self.assertGreaterEqual(len(root.winfo_children()),5)
+            for child in list(root.winfo_children()):
+                if isinstance(child, tk.Toplevel):
+                    child.destroy()
+            self.assertEqual(set(root.tk.call('after', 'info')), {app._task_tick_id})
             app._task_closing=True
         finally:
             root.update_idletasks();root.destroy()
+        self.assertIsNone(app._task_tick_id)
 
 if __name__=='__main__':unittest.main()

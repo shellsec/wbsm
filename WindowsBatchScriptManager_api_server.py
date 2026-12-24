@@ -105,7 +105,7 @@ from pathlib import Path
 try:
     from version import __version__
 except ImportError:
-    __version__ = "1.3.79"
+    __version__ = "1.3.80"
 
 ROOT = Path(__file__).resolve().parent
 # 主程序：有 main.py 时用当前 Python 跑 CLI，避免拉起需 UAC 的 GUI exe（WinError 740）
@@ -750,6 +750,60 @@ def task_approval_required():
 
 
 _principal = ContextVar("wbsm_principal", default=None)
+_management_key = ContextVar("wbsm_management_key", default=None)
+_management_slots = threading.BoundedSemaphore(2)
+
+
+def management_available():
+    return (not DISABLE_AUTH and not _principal.get() and len(API_KEY or "") >= 16
+            and API_KEY != "change-me-in-production" and not any(c.isspace() for c in API_KEY)
+            and bool(re.fullmatch(r"wbsm-m1-[a-f0-9]{20}-[A-Za-z0-9_-]{43}", _management_key.get() or "")))
+
+
+def management_request(body):
+    """Only the instance owner with an independent management key may call this bridge."""
+    if not management_available():
+        raise HTTPException(status_code=403, detail="Use a custom primary API key and X-WBSM-Management-Key over loopback or HTTPS.")
+    if (not isinstance(body, dict) or set(body) - {"action", "args", "id"} or
+            not isinstance(body.get("action"), str) or not isinstance(body.get("args", {}), dict)):
+        raise HTTPException(status_code=400, detail="Expected action, optional args object and optional operation id.")
+    action = body["action"]
+    if action in {"api.stop", "api.restart", "api.sync"}:
+        raise HTTPException(status_code=409, detail="Use management over SSH to change the API process itself.")
+    if task_approval_required() and action not in {
+            "status", "history", "operation", "desktop.info", "desktop.verify", "api.verify", "browser.info",
+            "ssh.keys", "ssh.logs", "directories.list", "program.check"}:
+        raise HTTPException(status_code=403, detail=APPROVAL_REQUIRED_MESSAGE)
+    payload = json.dumps(dict(body, key=_management_key.get()), ensure_ascii=True).encode()
+    if len(payload) > 32768:
+        raise HTTPException(status_code=413, detail="Management request is too large.")
+    if not _management_slots.acquire(blocking=False):
+        raise HTTPException(status_code=503, detail="Management bridge busy. Retry later.")
+    try:
+        process = subprocess.run([*get_cli_cmd(), "--internal-management"], cwd=str(ROOT),
+                                 input=payload, capture_output=True, timeout=20,
+                                 env={**os.environ, "PYINSTALLER_RESET_ENVIRONMENT":"1", "PYTHONIOENCODING":"utf-8"},
+                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        result = json.loads(process.stdout)
+        if process.returncode or not isinstance(result, dict):
+            raise ValueError()
+        return result
+    except (ValueError, OSError, subprocess.SubprocessError):
+        raise HTTPException(status_code=503, detail="Management bridge unavailable. Verify the running WBSM instance.")
+    finally:
+        _management_slots.release()
+
+
+MANAGEMENT_TOOL = {
+    "name": "manage_remote_access",
+    "description": ("Read status first for available management actions and allowed paths, ports and destinations. "
+                    "Only submit changes explicitly requested by the user. Poll operation with args.id. "
+                    "Use SSH for API recovery. Never pass credentials in arguments."),
+    "inputSchema": {"type": "object", "required": ["action"], "additionalProperties": False, "properties": {
+        "action": {"type": "string", "description": "status, history, operation, or an action returned by status"},
+        "args": {"type": "object"}, "id": {"type": "string", "pattern": "^[0-9a-f]{32}$"},
+    }},
+}
 _READ_TOOLS = {"get_job", "submit_job", "get_capabilities", "list_task_runs", "get_task_run", "get_task_operation",
                "diagnose_run", "get_source_info", "list_handoffs"}
 
@@ -1091,7 +1145,7 @@ def execute_mcp_tool(name, arguments, enrollment_key=None):
     if _metrics.get() is not None:
         _metrics.get().pop("read",None)
     started = time.monotonic()
-    known = name=="import_ssh_public_key" or any(t["name"]==name for t in MCP_TOOLS)
+    known = name in {"import_ssh_public_key", "manage_remote_access"} or any(t["name"]==name for t in MCP_TOOLS)
     label = name if known else "unknown"
     try:
         result = _call_authorized_tool(name,arguments,enrollment_key)
@@ -1122,6 +1176,9 @@ def _execute_tool(name, arguments, enrollment_key=None):
     """执行 MCP 工具，返回 (text, is_error)。"""
     if not isinstance(arguments, dict):
         return 'arguments must be an object', True
+    if name == "manage_remote_access":
+        result = management_request(arguments)
+        return json.dumps(result, ensure_ascii=False), bool(result.get("error"))
     if task_approval_required() and name in APPROVAL_GATED_MCP_TOOLS:
         return json.dumps({"error": APPROVAL_REQUIRED_MESSAGE, "statusCode": 403}), True
     if name=="batch_status":
@@ -1223,6 +1280,8 @@ def handle_mcp_message(msg, enrollment_key=None):
         return _mcp_ok(id_, {})
     if method == "tools/list":
         tools = MCP_TOOLS
+        if management_available():
+            tools = [*tools, MANAGEMENT_TOOL]
         if _ssh_enrollment_enabled():
             tools = [*tools, {
                 "name": "import_ssh_public_key",
@@ -1650,6 +1709,9 @@ def create_app():
     @app.middleware("http")
     async def enforce_task_approval_policy(request: Request, call_next):
         reset = _principal.set(None)
+        secure = request.url.scheme == "https" or (
+            request.client and request.client.host in ("127.0.0.1", "::1"))
+        management = _management_key.set(request.headers.get("X-WBSM-Management-Key") if secure else None)
         metrics = _metrics.set({})
         started = time.monotonic()
         response = error = None
@@ -1668,6 +1730,7 @@ def create_app():
                 if _metrics.get().get("read"):
                     response.headers["X-WBSM-Read"] = _metrics.get()["read"]
             _metrics.reset(metrics)
+            _management_key.reset(management)
             _principal.reset(reset)
 
     async def authorize_call(request,call_next):
@@ -1764,6 +1827,23 @@ def create_app():
     @app.get("/source")
     def api_source():
         return source_info()
+
+    def management_response(body, api_key):
+        require_api_key(api_key)
+        result = management_request(body)
+        return JSONResponse(result, status_code=result.get("status", 200), headers={"Cache-Control": "no-store"})
+
+    @app.get("/remote-access/status")
+    def access_status(x_api_key: str = Header(None, alias="X-API-Key")):
+        return management_response({"action": "status"}, x_api_key)
+
+    @app.post("/remote-access/operations")
+    def access_operation(body: dict = Body(...), x_api_key: str = Header(None, alias="X-API-Key")):
+        return management_response(body, x_api_key)
+
+    @app.get("/remote-access/operations/{operation_id}")
+    def access_receipt(operation_id: str, x_api_key: str = Header(None, alias="X-API-Key")):
+        return management_response({"action": "operation", "args": {"id": operation_id}}, x_api_key)
 
     @app.post("/remote-access/ssh-keys")
     def api_enroll_ssh_key(

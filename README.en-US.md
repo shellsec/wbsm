@@ -2,7 +2,7 @@
 
 [Install the Codex / Claude Code plugin](docs/WBSM_AI_PLUGIN.md) · [Request approval and track a task run](docs/WBSM_AI_OPERATIONS.md)
 
-On the Windows target, open WBSM and select **Remote Access → Enable → Copy AI Connection**. Share the connection details with Codex, Claude Code, or an SSH/SFTP-capable Cursor workflow on your development machine. The agent can run PowerShell over SSH, upload release files, and retrieve logs over SFTP. Remote sessions use a dedicated standard Windows account, and its directory permissions govern file access.
+On the Windows target, open WBSM and select **Remote Access → Enable SSH → Copy AI Connection**. Share the connection details with Codex, Claude Code, or an SSH/SFTP-capable Cursor workflow on your development machine. The agent can run PowerShell over SSH, upload release files, and retrieve logs over SFTP. Remote sessions use a dedicated standard Windows account, and its directory permissions govern file access.
 
 Enable browser automation on demand to inspect internal sites and retrieve screenshots over SFTP. For persistent script workloads, WBSM provides scheduling, queues, and process supervision. Use HTTP API or MCP to inspect, start, or stop configured tasks.
 
@@ -136,16 +136,36 @@ Enable API authentication with a custom primary key. An independent **disk** key
 
 ### Day-to-day use
 
-Send the AI the copied connection details and your task. Codex and Claude Code can reuse the same authorized key if both can access it on the development machine. Successful reads include the authorized fingerprints and comments in `authorizedKeys`. The window preview shows basic connection details. If the key list cannot be read, the basic clipboard option also omits that field.
+For **commands, transfers and browser screenshots**, choose **Copy AI Connection** and share the details with your AI along with the task. For **desktop control**, open the app first, click **Allow & copy Codex command**, then paste the command into PowerShell on the controller and press Enter.
+
+The main view shows the account, endpoint and SSH/SFTP status. Click **Start SSH** if the service is stopped. Open **More** to change the password or port, view logs or stop SSH. **Stop control** and closing the window end only desktop control. SSH/SFTP keep running.
+
+The **More → Connection preview** omits the password. **Copy AI Connection** includes a password generated or changed in the current window. Share it only with trusted clients. A successful key lookup includes fingerprints and comments in `authorizedKeys`. If lookup fails, you can copy basic details without that field. Codex and Claude Code can reuse a key available to both clients on the controller.
 
 For an internet connection, include the verified external endpoint when the generated commands use a private address. Example: “Use only the verified public SSH/SFTP endpoint `203.0.113.10:5020`; skip the private address.” Confirm the inbound endpoint separately from the detected egress address `outboundPublicIp`.
 
 For production work, use **Remote Access → More → Copy Production Approval**, next to **Remove Remote Access**, and paste the instructions separately into the AI session. Read-only checks can proceed directly. Production changes require an operation plan and explicit approval. High-risk actions require an additional confirmation. The clipboard contains only the approval instructions; enforcement depends on the AI client and Windows permissions.
 
+### Set up once and manage from your controller
+
+On the target, open **Remote Access → Management**. Under **Forwarding & ports**, enter allowed destinations such as `linux.example.com:22`. Under **Folders**, choose exact directories and their maximum permissions. Click **Enable management** and store the management key separately on the controller. SSH key changes and WBSM updates have independent permissions.
+
+Unpack the [wbsm-operations plugin](https://github.com/shellsec/wbsm/releases/latest) on the controller. Use the authorized SSH key and **Copy AI Connection** to enroll an alias. For example, ask your AI to check the browser on office, restart its local API and verify task status. Management works over SSH even when the API is down and SSH forwarding is disabled. It adds no public port.
+
+```powershell
+# Enroll from the trusted AI connection JSON on your clipboard
+Get-Clipboard -Raw | python .\remote_cli.py office --enroll -
+# Set WBSM_MANAGEMENT_KEY_OFFICE securely on the controller first
+python .\remote_cli.py office --verify
+python .\remote_cli.py office --manage status
+```
+
+Closing Remote Access leaves management available. Exiting WBSM pauses it until the app reopens. The AI handoff omits the management key. Windows privileges and approval policies still apply. Desktop control requires separate consent. [Setup, actions and recovery](docs/USER_GUIDE.en-US.md#remote-management)
+
 ### SSH forwarding
 
-1. In **Remote Access → More**, check **Enable forwarding**. If no destinations are saved, enter the target IPv4 address or DNS name and TCP port (default 22). Select **Apply** and confirm the SSH restart and Windows administrator prompt.
-2. Use **Targets** to add, edit or remove up to 32 destinations. Saving a nonempty list enables forwarding. Saving an empty list removes all destinations and disables forwarding. Unchecking the switch alone preserves the list.
+1. In **Remote Access → More**, check **Enable SSH forwarding**. If no destinations are saved, enter the target IPv4 address or DNS name and TCP port (default 22). Select **Apply** and confirm the SSH restart and Windows administrator prompt.
+2. Use **Forwarding targets** to add, edit or remove up to 32 destinations. Saving a nonempty list enables forwarding. Saving an empty list removes all destinations and disables forwarding. Unchecking the switch alone preserves the list.
 3. Reconnect existing sessions. The destinations apply to all keys of this managed account. AI handoff includes the list unless previously opted out. Existing global OpenSSH restrictions still apply. Wildcards and unspecified addresses are rejected. Use the same host spelling as the saved entry.
 
 Changes are logged in SSH/SFTP Logs. A star indicates saved settings only. SSH forwarding does not grant Linux login credentials or change shell networking and API authentication.
@@ -154,15 +174,15 @@ Changes are logged in SSH/SFTP Logs. A star indicates saved settings only. SSH f
 
 Open **Manage Keys → Import Key** to paste a public key or choose a .pub file. Opening the window does not request elevation. Use **Load Keys** to view fingerprints or revoke keys for future logins. Reading and changing keys require administrator rights. If you cancel elevation or the import fails, the window keeps the public key for a retry. Private keys stay on the development machine.
 
-In **Remote Access → Grant Directory Access**, select a folder or drive root and grant the current remote account read-only or modify access. Modify includes deletion. Children can inherit the grant, while existing items with inheritance disabled may need separate permissions. **Copy AI Connection** includes the configured paths and permissions in `directories`.
+In **Remote Access → Directory Access**, select a folder or drive root and grant the current remote account read-only or modify access. Modify includes deletion. Children can inherit the grant, while existing items with inheritance disabled may need separate permissions. **Copy AI Connection** includes the configured paths and permissions in `directories`.
 
 [Advanced remote access](docs/USER_GUIDE.en-US.md#advanced-remote-access)
 
-![Windows Remote Access window showing OpenSSH running and the Copy AI Connection button, with an example address.](docs/screenshots/remote-access-windows.png)
+![Windows Remote Access window showing OpenSSH running and the Copy AI Connection button, with an example address.](docs/screenshots/remote-access-windows-en.png)
 
 ### Browser automation
 
-With a session-capable runtime, **Copy AI Connection** includes the built-in WBSM browser Skill and a PowerShell session command. The AI can inspect pages, click or fill controls, switch tabs, and check screenshots over one SSH session, then retrieve artifacts over SFTP. Use **Repair or Update** to enable session mode on an existing installation. If sign-in expires, the AI can retrieve a visible QR code over SFTP and verify sign-in in the same browser session after the operator scans it.
+With a session-capable runtime, **Copy AI Connection** includes the built-in WBSM browser Skill and a PowerShell session command. The AI can inspect pages, click or fill controls, switch tabs, and check screenshots over one SSH session, then retrieve artifacts over SFTP. Use **More → Repair or update browser** to enable session mode on an existing installation. If sign-in expires, the AI can retrieve a visible QR code over SFTP and verify sign-in in the same browser session after the operator scans it.
 
 | Check | Requirement |
 | --- | --- |
@@ -170,20 +190,22 @@ With a session-capable runtime, **Copy AI Connection** includes the built-in WBS
 | Official Playwright support | Native Windows 11 / Server 2019 or later. Windows 10 and Server 2016 may pass preflight, but availability depends on the browser launch check. |
 | Runtime and browser | Node.js 24.15.0 and Playwright 1.65.2. WBSM verifies installed Edge or Chrome first. The fallback is Chrome for Testing 159.0.8154.6 x64. |
 
-1. In **Remote Access**, choose **Enable Browser Automation** or **Install from ZIP**.
+1. In **Remote Access**, choose **Enable browser automation**. If the browser is ready, skip setup. For an offline package use **More → Browser ZIP**.
 2. WBSM verifies a headless launch over local SSH as the remote account without asking for its password. **Ready** appears after verification.
 3. Select **Copy AI Connection**, share the screenshot example with the AI client, and retrieve the PNG via SFTP from the remote account's `WBSM-Screenshots` folder.
 
 ### Built-in Cua desktop tool
 
-1. **Target PC**. Open the application first and leave the desktop unlocked. In **Remote Access**, select a reachable SSH address and port if several are listed, then click **Allow & copy**. Wait for **Waiting** and keep the window open.
+1. **Target PC**. Open the application first and leave the desktop unlocked. In **Remote Access**, select a reachable SSH address and port if several are listed, then click **Allow & copy Codex command**. Wait for **Waiting** and keep the window open.
 2. **Controller**. Paste the command into PowerShell and press Enter. Ask the new Codex CLI session to find the application and perform the task. If the machines do not share a clipboard, transfer the command privately. Do not publish or persist it.
 
 **Multiple network adapters.** Copy SSH, the Codex command and the remote MCP configuration use the selected address and port. That endpoint also comes first in the SSH and SFTP commands in the AI handoff. If you change it while waiting, copy the command again. Selecting Tailscale limits these commands to Tailscale endpoints.
 
-**Session scope**. The button allows the SSH account to bind one standard-user app already open at activation, inspect its windows and interact without another prompt. All keys for that account share this permission. Close sensitive windows first. One connection, up to ten minutes. New, restarted or elevated processes are excluded. Stop, closing Remote Access, locking the screen, disconnecting the desktop or client, or closing the app ends the session.
+**Session scope**. The SSH account may bind one standard-user application that was open at activation, inspect its windows and interact without another prompt. All keys for that account share this permission. Close sensitive windows first. Cua uses SSH and a local pipe without another listening port.
 
-**Ask first**. For per-app approval use **More → Ask first**, then copy the Codex command. Review the application and title on the target PC and deny, allow viewing or allow interaction. Unanswered requests expire after 45 seconds. When WBSM is elevated, it first tries the same user's limited UAC token. If unavailable or the driver fails to start, WBSM tries a restricted copy of its own token. It verifies the worker's user, session, integrity and MCP handshake. If both checks fail, run WBSM and the target app as a standard user or try view-only access with local approval. Keep the linked and restricted error details for troubleshooting. No UAC changes are required.
+**One active client at a time**. Waiting, connected and reconnecting sessions have no fixed time limit. If the client exits or the network drops, rerun the original command to reconnect to the same app with the same permissions. Observe the window again before retrying an action. **Stop control**, closing Remote Access, locking or disconnecting the Windows desktop, and exiting the bound app revoke the grant. New, restarted or elevated processes cannot inherit it. The separate per-request approval mode ends on client disconnect.
+
+**Ask first**. For per-app approval use **More → Ask per app**, then copy the Codex command. Review the application and title on the target PC and deny, allow viewing or allow interaction. Unanswered requests expire after 45 seconds. When WBSM is elevated, it first tries the same user's limited UAC token. If unavailable or the driver fails to start, WBSM tries a restricted copy of its own token. It verifies the worker's user, session, integrity and MCP handshake. If both checks fail, run WBSM and the target app as a standard user or try view-only access with local approval. Keep the linked and restricted error details for troubleshooting. No UAC changes are required.
 
 **First use** requires a verified SSH host key and noninteractive key login. WBSM prepares and verifies the [Cua Driver 0.85.0 prerelease](https://github.com/trycua/cua/releases/tag/cua-driver-rs-v0.85.0) on demand. Preflight requires Windows 10 / Server 2016 or later on x64 or ARM64. No new listening port, task API/MCP, SSH forwarding or controller-side Cua installation is needed. Use Playwright for unattended web checks.
 

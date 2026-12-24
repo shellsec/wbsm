@@ -288,7 +288,7 @@ def _uninstall(root):
         shutil.rmtree(path)
 
 
-def toggle_captures(root, account):
+def toggle_captures(root, account, *, enabled=None):
     root = Path(root).absolute()
     with _runtime_lock(root):
         record = active_runtime(root)
@@ -298,6 +298,8 @@ def toggle_captures(root, account):
         if not _regular(runtime, stat.S_ISDIR):
             raise OSError("Browser runtime must be a regular directory.")
         marker = runtime / "stopped"
+        if enabled is not None and enabled == (not marker.exists()):
+            return
         if marker.exists():
             marker.unlink()
         else:

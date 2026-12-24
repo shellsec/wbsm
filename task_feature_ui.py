@@ -8,6 +8,7 @@ import time
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox, simpledialog
 from ui_language import translate_inline
+from managed_dialog import ManagedDialog
 from task_features import (FEATURE_FIELDS, TaskQueue, template_item, scan_scripts,
                            discover_environments, environment_vars, migrate_items,
                            parse_codes, link_ids, validate_links)
@@ -17,7 +18,7 @@ def choose_environment(parent, script, work, variable, target, language="zh-CN")
     def label(zh, en):
         return translate_inline(language, zh, en)
 
-    win=tk.Toplevel(parent);win.title(label('运行环境', 'Environment'));win.geometry('780x360');win.transient(parent)
+    win=ManagedDialog(parent);win.title(label('运行环境', 'Environment'));win.geometry('780x360');win.transient(parent)
     choices=[];box=tk.Listbox(win,exportselection=False);box.pack(fill='both',expand=True,padx=10,pady=10)
     box.insert('end',label('正在发现环境…', 'Discovering environments…'))
     def apply():
@@ -54,7 +55,15 @@ class TaskFeatureMixin:
         except (ValueError, TypeError): self._task_limit=0
         self._task_closing=False
         self._refresh_task_menu_language()
-        self.root.after(250, self._task_tick)
+        self._task_tick_id = self.root.after(250, self._task_tick)
+        self.root.bind("<Destroy>", self._cancel_task_timer, add="+")
+
+    def _cancel_task_timer(self, event):
+        if event.widget is self.root:
+            self._task_closing = True
+            if self._task_tick_id is not None:
+                self.root.after_cancel(self._task_tick_id)
+                self._task_tick_id = None
 
     def _task_text(self, zh, en):
         return translate_inline(getattr(self, '_current_language', 'en-US'), zh, en)
@@ -87,7 +96,7 @@ class TaskFeatureMixin:
                     label=remote_label,
                     command=lambda: show_remote_access(
                         self.root, lambda: getattr(self, "_detected_public_ip", None),
-                        get_task_api=self._api_connection_handoff,
+                        get_task_api=self._api_connection_handoff, tr=self._task_text,
                     ),
                 )
                 self._remote_access_menu_index = menubar.index('end')
@@ -122,8 +131,8 @@ class TaskFeatureMixin:
 
     def _preview_script_import(self,paths):
         import main as core
-        win=tk.Toplevel(self.root);win.title(self._task_text('批量导入', 'Batch import'));win.geometry('850x520');win.transient(self.root)
-        recursive=tk.BooleanVar(value=True);status=tk.StringVar(value=self._task_text('扫描中', 'Scanning…'))
+        win=ManagedDialog(self.root);win.title(self._task_text('批量导入', 'Batch import'));win.geometry('850x520');win.transient(self.root)
+        recursive=win.variable(tk.BooleanVar, value=True);status=win.variable(value=self._task_text('扫描中', 'Scanning…'))
         results=[];candidates=[];selected=set();generation=[0]
         tree=ttk.Treeview(win,columns=('selected','type','path','state'),show='headings',selectmode='extended')
         for key,label,width in [('selected',self._task_text('导入', 'Add'),65),('type',self._task_text('类型', 'Type'),85),('path',self._task_text('路径', 'Path'),520),('state',self._task_text('状态', 'State'),120)]:
@@ -180,8 +189,8 @@ class TaskFeatureMixin:
     def _choose_task_environment(self):
         item=self._selected_feature_item()
         if not item:return
-        win=tk.Toplevel(self.root);win.title(self._task_text('运行环境', 'Environment'));win.transient(self.root)
-        var=tk.StringVar(value=item.get('interpreter',''));pending=dict(item)
+        win=ManagedDialog(self.root);win.title(self._task_text('运行环境', 'Environment'));win.transient(self.root)
+        var=win.variable(value=item.get('interpreter',''));pending=dict(item)
         ttk.Entry(win,textvariable=var,width=80).pack(padx=12,pady=12)
         ttk.Button(win,text=self._task_text('发现或浏览', 'Discover or browse'),command=lambda:choose_environment(win,item.get('path',''),item.get('work_dir',''),var,pending,self._current_language)).pack(pady=5)
         def save():
@@ -192,9 +201,9 @@ class TaskFeatureMixin:
     def _edit_completion_rules(self):
         item=self._selected_feature_item()
         if not item:return
-        win=tk.Toplevel(self.root);win.title(self._task_text('运行规则', 'Completion rules'));win.geometry('650x520');win.transient(self.root)
+        win=ManagedDialog(self.root);win.title(self._task_text('运行规则', 'Completion rules'));win.geometry('650x520');win.transient(self.root)
         ttk.Label(win,text=self._task_text('成功退出码（逗号分隔）', 'Successful exit codes')).pack(anchor='w',padx=12,pady=(12,0))
-        codes=tk.StringVar(value=','.join(map(str,parse_codes(item.get('success_exit_codes',[0])))))
+        codes=win.variable(value=','.join(map(str,parse_codes(item.get('success_exit_codes',[0])))))
         ttk.Entry(win,textvariable=codes).pack(fill='x',padx=12,pady=5)
         choices=[x for x in self.items if x['id']!=item['id']];boxes=[]
         for field,label in [('on_success',self._task_text('成功后执行', 'On success')),('on_failure',self._task_text('失败后执行', 'On failure'))]:
@@ -224,7 +233,7 @@ class TaskFeatureMixin:
         else:messagebox.showerror(self._task_text('保存失败', 'Save failed'),'无法保存并发设置',parent=self.root)
 
     def _show_task_queue(self):
-        win=tk.Toplevel(self.root);win.title(self._task_text('执行队列', 'Queue'));win.geometry('600x380');win.transient(self.root)
+        win=ManagedDialog(self.root);win.title(self._task_text('执行队列', 'Queue'));win.geometry('600x380');win.transient(self.root)
         box=tk.Listbox(win,selectmode='extended');box.pack(fill='both',expand=True,padx=10,pady=10);ids=[]
         def refresh():
             if not win.winfo_exists():return
@@ -368,6 +377,7 @@ class TaskFeatureMixin:
                     self._show_http_response(item, self._task_text('启动失败', 'Start failed') + f': {error}')
 
     def _task_tick(self):
+        self._task_tick_id = None
         import main as core
         if getattr(self,'_task_closing',False):return
         try:
@@ -444,7 +454,8 @@ class TaskFeatureMixin:
             import logging
             logging.exception('Task scheduler failed')
             self.status_var.set(self._task_text(f'调度错误：{exc}', f'Scheduler error: {exc}'))
-        self.root.after(250,self._task_tick)
+        if not self._task_closing:
+            self._task_tick_id = self.root.after(250, self._task_tick)
 
     def _dispatch_task_chain(self,item,field,trail):
         try:

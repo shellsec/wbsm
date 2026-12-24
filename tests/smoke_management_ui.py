@@ -1,0 +1,126 @@
+"""Drive local enrollment without using real keys, accounts, registry or clipboard."""
+import ctypes
+from contextlib import ExitStack
+import json
+from pathlib import Path
+import sys
+import tempfile
+import time
+import tkinter as tk
+from tkinter import ttk
+from types import SimpleNamespace
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from smoke_key_manager import widgets
+import remote_access as ra
+import management_ui as ui
+from management_client import call
+
+
+def check(snapshot=lambda name, dialog: None):
+    with ExitStack() as stack:
+        folder = Path(stack.enter_context(tempfile.TemporaryDirectory(dir="build"))).resolve()
+        root = tk.Tk()
+        stack.callback(root.destroy)
+        root.geometry("5x5")
+        root.update()
+        errors, copies = [], []
+        root.report_callback_exception = lambda *args: errors.append(args)
+        config = folder / "api_config.json"
+        api_config = {}
+        core = SimpleNamespace(CONFIG_PATH=folder / "tasks.json", API_CONFIG_PATH=config, HAS_PSUTIL=True,
+                               find_api_server_pids=lambda: [],
+                               read_api_server_launch_settings=lambda: dict(auth_enabled=True, port=8765,
+                                   api_key=api_config.get("auth", {}).get("key", "change-me-in-production")),
+                               save_api_config=lambda value: config.write_text(json.dumps(value)))
+        manager = ui.Management(core, lambda: False, data=folder, api_settings=api_config)
+        root.wbsm_management = manager
+        stack.callback(manager.close)
+        info = dict(enabled=True, account="wbsm-demo", host="test-host", addresses=["192.0.2.10"], ports=[22])
+        for module, name, value in [
+                (ra, "_load_connection_info", info), (ra, "_saved_targets", ["linux.example.com:22"]),
+                (ra, "_service_status", "Running"), (ra, "_configure", {"keys": []}),
+                (ra, "_browser_root", folder / "browser"), (ra, "starts_with_wbsm", False),
+                (ra.cua_ui.rt, "home", folder / "cua"), (ra.cua_session, "desktop_open", True),
+                (ra.cua_session, "account_sid", ra.cua_session.identity()[0]),
+                (tk.Misc, "clipboard_clear", None), (ra.messagebox, "askyesno", True)]:
+            stack.enter_context(patch.object(module, name, return_value=value))
+        stack.enter_context(patch.object(tk.Misc, "clipboard_append", side_effect=copies.append))
+        for method in ("showerror", "showinfo", "showwarning"):
+            stack.enter_context(patch.object(ra.messagebox, method, side_effect=lambda *a, **kw: errors.append(a)))
+
+        def button(text):
+            return next((w for w in widgets(root) if isinstance(w, ttk.Button)
+                         and w.winfo_viewable() and w.cget("text").startswith(text)), None)
+
+        def until(predicate):
+            deadline = time.monotonic() + 8
+            while time.monotonic() < deadline:
+                root.update()
+                assert not errors, errors
+                if predicate():
+                    return
+                time.sleep(.025)
+            raise TimeoutError("Timeout waiting for " + str(predicate))
+
+        def click(label):
+            until(lambda: button(label) and button(label).instate(["!disabled"]))
+            button(label).invoke()
+            root.update()
+
+        ra.show_remote_access(root)
+        click("远程管理")
+        top = button("启用远程管理").winfo_toplevel()
+        notebook = next(w for w in widgets(top) if isinstance(w, ttk.Notebook))
+        snapshot("manage", top)
+        click("生成本机 API Key")
+        api_key = api_config["auth"]["key"]
+        assert api_key != "change-me-in-production"
+        notebook.select(1)
+        click("填入现有中转目标")
+        entry = next(w for w in widgets(top) if isinstance(w, ttk.Entry) and w.winfo_viewable())
+        entry.insert(0, "22, 5020")
+        snapshot("manage-forward", top)
+        click("启用远程管理")
+        until(manager.active)
+        click("复制管理密钥")
+        key = copies.pop()
+        result = call(key, "status")
+        assert result["allowedPorts"] == [22, 5020] and result["allowedTargets"] == ["linux.example.com:22"]
+        assert result["api"]["customAuthentication"]
+        top.destroy()
+        click("复制 AI 接入信息")
+        until(lambda: len(copies) == 1)
+        payload = copies.pop()
+        assert key not in payload and api_key not in payload and json.loads(payload)["remoteManagement"]["keyIncluded"] is False
+        # Tcl keeps 'after' timers even after the underlying widget is gone.
+        # Check the actual Tcl queue, not just Tk's Python callback registry.
+        dialog = root._wbsm_remote_window
+        pending = set(dialog._pending)
+        assert pending
+        dialog.destroy()
+        assert pending.isdisjoint(root.tk.call("after", "info"))
+        assert call(key, "status")["host"] == info["host"]
+        ra.show_remote_access(root, tr=lambda zh, en: en)
+        click("Management")
+        top = button("Save scope").winfo_toplevel()
+        snapshot("manage-en", top)
+        click("Reset key")
+        until(manager.active)
+        click("Copy key")
+        rotated = copies.pop()
+        assert key != rotated
+        try:
+            call(key, "status")
+            raise AssertionError("Old key accepted")
+        except PermissionError:
+            pass
+        assert call(rotated, "status")["host"] == "test-host"
+        click("Disable")
+        assert not manager.active() and not manager.store.file.exists() and not errors
+        print("Local enable, API preparation, target and port policy, prompt redaction, panel close, rotation and disable OK")
+
+
+if __name__ == "__main__":
+    check()

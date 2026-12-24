@@ -418,9 +418,75 @@ python -m PyInstaller build_exe.spec
 
 </details>
 
+## 远程管理
+
+### 首次授权
+
+1. 目标机先启用 SSH，导入控制端的 SSH 公钥。若要在每次打开 WBSM 时启动 SSH，请勾选「更多设置 → 随 WBSM 启动」。这项设置不负责在 Windows 登录时启动 WBSM。
+2. 在「远程运维 → 远程管理」确定范围。新装默认关闭。「中转与端口」中每行填一个目标，例如 `linux.example.com:22`。可切换的 SSH 入口端口另填，例如 `22, 5020`。两个列表留空时分别禁止远程调整。工作目录按路径和最高权限单独委托。保存范围不会修改 SSH 配置或文件权限。
+3. 如需管理任务 API，可在该窗口生成本机 API Key，或沿用已配置的自定义 API Key。不会覆盖已配置的自定义密钥。运行中的 API 或已配置的网络监听需按原有 API 设置处理。公钥变更和请求升级可分别勾选。点「启用远程管理」，再单独复制管理密钥到控制端的密钥管理工具。
+4. 在控制端准备 Python 3 和带 `ssh-keyscan` 的 OpenSSH 客户端，解压同一版本的 [wbsm-operations 插件](https://github.com/shellsec/wbsm/releases/latest)。下例在包含 `remote_cli.py` 的目录执行。将「复制 AI 接入信息」中的 JSON 放到剪贴板。内容可能带 Windows 账号密码，避免保存在项目、工单或日志中。
+
+```powershell
+# Windows PowerShell 5.1 传递中文路径时需要 UTF-8
+$OutputEncoding = New-Object System.Text.UTF8Encoding
+Get-Clipboard -Raw | python .\remote_cli.py office --enroll -
+# 多地址或指定私钥时，改用这条登记命令
+Get-Clipboard -Raw | python .\remote_cli.py office --enroll - --endpoint 192.0.2.10:22 --identity "$HOME\.ssh\id_ed25519"
+python .\remote_cli.py office --verify
+```
+
+替换示例地址。登记时仅接受与可信接入信息吻合的主机公钥，执行 SSH 主机名检查和 SFTP `pwd`。成功后保存在控制端 `~/.wbsm/hosts`。每台机器使用不同别名。记录包含主机、端口、账号、主机公钥、实例标识及可选的私钥路径，不保存密码、私钥内容或管理密钥。已有的 OpenSSH 配置别名也可直接使用，需事先核对主机指纹。
+
+### 日常管理
+
+通过控制端的密钥管理工具设置 `WBSM_MANAGEMENT_KEY_OFFICE`。变量名后缀为大写别名，非字母数字替换为下划线。单机也可用 `WBSM_MANAGEMENT_KEY`。管理密钥与 API Key、SSH 密钥各自独立。切勿发到聊天里。PowerShell 示例中的 JSON 经标准输入传递，避免旧版 PowerShell 破坏引号。
+
+```powershell
+python .\remote_cli.py office --manage status
+python .\remote_cli.py office --manage api.start
+python .\remote_cli.py office --manage api.verify
+python .\remote_cli.py office --manage browser.info
+'{"enabled":true,"targets":["linux.example.com:22"]}' | python .\remote_cli.py office --manage ssh.forwarding --data -
+python .\remote_cli.py office --manage history
+```
+
+以 `status.actions` 为准。按用户要求选择操作，不要把下面各项顺序执行。
+
+| 需求 | 操作 | 参数与限制 |
+|---|---|---|
+| 状态和历史 | `status`、`history`、`operation` | 查询指定操作用 `--manage operation --request-id <32位编号>` |
+| API | `api.verify`、`api.start`、`api.restart`、`api.stop`、`api.sync` | 仅管理本实例。启动仅监听本机，需要可用的 Python、API 依赖和自定义 API Key。同步只更新识别出的内置版本，自定义脚本保留 |
+| SSH 服务 | `ssh.start`、`ssh.restart`、`ssh.startup`、`ssh.port` | 启动偏好传 `{"enabled":true}`，改端口传 `{"previousPort":22,"port":5020}`。没有远程停止 SSH 的操作 |
+| 中转 | `ssh.forwarding` | `{"enabled":true}` 使用管理范围中的全部目标，附 `targets` 可只启用子集。关闭用 `{"enabled":false}`。只允许具体目标，仍受系统规则限制 |
+| 日志和公钥 | `ssh.logs`、`ssh.audit`、`ssh.keys`、`ssh.key.add`、`ssh.key.revoke` | 审计传 `enabled` 布尔值。添加传 `publicKey` 一行公钥，撤销传 `fingerprint`。先测试替代密钥，禁止远程撤销最后一把公钥 |
+| 目录 | `directories.list`、`directory.grant`、`directory.revoke` | 例如 `{"path":"D:\\Apps","permission":"modify"}`。只读用 `read`，撤销仅传 `path`。只接受已登记的原目录，不能扩大范围、改整盘或移除外部规则 |
+| 浏览器 | `browser.info`、`browser.install`、`browser.verify`、`browser.stop`、`browser.start` | 安装或修复时复用合格组件，用运维账号验收。停止只暂停新截图 |
+| Cua | `desktop.info`、`desktop.install`、`desktop.verify`、`desktop.stop` | 对已授权且等待接入的应用，可把 `python remote_cli.py office --desktop` 用作 MCP stdio 命令。它不能自行授予桌面权限 |
+| WBSM 升级 | `program.check`、`program.update` | 提交官方最新版请求，升级后重新检查版本。排队成功不代表升级完成 |
+
+公钥、目录、日志列表返回 `nextOffset` 时，用 `{"offset":32}` 这样的参数读取后续内容。可加 `--no-wait` 先返回操作编号。网络中断时查询原编号，避免重复变更。同一编号与相同参数会复用回执。接受新操作时清理已结束 90 天以上的记录，界面和 `history` 读取最近 50 项，详细结果仅在当前进程中保留最近 64 项。重启后若显示 `interrupted`，先检查实际状态。
+
+### 接入 API 和 MCP
+
+已启用自定义主 API Key 时，使用本机回环地址或受信任的 HTTPS 入口，同时发送 `X-API-Key` 和 `X-WBSM-Management-Key`。通过 SSH 转发到目标机回环地址时，先单独授权转发目标。API 无鉴权、公开默认密钥和其他角色的独立 Key 均不能使用管理接口。
+
+| 调用方式 | 作用 |
+|---|---|
+| `GET /remote-access/status` | 管理范围、可用操作和组件状态 |
+| `POST /remote-access/operations` | 例如 `{"action":"browser.info","args":{}}`，可附小写 32 位十六进制 `id`。HTTP 202 表示处理中 |
+| `GET /remote-access/operations/{id}` | 查询结果 |
+| MCP `manage_remote_access` | 参数与 POST 相同。查询用 `{"action":"operation","args":{"id":"操作编号"}}`。密钥放在客户端请求头 |
+
+使用 SSH 管理通道停止、重启或同步 API。切换 SSH 端口前先确认新入口的网络路径和公网映射，保留备用连接方式。使用内置别名改端口时请等待完成，避免使用 `--no-wait`。控制端在新端口重新核对主机指纹、SSH 和 SFTP，成功才更新别名。若只收到操作编号或新入口验证失败，原别名保持不变。确认实际端口后，使用可信的最新接入信息重新执行 `--enroll`。SSH 已停止且 API 也不可达时，需要独立恢复入口。
+
+**权限和生命周期**。操作在当前 WBSM 权限内执行，不触发远程 UAC。管理 SSH、ACL、浏览器账号验收等需要管理员模式。仅获 SSH 登录不会得到管理权限。维护模式和强制审批策略会限制直接变更。管理密钥由当前 Windows 用户通过 DPAPI 保护，按 WBSM 目录隔离。可在「远程管理」重置密钥或关闭管理，已开始的操作可能继续完成。退出 WBSM 后管理暂停，使用同一账号从原目录重新启动后恢复。SSH 服务与管理通道各自独立。
+
+**桌面控制**。直接授权模式可在客户端掉线后用原命令重连同一应用，一次一个客户端，无固定时限。重连后先重新观察窗口。锁屏、断开 Windows 桌面会话、关闭远程运维、退出应用或点停止都结束本次授权。逐次确认模式在客户端断开时结束。
+
 ## 远程运维进阶
 
-SSH 和 SFTP 默认共用 TCP 22 端口。OpenSSH 运行时，可在「远程运维 → 修改端口」修改。WBSM 会重启服务并验证新端口监听，失败时回滚。「复制 AI 接入信息」会带上生效的端口。当前窗口生成或修改过密码时，也会一并复制密码，请按凭据处理剪贴板内容。没有可复制的密码时，「复制密码」会提示先设置或随机生成。窗口同时显示内置 OpenSSH 离线包版本，并提供「加速下载」和「官方下载」入口。
+SSH 和 SFTP 默认共用 TCP 22 端口。OpenSSH 运行时，可在「远程运维 → 更多设置 → 修改端口」修改。WBSM 会重启服务并验证新端口监听，失败时回滚。「复制 AI 接入信息」会带上生效的端口。当前窗口生成或修改过密码时，也会一并复制密码，请按凭据处理剪贴板内容。没有可复制的密码时，「更多设置 → 复制密码」会提示先设置或随机生成。窗口同时显示内置 OpenSSH 离线包版本，并提供「加速下载」和「官方下载」入口。
 
 首次启用和修改端口后，「复制 AI 接入信息」使用同一套字段和顺序，并保留完整的 `aiInstructions` 提示词。修改端口会同步更新 SSH 和 SFTP 命令。
 
@@ -454,4 +520,4 @@ WBSM 主界面检测到外网 IP 时，复制信息会带上 `outboundPublicIp`�
 
 ### 浏览器数据与验收
 
-组件使用固定 SHA-256 校验。安装验收只启动本机空白页，Windows 可能提示提升权限。卸载浏览器环境会保留远程账号的 WBSM-Browser-Profiles 和 WBSM-Screenshots。「停止新截图」会暂停新请求，已运行的截图可以完成。
+组件使用固定 SHA-256 校验。安装验收只启动本机空白页，Windows 可能提示提升权限。卸载浏览器环境会保留远程账号的 WBSM-Browser-Profiles 和 WBSM-Screenshots。「更多设置 → 停止新截图」会暂停新请求，已运行的截图可以完成。要恢复截图，回到首页点「继续接入」。

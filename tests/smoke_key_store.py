@@ -41,6 +41,9 @@ Write-Result (Manage-DeploymentKeys $request)
             assert len(keys) == 1 and keys[0]["publicKey"] == key
             assert invoke("key", publicKey=key) == keys
             assert invoke("key-list") == keys
+            blocked = ra._configure(dict(action="key-revoke", account="wbsm-deploy",
+                                         fingerprint=keys[0]["fingerprint"], keepOne=True), elevate=False)
+            assert blocked.get("error") and invoke("key-list") == keys
             assert invoke("key-revoke", fingerprint=keys[0]["fingerprint"]) == []
             print("PowerShell temporary key store: empty, import, deduplicate, list, revoke OK")
 
