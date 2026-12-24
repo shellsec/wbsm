@@ -96,7 +96,7 @@ def _retry_busy(operation, *args, **kwargs):
     return operation(*args, **kwargs)
 
 
-def check_stdio(exe, pid=None):
+def check_stdio(exe, pid=None, *, return_schema=False):
     """Negotiate real MCP without reading a user's windows or performing actions."""
     def rpc(method, **data):
         return json.dumps(dict(jsonrpc="2.0", method=method, **data)) + "\n"
@@ -121,6 +121,8 @@ def check_stdio(exe, pid=None):
     if (result.returncode or not isinstance(info, dict) or info.get("name") != "cua-driver" or info.get("version") != VERSION
             or not (tools == {"computer"} if pid else {"computer", "apps"} <= tools)):
         raise RuntimeError(f"Cua MCP · {mode} · 验收失败 / Verification failed (exit {result.returncode})")
+    if return_schema and pid:
+        return messages[2]["tools"][0]
     return sorted(tools)
 
 

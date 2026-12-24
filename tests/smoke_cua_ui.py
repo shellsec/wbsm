@@ -43,7 +43,8 @@ def run(archive):
     info = dict(enabled=True, host="test", account="wbsm-test", ports=[2222],
                 addresses=["192.0.2.1", "192.0.2.2"])
     proc = Mock(pid=42)
-    share = Mock(state="waiting", account=info["account"], process=proc, control=False,
+    share = Mock(state="waiting", account=info["account"], process=None, control=False,
+                 request=None, can_control=True,
                  stop=threading.Event(), deadline=time.monotonic()+600, error="")
     share.name = "wbsm-cua-" + "a"*32
 
@@ -74,19 +75,13 @@ def run(archive):
             side_effect=lambda spec, dest, report: shutil.copyfile(archive, dest)))
         stack.callback(root.destroy)
         ra.show_remote_access(root)
-        until(lambda: button("共享应用").instate(["!disabled"]))
+        until(lambda: button("启用桌面操作").instate(["!disabled"]))
         assert not button("安装本机 Windows-MCP") and not button("复制配置")
         button("卸载 Windows-MCP").invoke()
         until(lambda: not button("卸载 Windows-MCP"))
         assert not stub.exists()
-        button("共享应用").invoke()
-        until(lambda: button("开始共享"))
-        box = next(w for w in widgets(root) if isinstance(w, tk.Listbox))
-        until(box.winfo_viewable)
-        box.selection_set(0)
-        box.event_generate("<<ListboxSelect>>", when="tail")
-        until(lambda: button("开始共享").instate(["!disabled"]))
-        button("开始共享").invoke()
+        button("启用桌面操作").invoke()
+        assert not button("开始共享")
         until(lambda: button("复制 Codex").instate(["!disabled"]))
         download.assert_called_once()
         picker = next(w for w in widgets(root) if isinstance(w, ttk.Combobox)
@@ -98,7 +93,9 @@ def run(archive):
         button("复制 AI 接入信息").invoke()
         until(lambda: len(copies) == 3)
         desktop = json.loads(copies[2])["desktopEnvironment"]
-        assert desktop["endpoint"] == "192.0.2.2:2222" and desktop["permission"] == "view"
+        assert desktop["endpoint"] == "192.0.2.2:2222" and desktop["permission"] == "discover"
+        assert desktop["processId"] is None and desktop["requiresLocalApproval"]
+        assert "find_app" in json.loads(copies[2])["aiInstructions"]
         assert desktop["codexCommand"] == copies[0] and desktop["mcpConfig"] == json.loads(copies[1])
         share.state = "connected"
         until(lambda: button("复制 Codex").instate(["disabled"]))
@@ -106,9 +103,26 @@ def run(archive):
         button("复制 AI 接入信息").invoke()
         until(lambda: len(copies) == 4)
         assert "codexCommand" not in copies[3] and "mcpConfig" not in copies[3]
+        share.request = cs.Request(proc, "app.exe · test", True, "")
+        until(lambda: button("允许点击和输入"))
+        button("仅查看").invoke()
+        assert share.request.decision == "view"
+        share.request = cs.Request(proc, "app.exe · admin", True, "Target elevated")
+        until(lambda: button("仅查看"))
+        assert not button("允许点击和输入")
+        button("拒绝").invoke()
+        assert share.request.done.is_set() and not share.request.decision
+        share.request = cs.Request(proc, "app.exe · test", True, "")
+        until(lambda: button("允许点击和输入"))
+        button("允许点击和输入").invoke()
+        assert share.request.decision == "interact"
+        share.process, share.control, share.request = proc, True, None
+        button("复制 AI 接入信息").invoke()
+        until(lambda: len(copies) == 5)
+        assert json.loads(copies[-1])["desktopEnvironment"]["permission"] == "interact"
         button("停止 / Stop").invoke()
-        until(lambda: share.stop.is_set() and button("共享应用").instate(["!disabled"]))
-        print("Legacy removal, first-use setup, selection, SSH endpoint, all copy modes and stop OK")
+        until(lambda: share.stop.is_set() and button("启用桌面操作").instate(["!disabled"]))
+        print("Legacy removal, first-use setup, discovery, approvals, SSH endpoint, all copy modes and stop OK")
 
 
 if __name__ == "__main__":

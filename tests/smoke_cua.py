@@ -107,7 +107,7 @@ def check_share(folder, account, target, control):
             return response
 
     with patch.object(rt,"home",return_value=folder):
-        share = cs.Share(account,target,control,lambda name:name==account)
+        share = cs.Share(account,lambda name:name==account)
         share.start()
         proxy = None
         try:
@@ -119,14 +119,28 @@ def check_share(folder, account, target, control):
                     replies.put(line)
             threading.Thread(target=read,daemon=True).start()
             init=send("initialize",1,protocolVersion="2025-06-18",capabilities={},clientInfo={"name":"Test","version":"1"})
-            assert init["result"]["serverInfo"]["name"]=="cua-driver"
+            assert init["result"]["serverInfo"]["name"]=="wbsm-app"
             send("notifications/initialized")
             tools = send("tools/list",2)["result"]["tools"]
-            assert [t["name"] for t in tools]==["computer"]
-            assert ("actions" in tools[0]["inputSchema"]["properties"]) == control
-            assert "error" in send("tools/call",3,name="apps",arguments={})
+            assert [t["name"] for t in tools]==["find_app","request_app","computer"]
+            assert send("tools/call",3,name="apps",arguments={})["result"]["isError"]
+            assert send("tools/call",10,name="computer",arguments={})["result"]["isError"]
+            matches = send("tools/call",11,name="find_app",arguments={"query":"WBSM disposable test"})
+            rows = json.loads(matches["result"]["content"][0]["text"])
+            ref = next(row["ref"] for row in rows if share.matches[row["ref"]][0] == target)
+            assert all(set(row)=={"ref","app"} for row in rows)
+            def approve_test_app():
+                wait_until(lambda: share.request is not None)
+                req = share.request
+                if req.process == target and req.control == control:
+                    req.decide("interact" if control else "view")
+            threading.Thread(target=approve_test_app, daemon=True).start()
+            grant = send("tools/call",12,name="request_app",
+                         arguments=dict(ref=ref,permission="interact" if control else "view"))
+            assert not grant["result"]["isError"] and share.process == target and share.control == control, grant
+            assert send("tools/call",13,name="find_app",arguments=dict(query="test"))["result"]["isError"]
             if not control:
-                assert "error" in send("tools/call",4,name="computer",arguments={"actions":[]})
+                assert send("tools/call",4,name="computer",arguments={"actions":[]})["result"]["isError"]
             print("MCP handshake, PID scope and permission checks passed",flush=True)
             result=send("tools/call",5,name="computer",arguments={})["result"]
             assert not result.get("isError"),str(result.get("content"))[:260]

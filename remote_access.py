@@ -428,10 +428,16 @@ def _connection_handoff(connection, detected_public_ip=None, *, tailscale=None, 
                 phase = app_share.state
                 remaining = min(cua_session.LIMIT, int(app_share.deadline - time.monotonic()))
                 if remaining > 0 and phase in ("waiting", "connected") and not app_share.stop.is_set():
-                    desktop.update(remote=phase, processId=app_share.process.pid,
-                                   permission="interact" if app_share.control else "view",
+                    process = app_share.process
+                    desktop.update(remote=phase, processId=process.pid if process else None,
+                                   permission=("interact" if app_share.control else "view") if process else "discover",
                                    expiresInSeconds=remaining, singleUse=True,
                                    expiresAtUtc=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time()+remaining)))
+                    if process is None:
+                        desktop.update(appDiscovery=True, requiresLocalApproval=True,
+                                       controlAllowed=bool(app_share.can_control))
+                    else:
+                        desktop["controlAllowed"] = bool(app_share.control)
                     if phase == "waiting":
                         host, port = desktop_endpoint if desktop_endpoint in endpoints else endpoints[0]
                         config = cua_session.ssh_config(account, host, port, app_share.name)

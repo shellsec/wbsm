@@ -53,7 +53,7 @@ def attach(dialog, connection, service, authorized, copy, handoff, display, endp
             picker.set(next(iter(choices), "—"))
         sync_remote_buttons()
         install.configure(text="检查 / Verify" if ready else "准备 Cua / Set up")
-        select.configure(text="共享应用 / Share app" if ready else "共享应用（首次下载）/ Share app")
+        select.configure(text="启用桌面操作 / Enable desktop" if ready else "启用桌面操作（首次下载）")
         available = rt.supported() and cs.desktop_open()
         online = connection.get("enabled") and service()=="Running" and choices
         for button, enabled in ((install, not active and rt.supported()), (offline, not active and rt.supported()),
@@ -69,7 +69,7 @@ def attach(dialog, connection, service, authorized, copy, handoff, display, endp
         elif not online:
             hint.set("请启用账号并检查 SSH 地址和服务 / Check SSH access")
         else:
-            hint.set("共享后复制 AI 接入信息 / Share, then copy AI connection")
+            hint.set("AI 查找应用，本机确认 / Approve per app")
 
     def operate(action):
         nonlocal busy
@@ -120,7 +120,7 @@ def attach(dialog, connection, service, authorized, copy, handoff, display, endp
                     messagebox.showerror(title,value,parent=dialog)
                 elif action == "share":
                     if account == connection.get("account") and endpoint():
-                        choose()
+                        enable()
                     else:
                         messagebox.showinfo(title, "SSH 接入已变化，请重新共享。/ SSH access changed. Share again.", parent=dialog)
                 else:
@@ -134,6 +134,53 @@ def attach(dialog, connection, service, authorized, copy, handoff, display, endp
         if share:
             share.close()
 
+    def prompt(current, req):
+        win = tk.Toplevel(dialog)
+        win.title("确认应用访问 / Approve app access")
+        win.transient(dialog)
+        win.resizable(False, False)
+        body = ttk.Frame(win, padding=14)
+        body.pack()
+        remaining = tk.StringVar(master=win)
+        ttk.Label(body, textvariable=remaining).pack(anchor="w")
+        label = "".join(ch for ch in req.label if ch.isprintable())
+        ttk.Label(body, text=label, padding=(0,10), wraplength=480).pack(anchor="w")
+        text = ("请求点击和输入，可能更改数据。/ Interaction requested. Changes are possible."
+                if req.control else "请求查看和截图。/ View and screenshot requested.")
+        ttk.Label(body, text=text, wraplength=480).pack(anchor="w")
+        if req.reason:
+            ttk.Label(body, text=req.reason, wraplength=480, foreground="#9c4100").pack(anchor="w")
+        ttk.Label(body, padding=(0,10), wraplength=480, text=(
+            "该进程的所有窗口都可能可见。请勿授权终端、密码或敏感窗口。\n"
+            "All windows of this app may be visible. Never approve shells or sensitive windows.")).pack(anchor="w")
+        row = ttk.Frame(body)
+        row.pack(fill="x")
+
+        def decide(choice):
+            req.decide(choice)
+            win.destroy()
+
+        reject = ttk.Button(row,text="拒绝 / Deny",command=lambda:decide(None))
+        reject.pack(side="left")
+        reject.focus_set()
+        if req.control and not req.reason:
+            ttk.Button(row,text="允许点击和输入 / Allow interaction",
+                       command=lambda:decide("interact")).pack(side="right")
+        ttk.Button(row,text="仅查看 / View only",command=lambda:decide("view")).pack(side="right",padx=6)
+        win.protocol("WM_DELETE_WINDOW",lambda:decide(None))
+        win.bind("<Escape>",lambda _:decide(None))
+        win.lift()
+
+        def tick():
+            seconds = min(req.deadline, current.deadline)-time.monotonic()
+            if (current is not share or current.stop.is_set() or req.done.is_set() or seconds <= 0
+                    or not req.process.is_running()):
+                decide(None)
+                return
+            remaining.set(f"SSH · {current.account}   |   {int(seconds)+1}s  后自动拒绝 / Auto-deny")
+            win.after(200,tick)
+        tick()
+
     def monitor(current, previous=None):
         if current is not share:
             return
@@ -141,87 +188,56 @@ def attach(dialog, connection, service, authorized, copy, handoff, display, endp
         if phase == "ended":
             update()
             display()
-            if time.monotonic() >= share.deadline:
-                hint.set("已到期，请重新共享 / Expired. Share again")
-            else:
-                hint.set("共享已结束 / Share ended")
-            if share.error:
-                messagebox.showerror(title,share.error,parent=dialog)
+            hint.set("已到期，请重新启用 / Expired" if time.monotonic() >= current.deadline
+                     else "桌面操作已结束 / Session ended")
+            if current.error:
+                messagebox.showerror(title,current.error,parent=dialog)
             return
+        req, process = current.request, current.process
+        if req and not req.done.is_set() and not req.shown:
+            req.shown = True
+            prompt(current, req)
         sync_remote_buttons()
-        if phase != previous and phase in ("waiting", "connected"):
+        snapshot = (phase, process, current.control)
+        if snapshot != previous and phase in ("waiting", "connected"):
             display()
-        state = {"starting":"准备 / Starting","waiting":"待接入 / Waiting","connected":"已连接 / Connected"}
-        mode = "可操作 / Interact" if share.control else "只读 / View"
-        status.set(f"{state[phase]} · {mode} · PID {share.process.pid} · {max(0,int(share.deadline-time.monotonic()))}s")
-        if phase != previous or time.monotonic() >= copied_until:
-            hint.set({"starting":"准备中 / Starting", "waiting":"限一次连接 / Single use",
-                      "connected":"已接入 / In use"}[phase])
-        dialog.after(300, lambda: monitor(current, phase))
+        state = {"starting":"准备中 / Starting","waiting":"待接入 / Waiting","connected":"已连接 / Connected"}
+        if process is None:
+            mode = "等待确认 / Approval" if req else (
+                "按应用授权 / Per app" if current.can_control else "仅查看 / View only")
+        else:
+            mode = ("可操作" if current.control else "只读") + f" · PID {process.pid}"
+        status.set(f"{state[phase]} · {mode} · {max(0,int(current.deadline-time.monotonic()))}s")
+        if snapshot != previous or time.monotonic() >= copied_until:
+            if phase == "waiting":
+                hint.set("请复制 AI 接入信息 / Copy AI connection" if current.can_control else
+                         "需普通权限才能操作 / View only")
+            elif process is None and phase == "connected":
+                hint.set("在本机确认应用 / Approve here" if req else "等待 AI 查找应用 / Finding app")
+            elif process is not None:
+                hint.set("授权一个应用 / One app only")
+            else:
+                hint.set("准备中 / Starting")
+        dialog.after(250,lambda:monitor(current,snapshot))
 
-    def choose():
+    def enable():
+        nonlocal share
         account = connection.get("account")
         try:
             if not endpoint() or not cs.desktop_open() or not authorized(account):
                 raise ValueError("请解锁此桌面，确认远程账号和 SSH 服务已启用。\nUnlock this desktop and check SSH access.")
-            cs.account_sid(account)
             if not rt.installed(root):
                 operate("share")
                 return
-            options = cs.windows()
-            if not options:
-                raise ValueError("请先打开要共享的应用。/ Open an application to share first.")
-            elevated = cs.identity()[1]
+            if not cs.psutil:
+                raise ValueError("缺少 psutil / Install psutil")
+            share = cs.Share(account, authorized)
+            share.start()
         except Exception as exc:
             messagebox.showerror(title,str(exc),parent=dialog)
             return
-        win = tk.Toplevel(dialog)
-        win.title("临时共享应用 / Share one app")
-        win.transient(dialog)
-        win.grab_set()
-        ttk.Label(win,text=f"SSH · {account}   |   10 分钟 / minutes   |   一次连接 / One connection",
-                  padding=10).pack(anchor="w")
-        box = tk.Listbox(win,width=82,height=10,exportselection=False)
-        for _, label in options:
-            box.insert("end",label)
-        box.pack(fill="both",expand=True,padx=10)
-        allow = tk.BooleanVar(master=win)
-        edit = ttk.Checkbutton(win,text="允许点击和输入 / Allow interaction",variable=allow)
-        edit.pack(anchor="w",padx=10,pady=(8,0))
-        if elevated:
-            edit.state(["disabled"])
-        ttk.Label(win,justify="left",wraplength=580,padding=10,text=(
-            ("当前 WBSM 已提权，仅允许查看。使用普通权限启动 WBSM 才能操作。\n"
-             "Elevated WBSM is view-only. Run as a standard user to interact.\n" if elevated else "")+
-            "所选进程的所有窗口可能可见。此 SSH 账号的密钥共用权限，请勿共享终端、密码或敏感内容。\n"
-            "All windows of this process may be visible to this SSH account. Do not share shells or secrets.\n"
-            "锁屏、关闭远程运维或点击停止即结束。Lock the screen, close Remote Access or stop to end.")).pack(anchor="w")
-        def grant():
-            nonlocal share
-            if not box.curselection():
-                return
-            proc, label = options[box.curselection()[0]]
-            if allow.get() and not messagebox.askyesno(title,
-                    f"{account} → {label}\n将以你的桌面权限操作此应用，可能修改或删除数据。继续？\n"
-                    "Allow changes in this app under your desktop identity?",parent=win,default="no"):
-                return
-            try:
-                if not proc.is_running() or not authorized(account):
-                    raise ValueError("应用或账号已变化 / App or account changed")
-                share = cs.Share(account,proc,allow.get(),authorized)
-                share.start()
-            except Exception as exc:
-                messagebox.showerror(title,str(exc),parent=win)
-                return
-            win.destroy()
-            update()
-            monitor(share)
-        row = ttk.Frame(win,padding=8)
-        row.pack(fill="x")
-        ttk.Button(row,text="取消 / Cancel",command=win.destroy).pack(side="right")
-        confirm = ttk.Button(row,text="开始共享 / Share",command=grant,state="disabled")
-        confirm.pack(side="right",padx=6)
-        box.bind("<<ListboxSelect>>", lambda _: confirm.state(["!disabled" if box.curselection() else "disabled"]))
+        update()
+        monitor(share)
 
     def remote_config(as_command=False):
         nonlocal copied_until
@@ -233,8 +249,8 @@ def attach(dialog, connection, service, authorized, copy, handoff, display, endp
             copied_until = time.monotonic() + 3
             hint.set("已复制 Codex 命令 / Copied" if as_command else "已复制远程 MCP / Copied")
         else:
-            messagebox.showinfo(title,"请先共享应用并确认 SSH 地址，已连接的会话不能重复使用。\n"
-                                "Share an app and check the SSH endpoint first. A connection is single-use.",parent=dialog)
+            messagebox.showinfo(title,"请先启用桌面操作并确认 SSH 地址，已连接的会话不能重复使用。\n"
+                                "Enable desktop and check the SSH endpoint first. A connection is single-use.",parent=dialog)
 
     def button(row, text, command):
         b=ttk.Button(row,text=text,command=command)
@@ -246,7 +262,7 @@ def attach(dialog, connection, service, authorized, copy, handoff, display, endp
     local = button(setup,"本机配置 / Local MCP",lambda:operate("copy"))
     remove = button(setup,"卸载 Cua / Remove",lambda:operate("remove"))
     ttk.Label(setup,textvariable=status).pack(side="left")
-    select = button(sharing,"",choose)
+    select = button(sharing,"",enable)
     picker = ttk.Combobox(sharing, width=21, state="disabled")
     picker.pack(side="left",padx=(0,5))
     picker.bind("<<ComboboxSelected>>", lambda _: display())

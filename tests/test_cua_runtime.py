@@ -225,16 +225,72 @@ class DesktopTests(unittest.TestCase):
         self.assertFalse(desktop_mcp.has_installation(root))
         self.assertTrue(other.is_file())
 
+    def test_discovery_does_not_disclose_window_title_or_accept_raw_pid(self):
+        cs = self.cs
+        app = Mock(pid=111)
+        app.name.return_value = "sample.exe"
+        label = "sample.exe · PID 111 · 腾讯 iOA confidential"
+        with patch.object(cs, "windows", return_value=[(app, label)]), \
+             patch.object(cs, "account_sid", return_value="S-1-5-11"):
+            share = cs.Share("wbsm-a", lambda _:True)
+            share.initialized = True
+            def call(name, **args):
+                msg = dict(method="tools/call", jsonrpc="2.0", id=5, params=dict(name=name, arguments=args))
+                return json.loads(share._dispatch(None, msg))["result"]
+            self.assertFalse(cs.discover(" "))
+            self.assertFalse(cs.discover("*"))
+            self.assertFalse(cs.discover("unknown"))
+            results = call("find_app", query="ioa")
+            self.assertNotIn("confidential", str(results))
+            row = json.loads(results["content"][0]["text"])[0]
+            self.assertEqual(set(row), {"ref", "app"})
+            self.assertTrue(call("request_app", ref="111", permission="interact")["isError"])
+            self.assertTrue(call("computer")["isError"])
+            self.assertIsNone(share.driver)
+            call("find_app", query="sample")
+            self.assertTrue(call("request_app", ref=row["ref"], permission="view")["isError"])
+            app.is_running.return_value = False
+            self.assertTrue(call("request_app", ref=next(iter(share.matches)), permission="view")["isError"])
+            self.assertIsNone(share.request)
+
+    def test_interaction_can_only_be_granted_for_eligible_request(self):
+        cs = self.cs
+        for requested, reason in [(False, ""), (True, "elevated app")]:
+            req = cs.Request(Mock(), "title", requested, reason)
+            req.decide("interact")
+            self.assertIsNone(req.decision)
+        req = cs.Request(Mock(), "title", True, "")
+        req.decide("view")
+        req.decide("interact")
+        self.assertEqual(req.decision, "view")
+        with patch.object(cs, "identity", return_value=("sid",True)), \
+             patch.object(cs.standard, "can_interact", return_value=True), \
+             patch.object(cs.standard, "standard_target", return_value=False) as target:
+            self.assertTrue(cs.interact_reason(Mock(pid=22)))
+            target.return_value = True
+            self.assertFalse(cs.interact_reason(Mock(pid=22)))
+
+    def test_discovery_instructions(self):
+        cs = self.cs
+        for phase in ("waiting", "connected"):
+            text = cs.instructions(dict(remote=phase, permission="discover"))
+            self.assertIn("find_app", text)
+            self.assertIn("request_app", text)
+            self.assertNotIn("PID None", text)
+
     def test_account_changed_lock_and_expiry(self):
         cs=self.cs
         with patch.object(cs,"account_sid",return_value="S-1-5-123") as sid, \
                 patch.object(cs,"desktop_open",return_value=True) as desktop, \
                 patch.object(cs,"identity",return_value=("S-1-5-999",False)) as ident:
             grant=Mock(return_value=True)
-            share=cs.Share("wbsm-a",Mock(),True,grant)
-            self.assertTrue(share.valid())
-            ident.return_value=("S-1-5-999",True)
-            self.assertFalse(share.valid())
+            share=cs.Share("wbsm-a",grant)
+            share.process, share.control = Mock(), True
+            with patch.object(cs.standard, "standard_target", return_value=True), \
+                    patch.object(cs.standard, "can_interact", side_effect=lambda elevated:not elevated):
+                self.assertTrue(share.valid())
+                ident.return_value=("S-1-5-999",True)
+                self.assertFalse(share.valid())
             share.control=False
             self.assertTrue(share.valid())
             desktop.return_value=False
