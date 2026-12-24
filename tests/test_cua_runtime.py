@@ -162,6 +162,69 @@ class DesktopTests(unittest.TestCase):
         self.assertNotIn("password",json.dumps(config))
         self.assertRaises(ValueError,self.cs.client_args,"bad")
 
+    def test_codex_session_is_restricted_and_not_persistent(self):
+        name = "wbsm-cua-" + "f"*32
+        config = self.cs.ssh_config("wbsm-test", "host.local", 2222, name)
+        command = self.cs.codex_command(config, name)
+        self.assertTrue(command.startswith('codex -c "mcp_servers.wbsm-app-ffffffff='))
+        for option in ("StrictHostKeyChecking=yes", "BatchMode=yes", "ClearAllForwardings=yes", "ForwardAgent=no"):
+            self.assertIn(option, command)
+        self.assertNotIn("mcp add", command)
+        self.assertNotIn("password", command.lower())
+        config["mcpServers"]["wbsm-app"]["args"].append("$(hostname)")
+        self.assertRaises(ValueError, self.cs.codex_command, config, name)
+
+    def test_selected_route_and_share_permissions_in_handoff(self):
+        import remote_access as ra
+        conn = dict(account="ops", enabled=True, host="host", addresses=["192.0.2.10", "192.0.2.20"], ports=[2222])
+        share = Mock(state="waiting", account="ops", deadline=self.cs.time.monotonic()+120, control=True)
+        share.name = "wbsm-cua-" + "a"*32
+        share.process.pid = 135
+        share.stop.is_set.return_value = False
+        with patch.object(self.cs, "inventory", side_effect=lambda _: dict(installed=True)):
+            def info(**kwargs):
+                return ra._connection_handoff(conn, service_status="Running", app_share=share,
+                                              desktop_endpoint=("192.0.2.20", 2222), **kwargs)
+            result = info()
+            self.assertIn("最新 view", result["aiInstructions"])
+            desktop = result["desktopEnvironment"]
+            self.assertEqual(desktop["endpoint"], "192.0.2.20:2222")
+            self.assertIn("'192.0.2.20'", desktop["codexCommand"])
+            self.assertIn("192.0.2.20", desktop["mcpConfig"]["mcpServers"]["wbsm-app"]["args"])
+            self.assertIn("expiresAtUtc", desktop)
+            ts = info(tailscale={"name":"pc.example.ts.net","address":"100.64.1.2"})
+            self.assertIn("pc.example.ts.net", ts["desktopEnvironment"]["codexCommand"])
+            self.assertNotIn("192.0.2.20", ts["desktopEnvironment"]["codexCommand"])
+            share.control = False
+            self.assertIn("禁止点击", info()["aiInstructions"])
+            share.state = "connected"
+            self.assertIn("不要重复连接", info()["aiInstructions"])
+            self.assertNotIn("codexCommand", info()["desktopEnvironment"])
+            share.state = "waiting"
+            share.deadline = 0
+            self.assertNotIn("mcpConfig", info()["desktopEnvironment"])
+            self.assertNotIn("codexCommand", info()["desktopEnvironment"])
+
+    def test_legacy_windows_mcp_only_removes_existing_private_install(self):
+        import desktop_mcp
+        self.assertFalse(hasattr(desktop_mcp, "install"))
+        self.assertFalse(hasattr(desktop_mcp, "config"))
+        root = self.root / "Windows-MCP"
+        python = root / "python"
+        python.mkdir(parents=True)
+        self.assertFalse(desktop_mcp.has_installation(root))
+        desktop_mcp.uninstall(root)
+        self.assertTrue(python.is_dir())
+        other = root / "keep.txt"
+        other.touch()
+        driver = desktop_mcp.executable(root)
+        driver.parent.mkdir(parents=True)
+        driver.touch()
+        self.assertTrue(desktop_mcp.has_installation(root))
+        desktop_mcp.uninstall(root)
+        self.assertFalse(desktop_mcp.has_installation(root))
+        self.assertTrue(other.is_file())
+
     def test_account_changed_lock_and_expiry(self):
         cs=self.cs
         with patch.object(cs,"account_sid",return_value="S-1-5-123") as sid, \

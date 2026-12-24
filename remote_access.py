@@ -400,12 +400,17 @@ def _forward_handoff(connection):
         "目标端口只从 sshForwarding.ports 选择，确认目标服务和实例，实际请求验证，结束后关闭隧道。API 仍需按配置鉴权。")
 
 
-def _connection_handoff(connection, detected_public_ip=None, *, tailscale=None, service_status="Unknown", task_api=None,
-                        app_share=None):
-    addresses = connection.get("addresses") or []
-    hosts = addresses or [connection["host"]]
+def _ssh_endpoints(connection, tailscale=None):
+    hosts = connection.get("addresses") or [connection["host"]]
     if tailscale:
         hosts = list(dict.fromkeys(filter(None, (tailscale.get("name"), tailscale["address"]))))
+    return [(host, port) for host in hosts for port in (connection.get("ports") or [22])]
+
+
+def _connection_handoff(connection, detected_public_ip=None, *, tailscale=None, service_status="Unknown", task_api=None,
+                        app_share=None, desktop_endpoint=None):
+    addresses = connection.get("addresses") or []
+    endpoints = _ssh_endpoints(connection, tailscale)
     public_addresses = [
         address for address in addresses
         if ipaddress.IPv4Address(address).is_global and not ipaddress.IPv4Address(address).is_multicast
@@ -415,17 +420,24 @@ def _connection_handoff(connection, detected_public_ip=None, *, tailscale=None, 
     browser = _browser_handoff(account)
     desktop = cua_session.inventory(account)
     desktop["windowsMcpInstalled"] = desktop_mcp.is_ready(_desktop_mcp_root())
-    if (app_share and app_share.account == account and service_status == "Running"
+    if (desktop["installed"] and app_share and app_share.account == account and service_status == "Running"
             and connection.get("enabled") and not app_share.stop.is_set()
             and app_share.state in ("waiting","connected")):
         try:
-            if app_share.valid():
-                desktop.update(remote=app_share.state, processId=app_share.process.pid,
-                               permission="interact" if app_share.control else "view",
-                               expiresInSeconds=max(0,int(app_share.deadline-time.monotonic())))
-                if app_share.state=="waiting":
-                    desktop["mcpConfig"] = cua_session.ssh_config(account, hosts[0], ports[0], app_share.name)
-        except (OSError,ValueError):
+            if app_share.valid() and endpoints:
+                phase = app_share.state
+                remaining = min(cua_session.LIMIT, int(app_share.deadline - time.monotonic()))
+                if remaining > 0 and phase in ("waiting", "connected") and not app_share.stop.is_set():
+                    desktop.update(remote=phase, processId=app_share.process.pid,
+                                   permission="interact" if app_share.control else "view",
+                                   expiresInSeconds=remaining, singleUse=True,
+                                   expiresAtUtc=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time()+remaining)))
+                    if phase == "waiting":
+                        host, port = desktop_endpoint if desktop_endpoint in endpoints else endpoints[0]
+                        config = cua_session.ssh_config(account, host, port, app_share.name)
+                        command = cua_session.codex_command(config, app_share.name)
+                        desktop.update(endpoint=f"{host}:{port}", mcpConfig=config, codexCommand=command)
+        except (OSError, ValueError, TypeError, OverflowError):
             desktop["remote"] = "check-account-or-endpoint"
     try:
         detected_ip = ipaddress.ip_address(detected_public_ip)
@@ -461,8 +473,8 @@ def _connection_handoff(connection, detected_public_ip=None, *, tailscale=None, 
         "browserEnvironment": browser,
         "desktopEnvironment": desktop,
         "verification": connection.get("verification") or "Check SSH login and SFTP from the development machine.",
-        "sshCommands": [f"ssh -p {port} -l {account} {host}" for host in hosts for port in ports],
-        "sftpCommands": [f"sftp -P {port} {account}@{host}" for host in hosts for port in ports],
+        "sshCommands": [f"ssh -p {port} -l {account} {host}" for host, port in endpoints],
+        "sftpCommands": [f"sftp -P {port} {account}@{host}" for host, port in endpoints],
         "aiInstructions": (
             f"请连接 Windows 主机 {connection['host']}，使用账号 {account}。"
             + (_TAILSCALE_SETUP if tailscale else
@@ -490,14 +502,9 @@ def _connection_handoff(connection, detected_public_ip=None, *, tailscale=None, 
             "如果 API 停止、状态未知或健康检查失败，可以先在授权目录保存并试跑脚本。"
             "请说明任务仍未登记，并提示操作者在主界面点「启动 API / MCP」或手工「添加」。"
             "登记后核对任务 ID 和执行状态。只有明确要求定时时才配置调度。"
-            + ("\n\n桌面应用仅在操作者明确共享后使用。先核对 SSH 主机指纹并完成密钥登录，"
-               "desktopEnvironment.mcpConfig 仅用于本次单应用连接，可按已验证的入口替换地址和端口。"
-               "不要同时启动多个客户端。首次使用 computer 观察，view 仅查看，interact 才能按授权操作并复查。"
-               "未提供配置或已到期时请操作者在远程运维重新共享应用。禁止跨账号提权或操作系统授权弹窗。"
-               "网页优先用 Playwright。"
-               if desktop["installed"] else "")
+            + "\n\n桌面应用使用 WBSM 内置 Cua。网页巡检优先用 Playwright。" + cua_session.instructions(desktop)
             + (
-                "\n\n需要截图时，在远程 PowerShell 使用 browserEnvironment 的命令示例，"
+                "\n\n需要网页截图时，在远程 PowerShell 使用 browserEnvironment 的命令示例，"
                 "将示例网址替换为已获授权的目标。命令会返回 PNG 路径，再通过 SFTP 取回。"
                 "若 browserEnvironment 包含 skill 和 powerShellSessionCommand，按内置指南操作同一浏览器会话。"
                 "旧版需要识别元素、点击或输入时，可上传 Node.js 脚本，通过 nodeExecutable 启动，"
@@ -751,47 +758,43 @@ def show_remote_access(parent, get_public_ip=lambda: None, *, get_task_api=None)
         refresh_browser()
         show_result(connection_summary(connection))
 
-    def change_desktop_mcp(*, uninstall=False):
-        if uninstall and not messagebox.askyesno(
+    def uninstall_legacy_mcp():
+        if not messagebox.askyesno(
             dialog.title(),
-            "卸载 WBSM 安装的本机 Windows-MCP？请先关闭正在使用它的 AI 客户端会话。\n"
-            "Uninstall the WBSM-managed Windows-MCP? Close AI client sessions using it first.",
-            parent=dialog,
+            "卸载旧版 WBSM 托管的 Windows-MCP？请先关闭使用它的会话。Cua 和客户端配置不受影响。\n"
+            "Close sessions using Windows-MCP first. Remove the legacy runtime? Cua and client settings are kept.",
+            parent=dialog, default="no",
         ):
             return
         root = _desktop_mcp_root()
         reports = queue.Queue()
-        install_mcp_button.state(["disabled"])
         uninstall_mcp_button.state(["disabled"])
-        mcp_status.set("正在准备 / Preparing…")
+        mcp_status.configure(text="正在卸载 / Removing…")
 
         def run():
             try:
-                if uninstall:
-                    desktop_mcp.uninstall(root)
-                else:
-                    desktop_mcp.install(root, lambda phase, detail: reports.put((False, f"{phase}: {detail}")))
-                reports.put((True, ""))
+                desktop_mcp.uninstall(root)
+                reports.put(None)
             except Exception as error:
-                reports.put((True, str(error)))
+                reports.put(str(error))
 
-        def poll_install():
-            while not reports.empty():
-                finished, result = reports.get_nowait()
-                if finished:
-                    install_mcp_button.state(["!disabled"])
-                    if desktop_mcp.has_installation(root):
-                        uninstall_mcp_button.state(["!disabled"])
-                    mcp_status.set("操作失败 / Failed" if result else
-                                   "已卸载 / Uninstalled" if uninstall else "已安装 / Installed")
-                    if result:
-                        messagebox.showerror(dialog.title(), result, parent=dialog)
-                    return
-                mcp_status.set(result)
-            dialog.after(150, poll_install)
+        def poll_remove():
+            try:
+                error = reports.get_nowait()
+            except queue.Empty:
+                dialog.after(150, poll_remove)
+                return
+            if error:
+                uninstall_mcp_button.state(["!disabled"])
+                mcp_status.configure(text="卸载失败 / Failed")
+                messagebox.showerror(dialog.title(), error, parent=dialog)
+                return
+            mcp_bar.destroy()
+            if connection:
+                show_result(connection_summary(connection))
 
         threading.Thread(target=run, daemon=True).start()
-        dialog.after(150, poll_install)
+        dialog.after(150, poll_remove)
 
     port_status = tk.StringVar(master=dialog, value="SSH/SFTP: —")
 
@@ -837,6 +840,7 @@ def show_remote_access(parent, get_public_ip=lambda: None, *, get_task_api=None)
             service_status=current_service_status,
             task_api=get_task_api() if get_task_api is not None else None,
             app_share=get_share(),
+            desktop_endpoint=get_desktop_endpoint(),
         )
 
     def copy_connection():
@@ -1650,6 +1654,7 @@ def show_remote_access(parent, get_public_ip=lambda: None, *, get_task_api=None)
     tailscale_status = tk.StringVar(master=dialog)
 
     def refresh_selected_address():
+        refresh_cua()
         if connection:
             show_result(connection_summary(connection))
 
@@ -1796,36 +1801,31 @@ def show_remote_access(parent, get_public_ip=lambda: None, *, get_task_api=None)
         browser_bar, text="卸载浏览器环境 / Uninstall Browser", command=uninstall_browser,
     )
     browser_remove_button.pack(side="left", padx=(0, 8))
-    mcp_bar = ttk.Frame(dialog)
-    mcp_bar.grid(row=8, column=0, sticky="w", padx=8, pady=(0, 6))
-    install_mcp_button = ttk.Button(
-        mcp_bar, text="安装本机 Windows-MCP / Install Local Windows-MCP", command=change_desktop_mcp,
-    )
-    install_mcp_button.pack(side="left", padx=(0, 8))
-    uninstall_mcp_button = ttk.Button(
-        mcp_bar, text="卸载 Windows-MCP / Uninstall Windows-MCP",
-        command=lambda: change_desktop_mcp(uninstall=True),
-    )
-    if not desktop_mcp.has_installation(_desktop_mcp_root()):
-        uninstall_mcp_button.state(["disabled"])
-    uninstall_mcp_button.pack(side="left", padx=(0, 8))
-    ttk.Button(
-        mcp_bar, text="复制配置 / Copy Configuration",
-        command=lambda: copy_text(json.dumps(desktop_mcp.config(_desktop_mcp_root()), ensure_ascii=False, indent=2)),
-    ).pack(side="left", padx=(0, 8))
-    mcp_status = tk.StringVar(
-        master=dialog, value="已安装 / Installed" if desktop_mcp.is_ready(_desktop_mcp_root()) else "",
-    )
-    ttk.Label(mcp_bar, textvariable=mcp_status).pack(side="left")
+    if desktop_mcp.has_installation(_desktop_mcp_root()):
+        mcp_bar = ttk.Frame(dialog)
+        mcp_bar.grid(row=9, column=0, sticky="w", padx=8, pady=(0, 6))
+        uninstall_mcp_button = ttk.Button(
+            mcp_bar, text="卸载 Windows-MCP / Uninstall Windows-MCP", command=uninstall_legacy_mcp,
+        )
+        uninstall_mcp_button.pack(side="left", padx=(0, 8))
+        mcp_status = ttk.Label(mcp_bar, text="旧版组件 / Legacy component")
+        mcp_status.pack(side="left")
     ttk.Label(browser_bar, textvariable=browser_status).pack(side="left")
     def can_share(account):
         saved = _load_connection_info(identity_only=True)
         return (bool(account) and saved.get("enabled") is True and saved.get("account")==account
                 and _service_status()=="Running")
 
-    refresh_cua, stop_cua, get_share = cua_ui.attach(
+    def desktop_endpoints():
+        route = tailscale if use_tailscale.get() else None
+        if not connection or (route and route.get("status") != "ready"):
+            return []
+        return _ssh_endpoints(connection, route)
+
+    refresh_cua, stop_cua, get_share, get_desktop_endpoint = cua_ui.attach(
         dialog, connection, lambda:current_service_status, can_share, copy_text,
         lambda:current_handoff(connection) if connection else None,
-        lambda:show_result(connection_summary(connection)) if connection else None)
+        lambda:show_result(connection_summary(connection)) if connection else None,
+        desktop_endpoints)
     start("status")
     refresh_tailscale()

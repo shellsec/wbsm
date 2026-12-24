@@ -174,18 +174,17 @@ With a session-capable runtime, **Copy AI Connection** includes the built-in WBS
 2. WBSM verifies a headless launch over local SSH as the remote account without asking for its password. **Ready** appears after verification.
 3. Select **Copy AI Connection**, share the screenshot example with the AI client, and retrieve the PNG via SFTP from the remote account's `WBSM-Screenshots` folder.
 
-### Windows-MCP desktop automation
+### Built-in Cua desktop tool · Share an app
 
-Install Windows-MCP on demand in **Remote Access**, then use **Copy Configuration** in an AI client on the same host. Windows-MCP uses stdio and requires an accessible interactive desktop session. **Uninstall Windows-MCP** removes the WBSM-managed components. If you added an entry to an AI client, remove that entry in the client.
+**Remote Access → Share app → select an app → Share → Copy AI Connection**. Use this for an open Windows application or a dialog on an attended desktop. Keep using Playwright for unattended web checks and screenshots.
 
-### Share one desktop app with an AI client (optional)
+1. **First use** requires an unlocked desktop, an enabled remote account and a running SSH service. WBSM includes the sharing controls and downloads, verifies and tests the [Cua Driver 0.85.0 prerelease](https://github.com/trycua/cua/releases/tag/cua-driver-rs-v0.85.0) on first use. Later shares reuse the driver. For offline setup, import the matching official ZIP. Preflight requires Windows 10 / Server 2016 or later on x86_64 or ARM64. Check the local verification result.
+2. **Scope** defaults to view only. All windows of the selected process may be visible. Interaction requires an explicit selection and confirmation and runs as the desktop user. Elevated WBSM sessions are view-only. Keep shells, passwords and sensitive windows private. The SSH account can differ from the desktop user. All keys for that SSH account share its permissions.
+3. **Choose an endpoint** reachable from the controller. Verify the SSH host key, record it in the controller's `known_hosts` and check noninteractive key login. An outbound IP does not establish inbound connectivity. Cua uses the existing SSH connection. No task API / MCP service, SSH forwarding, extra listening port or controller-side Cua installation is needed.
+4. **When Waiting, choose one method**. Run the command from **CLI** on the controller to start a new Codex CLI session with a temporary tool, or use **Copy SSH MCP** in a client supporting temporary stdio configuration. **Copy AI Connection** includes `desktopEnvironment.codexCommand`, `mcpConfig`, endpoint, PID, permissions and expiry. Open conversations do not load the tool automatically. Once connected, the commands are omitted. Do not forward or persist the temporary configuration.
+5. **Verify and stop**. Inspect the window with `computer({})` first. One connection per share, up to ten minutes. Stop, closing Remote Access, locking the screen, desktop or client disconnection, or application exit ends the share. Share again and copy fresh connection details to reconnect.
 
-Use Playwright for unattended web checks and screenshots. For an app on a signed-in Windows desktop, open **Remote Access → Install Cua → Share app**, select the application, then **Copy SSH MCP** or use `desktopEnvironment.mcpConfig` from **Copy AI Connection** in a stdio client.
-
-1. WBSM downloads and verifies the [Cua Driver 0.85.0 prerelease](https://github.com/trycua/cua/releases/tag/cua-driver-rs-v0.85.0) on demand. You can also import the matching Windows x86_64 / arm64 ZIP. Preflight requires Windows 10 / Server 2016 or later. Check the MCP verification result and desktop status. **Local MCP** gives a same-host client broader access than an app share. Keep that configuration local.
-2. Verify the SSH host key and key-based login from the client first. WBSM runs the driver on the interactive desktop and grants the designated local SSH account access to a temporary named pipe. The accounts can differ. No WBSM API, SSH forwarding or new network listener is required. All SSH keys for the account share its rights. Give the configuration only to a trusted operator.
-3. View-only by default. All windows of the selected process may be visible. Interaction requires local confirmation and can change data under the desktop user's identity. Avoid shells, privileged apps and sensitive windows. Elevated WBSM sessions allow viewing only.
-4. One connection per share, up to ten minutes. Keep the desktop unlocked and Remote Access open. Share again after stopping, locking, desktop or client disconnection, or application exit. **Remove Cua** removes only the managed driver. Remove any client configuration separately.
+**Local MCP** gives a same-host client broader access. Keep that configuration local. **Remove Cua** removes only the managed driver. A legacy WBSM-managed Windows-MCP installation shows only an uninstall option. Upgrades leave it and existing AI client settings intact. After uninstalling, remove any corresponding client entry yourself.
 
 ## Remote API and MCP
 

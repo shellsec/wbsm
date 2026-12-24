@@ -57,20 +57,19 @@ class BrowserRuntimeTests(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
 
-    def test_desktop_mcp_copy_uses_installed_executable_only_after_verification(self):
+    def test_legacy_mcp_remains_removable_without_a_verified_executable(self):
         executable = desktop_mcp.executable(self.root)
         executable.parent.mkdir(parents=True)
         executable.touch()
-        with patch.object(desktop_mcp.shutil, "which", return_value=None):
-            draft = desktop_mcp.config(self.root)["mcpServers"]["windows-mcp"]
-            self.assertEqual(draft["command"], "uvx")
-            self.assertEqual(draft["args"], [desktop_mcp.PACKAGE, "serve"])
-        with patch.object(desktop_mcp, "verify", return_value=21) as verify:
-            self.assertEqual(desktop_mcp.install(self.root, lambda *_: None), executable)
-            verify.assert_called_once()
-        ready = desktop_mcp.config(self.root)["mcpServers"]["windows-mcp"]
-        self.assertEqual(ready["command"], str(executable))
-        self.assertEqual(ready["args"], ["serve"])
+        self.assertTrue(desktop_mcp.has_installation(self.root))
+        self.assertFalse(desktop_mcp.is_ready(self.root))
+        executable.with_suffix(".verified").touch()
+        self.assertTrue(desktop_mcp.is_ready(self.root))
+        executable.unlink()
+        self.assertFalse(desktop_mcp.is_ready(self.root))
+        self.assertTrue(desktop_mcp.has_installation(self.root))
+        desktop_mcp.uninstall(self.root)
+        self.assertFalse(desktop_mcp.has_installation(self.root))
 
     def test_desktop_mcp_uninstall_removes_only_its_runtime(self):
         root = self.root / "Windows-MCP"

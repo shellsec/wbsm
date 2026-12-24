@@ -1,0 +1,115 @@
+"""Run with the official Cua driver ZIP. Uses disposable storage and a fake share."""
+from contextlib import ExitStack
+import json
+from pathlib import Path
+import shutil
+import sys
+import tempfile
+import threading
+import time
+import tkinter as tk
+from tkinter import ttk
+from unittest.mock import Mock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import cua_runtime as rt
+import cua_session as cs
+import desktop_mcp
+import remote_access as ra
+from smoke_key_manager import widgets
+
+
+def run(archive):
+    root = tk.Tk()
+    root.geometry("10x10")
+    root.update()
+    errors, copies = [], []
+    root.report_callback_exception = lambda *args: errors.append(args)
+
+    def button(prefix):
+        return next((w for w in widgets(root) if isinstance(w, ttk.Button)
+                     and w.cget("text").startswith(prefix)), None)
+
+    def until(check):
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            root.update()
+            assert not errors, errors
+            if check():
+                return
+            time.sleep(.03)
+        raise TimeoutError(check)
+
+    info = dict(enabled=True, host="test", account="wbsm-test", ports=[2222],
+                addresses=["192.0.2.1", "192.0.2.2"])
+    proc = Mock(pid=42)
+    share = Mock(state="waiting", account=info["account"], process=proc, control=False,
+                 stop=threading.Event(), deadline=time.monotonic()+600, error="")
+    share.name = "wbsm-cua-" + "a"*32
+
+    def end():
+        share.stop.set()
+        share.state = "ended"
+
+    share.close.side_effect = end
+    with ExitStack() as stack:
+        tmp = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        legacy = tmp / "Windows-MCP"
+        stub = desktop_mcp.executable(legacy)
+        stub.parent.mkdir(parents=True)
+        stub.touch()
+        for module, attr, value in [
+            (ra, "_desktop_mcp_root", legacy), (ra, "_load_connection_info", info),
+            (ra, "_service_status", "Running"), (ra, "_detect_tailscale", {"status": "missing"}),
+            (ra, "_configure", {"keys": []}), (rt, "home", tmp / "Cua"),
+            (cs, "desktop_open", True), (cs, "account_sid", "test"), (cs, "identity", ("test", False)),
+            (cs, "windows", [(proc, "test process")]), (cs, "Share", share),
+            (ra.messagebox, "askyesno", True), (tk.Misc, "clipboard_clear", None),
+        ]:
+            stack.enter_context(patch.object(module, attr, return_value=value))
+        for method in ("showerror", "showwarning", "showinfo"):
+            stack.enter_context(patch.object(ra.messagebox, method, side_effect=lambda *a, **k: errors.append(a)))
+        stack.enter_context(patch.object(tk.Misc, "clipboard_append", side_effect=copies.append))
+        download = stack.enter_context(patch.object(rt, "_download",
+            side_effect=lambda spec, dest, report: shutil.copyfile(archive, dest)))
+        stack.callback(root.destroy)
+        ra.show_remote_access(root)
+        until(lambda: button("共享应用").instate(["!disabled"]))
+        assert not button("安装本机 Windows-MCP") and not button("复制配置")
+        button("卸载 Windows-MCP").invoke()
+        until(lambda: not button("卸载 Windows-MCP"))
+        assert not stub.exists()
+        button("共享应用").invoke()
+        until(lambda: button("开始共享"))
+        box = next(w for w in widgets(root) if isinstance(w, tk.Listbox))
+        until(box.winfo_viewable)
+        box.selection_set(0)
+        box.event_generate("<<ListboxSelect>>", when="tail")
+        until(lambda: button("开始共享").instate(["!disabled"]))
+        button("开始共享").invoke()
+        until(lambda: button("复制 Codex").instate(["!disabled"]))
+        download.assert_called_once()
+        picker = next(w for w in widgets(root) if isinstance(w, ttk.Combobox)
+                      and "192.0.2.2:2222" in w.cget("values"))
+        picker.current(1)
+        picker.event_generate("<<ComboboxSelected>>")
+        button("复制 Codex").invoke()
+        button("复制远程 MCP").invoke()
+        button("复制 AI 接入信息").invoke()
+        until(lambda: len(copies) == 3)
+        desktop = json.loads(copies[2])["desktopEnvironment"]
+        assert desktop["endpoint"] == "192.0.2.2:2222" and desktop["permission"] == "view"
+        assert desktop["codexCommand"] == copies[0] and desktop["mcpConfig"] == json.loads(copies[1])
+        share.state = "connected"
+        until(lambda: button("复制 Codex").instate(["disabled"]))
+        assert button("复制远程 MCP").instate(["disabled"])
+        button("复制 AI 接入信息").invoke()
+        until(lambda: len(copies) == 4)
+        assert "codexCommand" not in copies[3] and "mcpConfig" not in copies[3]
+        button("停止 / Stop").invoke()
+        until(lambda: share.stop.is_set() and button("共享应用").instate(["!disabled"]))
+        print("Legacy removal, first-use setup, selection, SSH endpoint, all copy modes and stop OK")
+
+
+if __name__ == "__main__":
+    run(Path(sys.argv[1]))

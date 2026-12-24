@@ -12,42 +12,68 @@ import cua_runtime as rt
 import cua_session as cs
 
 
-def attach(dialog, connection, service, authorized, copy, handoff, display):
+def attach(dialog, connection, service, authorized, copy, handoff, display, endpoints=lambda: []):
     bar = ttk.Frame(dialog)
-    bar.grid(row=9, column=0, sticky="ew", padx=8, pady=(0, 6))
+    bar.grid(row=8, column=0, sticky="ew", padx=8, pady=(0, 6))
+    setup = ttk.Frame(bar)
+    setup.pack(anchor="w")
+    sharing = ttk.Frame(bar)
+    sharing.pack(anchor="w", pady=(3, 0))
     status = tk.StringVar(master=dialog)
+    hint = tk.StringVar(master=dialog)
     root = rt.home()
     share = None
     busy = False
     title = "桌面自动化 / Cua Driver"
+    choices = {}
+    copied_until = 0
+
+    def endpoint():
+        return choices.get(picker.get())
+
+    def sync_remote_buttons():
+        waiting = (share and share.state == "waiting" and not share.stop.is_set()
+                   and time.monotonic() < share.deadline and endpoint()
+                   and service() == "Running" and connection.get("enabled")
+                   and connection.get("account") == share.account)
+        for b in (remote, codex):
+            b.state(["!disabled" if waiting else "disabled"])
+        editable = waiting or not share or share.state == "ended"
+        picker.configure(state="readonly" if editable and len(choices)>1 else "disabled")
 
     def update():
         if busy:
             return
         ready = rt.installed(root)
         active = share and share.state != "ended"
-        remote.state(["!disabled" if active and share.state=="waiting" else "disabled"])
-        install.configure(text="检查 / Verify" if ready else "安装 Cua / Install Cua")
+        choices.clear()
+        choices.update({f"{host}:{port}": (host, port) for host, port in endpoints()})
+        picker.configure(values=list(choices))
+        if not endpoint():
+            picker.set(next(iter(choices), "—"))
+        sync_remote_buttons()
+        install.configure(text="检查 / Verify" if ready else "准备 Cua / Set up")
+        select.configure(text="共享应用 / Share app" if ready else "共享应用（首次下载）/ Share app")
+        available = rt.supported() and cs.desktop_open()
+        online = connection.get("enabled") and service()=="Running" and choices
         for button, enabled in ((install, not active and rt.supported()), (offline, not active and rt.supported()),
                                 (remove, not active and os.path.lexists(rt.executable(root).parent)),
-                                (local, ready), (select, ready and not active and connection.get("enabled")
-                                 and service()=="Running"), (end, active)):
+                                (local, ready and not active), (select, available and not active and online), (end, active)):
             button.state(["!disabled" if enabled else "disabled"])
         if active:
             return
-        if ready:
-            reason = "本机就绪 / Local"
-            if not cs.desktop_open():
-                reason = "桌面不可用 / Unavailable"
-                select.state(["disabled"])
-            elif not connection.get("enabled") or service() != "Running":
-                reason = "仅本机 / SSH off"
-            status.set(f"Cua {rt.VERSION} · {reason}")
+        status.set(f"Cua {rt.VERSION} · 已就绪 / Ready" if ready else
+                   "首次使用自动准备 / On demand" if rt.supported() else "系统不支持 / Unsupported")
+        if not available:
+            hint.set("需要可用且已解锁的桌面 / Interactive desktop required")
+        elif not online:
+            hint.set("请启用账号并检查 SSH 地址和服务 / Check SSH access")
         else:
-            status.set("未安装 / Not installed" if rt.supported() else "系统不支持 / Unsupported")
+            hint.set("共享后复制 AI 接入信息 / Share, then copy AI connection")
 
     def operate(action):
         nonlocal busy
+        account = connection.get("account")
         archive = None
         if action == "remove" and not messagebox.askyesno(title,
             "请先关闭 Cua 客户端。仅卸载 WBSM 管理的 Cua Driver？\n"
@@ -92,6 +118,11 @@ def attach(dialog, connection, service, authorized, copy, handoff, display):
                     status.set("已复制本机配置 / Copied local MCP")
                 elif kind == "error":
                     messagebox.showerror(title,value,parent=dialog)
+                elif action == "share":
+                    if account == connection.get("account") and endpoint():
+                        choose()
+                    else:
+                        messagebox.showinfo(title, "SSH 接入已变化，请重新共享。/ SSH access changed. Share again.", parent=dialog)
                 else:
                     display()
                 return
@@ -103,27 +134,43 @@ def attach(dialog, connection, service, authorized, copy, handoff, display):
         if share:
             share.close()
 
-    def monitor():
-        phase = share.state
+    def monitor(current, previous=None):
+        if current is not share:
+            return
+        phase = current.state
         if phase == "ended":
             update()
             display()
-            status.set("共享已结束 / Ended")
+            if time.monotonic() >= share.deadline:
+                hint.set("已到期，请重新共享 / Expired. Share again")
+            else:
+                hint.set("共享已结束 / Share ended")
             if share.error:
                 messagebox.showerror(title,share.error,parent=dialog)
             return
-        remote.state(["!disabled" if phase=="waiting" else "disabled"])
+        sync_remote_buttons()
+        if phase != previous and phase in ("waiting", "connected"):
+            display()
         state = {"starting":"准备 / Starting","waiting":"待接入 / Waiting","connected":"已连接 / Connected"}
-        status.set(f"{state[phase]} · PID {share.process.pid} · {max(0,int(share.deadline-time.monotonic()))}s")
-        dialog.after(300,monitor)
+        mode = "可操作 / Interact" if share.control else "只读 / View"
+        status.set(f"{state[phase]} · {mode} · PID {share.process.pid} · {max(0,int(share.deadline-time.monotonic()))}s")
+        if phase != previous or time.monotonic() >= copied_until:
+            hint.set({"starting":"准备中 / Starting", "waiting":"限一次连接 / Single use",
+                      "connected":"已接入 / In use"}[phase])
+        dialog.after(300, lambda: monitor(current, phase))
 
     def choose():
         account = connection.get("account")
         try:
-            if not cs.desktop_open() or not authorized(account):
+            if not endpoint() or not cs.desktop_open() or not authorized(account):
                 raise ValueError("请解锁此桌面，确认远程账号和 SSH 服务已启用。\nUnlock this desktop and check SSH access.")
             cs.account_sid(account)
+            if not rt.installed(root):
+                operate("share")
+                return
             options = cs.windows()
+            if not options:
+                raise ValueError("请先打开要共享的应用。/ Open an application to share first.")
             elevated = cs.identity()[1]
         except Exception as exc:
             messagebox.showerror(title,str(exc),parent=dialog)
@@ -168,34 +215,46 @@ def attach(dialog, connection, service, authorized, copy, handoff, display):
                 return
             win.destroy()
             update()
-            monitor()
+            monitor(share)
         row = ttk.Frame(win,padding=8)
         row.pack(fill="x")
         ttk.Button(row,text="取消 / Cancel",command=win.destroy).pack(side="right")
-        ttk.Button(row,text="开始共享 / Share",command=grant).pack(side="right",padx=6)
+        confirm = ttk.Button(row,text="开始共享 / Share",command=grant,state="disabled")
+        confirm.pack(side="right",padx=6)
+        box.bind("<<ListboxSelect>>", lambda _: confirm.state(["!disabled" if box.curselection() else "disabled"]))
 
-    def remote_config():
+    def remote_config(as_command=False):
+        nonlocal copied_until
         info = handoff()
-        config = (info or {}).get("desktopEnvironment",{}).get("mcpConfig")
-        if config:
-            copy(json.dumps(config,ensure_ascii=False,indent=2))
+        desktop = (info or {}).get("desktopEnvironment",{})
+        config = desktop.get("codexCommand" if as_command else "mcpConfig")
+        if config and desktop.get("remote") == "waiting":
+            copy(config if as_command else json.dumps(config,ensure_ascii=False,indent=2))
+            copied_until = time.monotonic() + 3
+            hint.set("已复制 Codex 命令 / Copied" if as_command else "已复制远程 MCP / Copied")
         else:
             messagebox.showinfo(title,"请先共享应用并确认 SSH 地址，已连接的会话不能重复使用。\n"
                                 "Share an app and check the SSH endpoint first. A connection is single-use.",parent=dialog)
 
-    def button(text, command):
-        b=ttk.Button(bar,text=text,command=command)
+    def button(row, text, command):
+        b=ttk.Button(row,text=text,command=command)
         b.pack(side="left",padx=(0,5))
         return b
-    install = button("",lambda:operate("install"))
-    offline = button("离线 ZIP / ZIP",lambda:operate("zip"))
-    local = button("本机配置 / Local MCP",lambda:operate("copy"))
-    select = button("共享应用 / Share app",choose)
-    remote = button("复制远程 MCP / Copy SSH MCP",remote_config)
-    end = button("停止 / Stop",end_share)
-    remove = button("卸载 Cua / Remove",lambda:operate("remove"))
-    buttons = (install,offline,local,select,remote,end,remove)
-    ttk.Label(bar,textvariable=status).pack(side="left")
+    ttk.Label(setup,text="Cua · 桌面 / Desktop").pack(side="left",padx=(0,6))
+    install = button(setup,"",lambda:operate("install"))
+    offline = button(setup,"离线 ZIP / ZIP",lambda:operate("zip"))
+    local = button(setup,"本机配置 / Local MCP",lambda:operate("copy"))
+    remove = button(setup,"卸载 Cua / Remove",lambda:operate("remove"))
+    ttk.Label(setup,textvariable=status).pack(side="left")
+    select = button(sharing,"",choose)
+    picker = ttk.Combobox(sharing, width=21, state="disabled")
+    picker.pack(side="left",padx=(0,5))
+    picker.bind("<<ComboboxSelected>>", lambda _: display())
+    codex = button(sharing,"复制 Codex 命令 / CLI",lambda:remote_config(True))
+    remote = button(sharing,"复制远程 MCP / Copy SSH MCP",remote_config)
+    end = button(sharing,"停止 / Stop",end_share)
+    buttons = (install,offline,local,select,remote,codex,end,remove)
+    ttk.Label(sharing,textvariable=hint).pack(side="left")
     dialog.bind("<Destroy>",lambda event:end_share() if event.widget==dialog else None,add="+")
     update()
-    return update, end_share, lambda: share
+    return update, end_share, lambda: share, endpoint
