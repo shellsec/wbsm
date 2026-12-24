@@ -6,6 +6,7 @@ import sys
 import tempfile
 import time
 import unittest
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import ai_operations as ops
@@ -51,6 +52,84 @@ class UpgradeTests(unittest.TestCase):
         self.assertEqual(self.sync(False)["status"], "updated")
         self.stop.assert_not_called()
         self.launch.assert_not_called()
+
+    def managed_sync(self, scope, settings, args):
+        proc = Mock()
+        proc.cmdline.return_value = [sys.executable, str(self.target), *args]
+        core = SimpleNamespace(
+            CONFIG_PATH=self.root / "config.json", API_SERVER_SCRIPT_NAME=self.target.name,
+            sys=SimpleNamespace(_MEIPASS=str(self.bundle.parent)), HAS_PSUTIL=True,
+            psutil=SimpleNamespace(Process=Mock(return_value=proc)),
+            API_BIND_HOSTS=main.API_BIND_HOSTS, api_server_launch_args=main.api_server_launch_args,
+            find_api_server_pids=Mock(side_effect=[[42], [42], []]),
+            read_api_server_launch_settings=Mock(return_value=settings),
+            stop_api_server_processes=self.stop, start_api_server=self.launch,
+            restore_bundled_api_server_script=main.restore_bundled_api_server_script,
+        )
+        with patch.dict(checks.RELEASES, {checks.digest(self.old): "test"}), \
+                patch.object(checks, "check_started", self.health):
+            return checks.update_api(core, None, scope)
+
+    def test_managed_launch_options_round_trip_through_sync(self):
+        for scope, enabled, confirmed in (("local", True, False), ("local", False, False),
+                                          ("network", True, False), ("network", True, True)):
+            with self.subTest(scope=scope, enabled=enabled, confirmed=confirmed):
+                self.target.write_bytes(self.old)
+                self.stop.reset_mock()
+                self.launch.reset_mock()
+                settings = dict(port=8765, auth_enabled=enabled, default_key_confirmed=confirmed,
+                                api_key="change-me-in-production" if confirmed else "custom-test-api-key")
+                with patch.object(main, "get_api_server_script_path", return_value=str(self.target)), \
+                        patch.object(main, "read_api_server_launch_settings", return_value=settings), \
+                        patch.object(main, "start_script") as launch:
+                    main.start_api_server(scope)
+                args = launch.call_args.kwargs["extra_args"].split()
+                result = self.managed_sync(scope, settings, args)
+                self.assertEqual(result["status"], "updated")
+                self.assertEqual((self.root / result["backup"]).read_bytes(), self.old)
+                self.stop.assert_called_once()
+                self.launch.assert_called_once_with(scope)
+
+    def test_custom_options_and_pending_settings_do_not_interrupt_api(self):
+        network = ["--docs", "--host", "0.0.0.0"]
+        normal = dict(port=8765, auth_enabled=True, api_key="custom-test-api-key")
+        for settings, args in (
+            (normal, ["--port", "9876", *network]),
+            (normal, ["--api-key", "private", *network]),
+            (normal, [*network, "--allow-default-key"]),
+            (normal, ["--docs", "--host", "127.0.0.1"]),
+            (normal, [*network, "--no-auth"]),
+            (dict(normal, api_key="change-me-in-production"), [*network, "--allow-default-key"]),
+            (dict(normal, api_key="invalid key with spaces"), network),
+            (dict(normal, auth_enabled=False), network),
+        ):
+            result = self.managed_sync("network", settings, args)
+            self.assertEqual(result["status"], "deferred")
+            self.assertNotIn("private", str(result))
+            self.assertEqual(self.target.read_bytes(), self.old)
+        self.stop.assert_not_called()
+        self.launch.assert_not_called()
+
+    def test_deferred_startup_is_nonblocking_and_manual_sync_explains_next_step(self):
+        app = Mock()
+        app._sync_busy = False
+        app._api_config = {"access_scope": "network"}
+        app._task_text.side_effect = lambda zh, en: zh
+        app.root.after.side_effect = lambda delay, callback: callback()
+        with patch.object(checks, "update_api", return_value={"status": "deferred", "reason": "arguments"}), \
+                patch.object(main.threading, "Thread") as thread, \
+                patch.object(main.messagebox, "showwarning") as warning, \
+                patch.object(main.messagebox, "showinfo") as info:
+            thread.side_effect = lambda target, daemon: SimpleNamespace(start=target)
+            main.BatchManagerApp._sync_api_component(app, app._launch_api_after_sync)
+            app._launch_api_after_sync.assert_not_called()
+            self.assertIn("继续运行", app.status_var.set.call_args.args[0])
+            self.assertFalse(app._sync_busy)
+            info.assert_not_called()
+            main.BatchManagerApp._sync_api_component(app)
+            info.assert_called_once()
+            self.assertIn("检测运行环境", info.call_args.args[1])
+            warning.assert_not_called()
 
     def test_unknown_preserved(self):
         self.target.write_bytes(b"custom")

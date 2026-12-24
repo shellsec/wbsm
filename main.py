@@ -2680,25 +2680,36 @@ def probe_api_python(executable: str) -> dict:
 API_BIND_HOSTS = {"local": "127.0.0.1", "network": "0.0.0.0"}
 
 
+def api_server_launch_args(access_scope, settings):
+    """The exact arguments WBSM can reproduce when restarting a managed API."""
+    host = API_BIND_HOSTS.get(access_scope, API_BIND_HOSTS["local"])
+    key = settings["api_key"]
+    enabled = settings["auth_enabled"]
+    confirmed = key == "change-me-in-production" and settings.get("default_key_confirmed") is True
+    if host == "0.0.0.0" and (not enabled or len(key) < 16 or any(c.isspace() for c in key)
+                              or (key == "change-me-in-production" and not confirmed)):
+        return None
+    args = ["--docs", "--host", host]
+    if not enabled:
+        args.append("--no-auth")
+    if host == "0.0.0.0" and confirmed:
+        args.append("--allow-default-key")
+    return args
+
+
 def start_api_server(access_scope="local") -> Optional[subprocess.Popen]:
     """启动 API 服务（默认 py 脚本，独立进程）。"""
     path = get_api_server_script_path()
     if not path:
         return None
     work_dir = str(Path(path).parent)
-    host = API_BIND_HOSTS.get(access_scope, API_BIND_HOSTS["local"])
     settings = read_api_server_launch_settings(path)
     key = settings["api_key"]
-    enabled = settings["auth_enabled"]
-    confirmed = key == "change-me-in-production" and settings.get("default_key_confirmed") is True
-    if host == "0.0.0.0" and (not enabled or len(key) < 16 or any(c.isspace() for c in key)
-                              or (key == "change-me-in-production" and not confirmed)):
+    args = api_server_launch_args(access_scope, settings)
+    if args is None:
         _set_start_error("Network access requires authentication and a custom API Key of at least 16 characters.")
         return None
-    args = f"--docs --host {host}" + ("" if enabled else " --no-auth")
-    if host == "0.0.0.0" and confirmed:
-        args += " --allow-default-key"
-    return start_script(path, work_dir, "python", detach_on_windows=True, extra_args=args,
+    return start_script(path, work_dir, "python", detach_on_windows=True, extra_args=" ".join(args),
                         env_vars=f"API_KEY={key}" if key else None)
 
 
@@ -6659,9 +6670,7 @@ class BatchManagerApp(TaskFeatureMixin):
             return
         if scope == "network":
             settings = read_api_server_launch_settings()
-            key = settings["api_key"]
-            if (not settings["auth_enabled"] or len(key) < 16 or any(c.isspace() for c in key)
-                    or (key == "change-me-in-production" and not settings.get("default_key_confirmed"))):
+            if api_server_launch_args(scope, settings) is None:
                 self._refresh_api_scope_picker()
                 messagebox.showwarning(
                     self._task_text("API / MCP 鉴权设置", "API / MCP Authentication"),
@@ -8172,6 +8181,20 @@ class BatchManagerApp(TaskFeatureMixin):
             if isinstance(result, Exception):
                 self._update_api_status_label(force_scan=True)
                 messagebox.showwarning("API / MCP", self._task_text("同步失败，请检查 API 状态。", "Sync failed. Check API status.") + "\n" + str(result), parent=self.root)
+                return
+            if result["status"] == "deferred":
+                self._update_api_status_label(force_scan=True)
+                reason = self._task_text(
+                    "请检查 API 访问范围和鉴权设置。", "Check the API access scope and authentication settings."
+                ) if result["reason"] == "settings" else self._task_text(
+                    "当前启动参数与 WBSM 设置不同。", "The running arguments differ from WBSM settings.")
+                text = self._task_text("API 继续运行，脚本更新已暂缓。", "API left running. Script update deferred. ") + reason
+                self.status_var.set(text)
+                if then is None:
+                    messagebox.showinfo("API / MCP", text + "\n" + self._task_text(
+                        "请先记录自定义参数，待允许中断时停止 API，再点「检测运行环境」更新，之后按原配置启动。",
+                        "Note custom options. When downtime is acceptable, stop the API, update via Check Environment, then start with the original settings."
+                    ), parent=self.root)
                 return
             if result.get("process"):
                 self._apply_api_start_result(result["process"], set_status=False)

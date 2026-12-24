@@ -9,6 +9,7 @@ import time
 
 # SHA-256 of LF-normalized, unmodified API scripts from project releases.
 RELEASES = {
+    "2ad09db4329c90877c90002090204ee221ccfa4e4f08f26162159951a43c0381": "1.3.73",
     "860073bea90e85f728c38b7a5afd4836110604c2ee95aa4e2c383a996847029a": "1.3.72",
     "c8054e2d58a9fe7a15dde8d2823b25277b41653121c080e93068273b8cc05e7b": "1.3.71",
     "00712c1ac974d9a0c3ac0b57a45550f335b44e3426960606732585edcfe0fd06": "1.3.69",
@@ -228,19 +229,21 @@ def update_api(core, owner, scope):
             raise RuntimeError("Cannot identify a single API instance")
         settings = core.read_api_server_launch_settings(str(target))
         if pids:
+            expected = core.api_server_launch_args(scope, settings)
+            if expected is None or scope not in core.API_BIND_HOSTS:
+                return {"status": "deferred", "reason": "settings"}
             cmd = core.psutil.Process(pids[0]).cmdline()
-            if (cmd[-3:] != ["--docs", "--host", core.API_BIND_HOSTS.get(scope)]
-                    and cmd[-4:] != ["--docs", "--host", core.API_BIND_HOSTS.get(scope), "--no-auth"]):
-                raise RuntimeError("Custom launch settings. Stop this API before syncing.")
-            if ("--no-auth" in cmd) == settings["auth_enabled"]:
-                raise RuntimeError("Authentication settings changed. Stop the API before syncing.")
-            if scope == "network" and (not settings["auth_enabled"] or len(settings["api_key"]) < 16
-                                       or (settings["api_key"] == "change-me-in-production" and not settings.get("default_key_confirmed"))):
-                raise RuntimeError("Check network API credentials before syncing.")
+            # Check the entire argument list: an extra --port or --api-key
+            # before --docs would be lost if we matched only the suffix.
+            if (cmd[2:] != expected or not Path(cmd[1]).is_absolute()
+                    or Path(cmd[1]).resolve() != target.resolve()):
+                return {"status": "deferred", "reason": "arguments"}
 
         def stop():
             if core.find_api_server_pids(owner) != pids:
                 raise RuntimeError("API process changed during update")
+            if core.read_api_server_launch_settings(str(target)) != settings:
+                raise RuntimeError("API settings changed during update")
             core.stop_api_server_processes(owner)
             if core.find_api_server_pids(owner):
                 raise RuntimeError("Could not stop the API")
