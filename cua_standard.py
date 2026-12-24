@@ -1,4 +1,4 @@
-"""Run the PID-scoped Cua worker with the desktop user's limited UAC token only."""
+"""Launch PID-scoped Cua at standard integrity under the same desktop user."""
 from contextlib import contextmanager, ExitStack
 import ctypes as c
 from ctypes import wintypes as w
@@ -16,6 +16,14 @@ adv = c.WinDLL("advapi32", use_last_error=True)
 kernel.GetCurrentProcess.restype = w.HANDLE
 kernel.OpenProcess.restype = w.HANDLE
 kernel.CloseHandle.argtypes = [w.HANDLE]
+adv.CreateRestrictedToken.argtypes = [
+    w.HANDLE, w.DWORD, w.DWORD, c.c_void_p, w.DWORD, c.c_void_p,
+    w.DWORD, c.c_void_p, c.POINTER(w.HANDLE),
+]
+
+
+class SidAttributes(c.Structure):
+    _fields_ = [("sid", c.c_void_p), ("attributes", w.DWORD)]
 
 
 def check(ok):
@@ -32,51 +40,107 @@ def number(token, kind):
     return info(token, kind, w.DWORD()).value
 
 
+def known_sid(kind):
+    buf = c.create_string_buffer(68)
+    check(adv.CreateWellKnownSid(kind, None, buf, c.byref(w.DWORD(len(buf)))))
+    return buf
+
+
 def standard(token):
     label = info(token, 25, c.create_string_buffer(128))  # TokenIntegrityLevel
-    medium = c.create_string_buffer(64)
-    length = w.DWORD(len(medium))
-    check(adv.CreateWellKnownSid(67, None, medium, c.byref(length)))  # WinMediumLabelSid
     return (not number(token, 20) and not number(token, 26)  # not elevated, no UIAccess
-            and bool(adv.EqualSid(c.c_void_p.from_buffer(label), medium)))
+            and bool(adv.EqualSid(c.c_void_p.from_buffer(label), known_sid(67))))
 
 
 @contextmanager
-def process_token(handle):
+def process_token(handle, access=8):
     token = w.HANDLE()
-    check(adv.OpenProcessToken(w.HANDLE(handle), 8, c.byref(token)))  # TOKEN_QUERY
+    check(adv.OpenProcessToken(w.HANDLE(handle), access, c.byref(token)))
     try:
         yield token
     finally:
         kernel.CloseHandle(token)
 
 
+def validate_worker(own, token):
+    user = info(own, 1, c.create_string_buffer(512))
+    other = info(token, 1, c.create_string_buffer(512))
+    if not (number(token, 8) == 1 and standard(token)
+            and number(own, 12) == number(token, 12)
+            and adv.EqualSid(c.c_void_p.from_buffer(user), c.c_void_p.from_buffer(other))):
+        raise PermissionError("无法验证同账号、同会话的普通权限 / Invalid worker identity")
+
+
 @contextmanager
 def limited_token():
-    # Only the limited half of our own split token. Never borrow another process's token.
     with process_token(kernel.GetCurrentProcess()) as own:
         if number(own, 18) != 2:  # TokenElevationTypeFull
             raise PermissionError("No split UAC token")
         limited = info(own, 19, w.HANDLE())
         try:
-            user = info(own, 1, c.create_string_buffer(512))
-            other = info(limited, 1, c.create_string_buffer(512))
-            if not (number(limited, 8) == 1 and number(limited, 18) == 3 and standard(limited)
-                    and number(own, 12) == number(limited, 12)
-                    and adv.EqualSid(c.c_void_p.from_buffer(user), c.c_void_p.from_buffer(other))):
-                raise PermissionError("Expected this user's limited desktop token")
+            if number(limited, 18) != 3:
+                raise PermissionError("No limited UAC token")
+            validate_worker(own, limited)
             yield limited
         finally:
             kernel.CloseHandle(limited)
 
 
+@contextmanager
+def restricted_token():
+    """Drop privileges from our own token only, including on desktops without split UAC."""
+    # The new handle inherits access rights. ADJUST_DEFAULT is needed to lower
+    # a high integrity label on the restricted copy, never on the parent.
+    with process_token(kernel.GetCurrentProcess(), 0x8B) as own:
+        restricted = w.HANDLE()
+        admins = known_sid(26)  # WinBuiltinAdministratorsSid
+        deny = SidAttributes(c.addressof(admins), 0)
+        # DISABLE_MAX_PRIVILEGE | LUA_TOKEN. Keep AppLocker and policy enforcement.
+        check(adv.CreateRestrictedToken(own, 0x5, 1, c.byref(deny), 0, None, 0, None, c.byref(restricted)))
+        try:
+            level = info(restricted, 25, c.create_string_buffer(128))
+            if adv.EqualSid(c.c_void_p.from_buffer(level), known_sid(68)):  # High -> Medium only
+                medium = known_sid(67)
+                label = SidAttributes(c.addressof(medium), 0x20)
+                check(adv.SetTokenInformation(restricted, 25, c.byref(label),
+                                              c.sizeof(label) + adv.GetLengthSid(medium)))
+            validate_worker(own, restricted)
+            yield restricted
+        finally:
+            kernel.CloseHandle(restricted)
+
+
+def failure_detail(exc):
+    code = getattr(exc, "winerror", None)
+    return f"WinError {code}" if code else str(exc)[:120] or type(exc).__name__
+
+
+def worker_mode(elevated, exe=None):
+    """When an EXE is supplied, prove that the exact launch method works before sharing."""
+    if not elevated:
+        with process_token(kernel.GetCurrentProcess()) as token:
+            if standard(token):
+                return "standard"
+        raise PermissionError("WBSM 权限不符合要求，请以普通用户运行 / Standard desktop required")
+    failures = []
+    for mode, factory in (("linked", limited_token), ("restricted", restricted_token)):
+        try:
+            if exe is None:
+                with factory():
+                    return mode
+            if check_limited_driver(exe, mode):
+                return mode
+            failures.append(f"{mode}: MCP handshake failed")
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            failures.append(f"{mode}: {failure_detail(exc)}")
+    raise PermissionError("Cua 普通权限验收失败 / Standard worker unavailable (" +
+                          ", ".join(failures) + ")")
+
+
 def can_interact(elevated):
     try:
-        if elevated:
-            with limited_token():
-                return True
-        with process_token(kernel.GetCurrentProcess()) as token:
-            return standard(token)
+        worker_mode(elevated)
+        return True
     except OSError:
         return False
 
@@ -124,10 +188,11 @@ class Worker:
 
 
 @contextmanager
-def limited_driver(exe, pid):
+def limited_driver(exe, pid, mode="linked"):
     """Only inherit the three stdio handles. Reject an unexpected child before any MCP I/O."""
     with ExitStack() as parent, ExitStack() as child:
-        token = child.enter_context(limited_token())
+        factory = {"linked": limited_token, "restricted": restricted_token}[mode]
+        token = child.enter_context(factory())
         r, w1 = os.pipe()
         read = child.enter_context(os.fdopen(r, "rb"))
         send = parent.enter_context(os.fdopen(w1, "wb"))
@@ -158,18 +223,17 @@ def limited_driver(exe, pid):
         driver = Worker(proc.process, send, receive)
         try:
             child.close()
-            with process_token(proc.process) as actual:
-                if not standard(actual):
-                    raise PermissionError("Cua did not start at standard integrity")
+            with process_token(proc.process) as actual, process_token(kernel.GetCurrentProcess()) as own:
+                validate_worker(own, actual)
             yield driver
         finally:
             driver.terminate()
             _winapi.WaitForSingleObject(proc.process, 3000)
 
 
-def check_limited_driver(exe):
+def check_limited_driver(exe, mode="linked"):
     """Prove the child can launch and talk over its restricted handles before offering input."""
-    with limited_driver(exe, os.getpid()) as driver:
+    with limited_driver(exe, os.getpid(), mode) as driver:
         timer = threading.Timer(10, driver.terminate)
         timer.start()
         try:

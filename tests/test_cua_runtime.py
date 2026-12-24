@@ -328,6 +328,54 @@ class DesktopTests(unittest.TestCase):
             target.return_value = True
             self.assertFalse(cs.interact_reason(Mock(pid=22)))
 
+    def test_worker_prefers_linked_token_and_retries_actual_launch(self):
+        std = self.cs.standard
+        exe = self.root / "cua-driver.exe"
+        with patch.object(std, "check_limited_driver", return_value=True) as probe:
+            self.assertEqual(std.worker_mode(True, exe), "linked")
+            probe.assert_called_once_with(exe, "linked")
+        with patch.object(std, "check_limited_driver", side_effect=[PermissionError("No split UAC token"), True]) as probe:
+            self.assertEqual(std.worker_mode(True, exe), "restricted")
+            self.assertEqual([call.args[1] for call in probe.call_args_list], ["linked", "restricted"])
+        with patch.object(std, "check_limited_driver", side_effect=[False, PermissionError("blocked")]):
+            with self.assertRaisesRegex(PermissionError, "linked: MCP handshake failed, restricted: blocked"):
+                std.worker_mode(True, exe)
+
+    def test_worker_rejects_wrong_session_user_or_elevation(self):
+        std = self.cs.standard
+        own, child = 10, 20
+        def number(token, kind):
+            return 1 if kind == 8 else token
+        with patch.object(std, "info", side_effect=lambda t,k,b:b), \
+             patch.object(std, "number", side_effect=number) as get, \
+             patch.object(std, "standard", return_value=True) as medium, \
+             patch.object(std.adv, "EqualSid", return_value=True) as same:
+            self.assertRaises(PermissionError, std.validate_worker, own, child)
+            get.side_effect = None
+            get.return_value = 1
+            same.return_value = False
+            self.assertRaises(PermissionError, std.validate_worker, own, child)
+            same.return_value = True
+            medium.return_value = False
+            self.assertRaises(PermissionError, std.validate_worker, own, child)
+            medium.return_value = True
+            std.validate_worker(own, child)
+
+    def test_unverified_direct_share_never_opens_pipe(self):
+        cs = self.cs
+        from contextlib import nullcontext
+        with patch.object(cs, "account_sid", return_value="S-1-5-11"), \
+             patch.object(cs, "identity", return_value=("S-1-5-99", True)), \
+             patch.object(rt, "_runtime_lock", return_value=nullcontext()), \
+             patch.object(rt, "_validate"), patch.object(cs, "create_pipe") as pipe, \
+             patch.object(cs.standard, "worker_mode", side_effect=PermissionError("restricted: WinError 5")):
+            share = cs.Share("wbsm-a", lambda _:True, apps={42:Mock()})
+            share._run()
+            pipe.assert_not_called()
+            self.assertEqual(share.state, "ended")
+            self.assertIn("WinError 5", share.error)
+            self.assertFalse(share.can_control)
+
     def test_discovery_instructions(self):
         cs = self.cs
         for phase in ("waiting", "connected"):

@@ -362,8 +362,11 @@ def discover(query, apps=None):
     return matches
 
 
-def interact_reason(process):
-    if not standard.can_interact(identity()[1]):
+def interact_reason(process, mode=None):
+    elevated = identity()[1]
+    if mode is not None and elevated != (mode in ("linked", "restricted")):
+        return "桌面权限已变化，请重新启用 / Desktop privileges changed"
+    if mode is None and not standard.can_interact(elevated):
         return "未获得当前账号的普通权限。请用普通用户启动 WBSM。/ No standard desktop token."
     if not standard.standard_target(process.pid):
         return "目标应用已提权或权限无法核实。请以普通权限打开应用。/ Check target privileges."
@@ -397,8 +400,9 @@ class Share:
         self.error = ""
         self.driver = self.process = self.request = None
         self.control = False
-        self.can_control = standard.can_interact(identity()[1])
-        self.view_reason = "" if self.can_control else "当前账号没有可用的普通权限 / No standard desktop token"
+        self.worker_mode = None
+        self.can_control = False
+        self.view_reason = ""
         self.matches = {}
         self.initialized = False
         self.attempts = 0
@@ -408,7 +412,7 @@ class Share:
                 and (self.process is None or self.process.is_running())
                 and (not self.preapproved or self.process is None or in_session(self.apps, self.process))
                 and desktop_open() and self.authorized(self.account) and self.sid == account_sid(self.account)
-                and (not self.control or (self.process is not None and not interact_reason(self.process))))
+                and (not self.control or (self.process is not None and not interact_reason(self.process, self.worker_mode))))
 
     def start(self):
         threading.Thread(target=self._run, name="cua-share", daemon=True).start()
@@ -427,15 +431,13 @@ class Share:
             with runtime._runtime_lock(root), ExitStack() as stack:
                 self.stack = stack
                 runtime._validate(self.exe.parent)
-                if self.can_control and identity()[1]:
-                    try:
-                        self.can_control = standard.check_limited_driver(self.exe)
-                    except (OSError, ValueError, KeyError, TypeError):
-                        self.can_control = False
-                    if not self.can_control:
-                        self.view_reason = "普通权限驱动启动失败，请用普通用户启动 WBSM / Standard driver unavailable"
+                try:
+                    self.worker_mode = standard.worker_mode(identity()[1], self.exe)
+                    self.can_control = True
+                except OSError as exc:
+                    self.view_reason = str(exc)
                 if self.preapproved and not self.can_control:
-                    raise PermissionError(self.view_reason + "。请在更多设置中使用逐次确认查看。")
+                    raise PermissionError(self.view_reason + "\n请用普通用户打开 WBSM 和目标应用，或在更多设置中逐次确认查看。")
                 # Read the driver's real schema via an isolated metadata-only probe.
                 # This probe has exited before the SSH pipe accepts a connection.
                 schema = runtime.check_stdio(self.exe, os.getpid(), return_schema=True)
@@ -479,10 +481,11 @@ class Share:
         runtime._validate(self.exe.parent)
         if self.preapproved and not in_session(self.apps, process):
             raise ValueError("应用或权限已变化，请重新启用 / App or permissions changed")
-        if not self.valid() or not process.is_running() or (control and interact_reason(process)):
+        if not self.valid() or not process.is_running() or (control and
+                (not self.can_control or not self.worker_mode or interact_reason(process, self.worker_mode))):
             raise ValueError("App or permissions changed")
-        if identity()[1] and self.can_control:
-            context = standard.limited_driver(self.exe, process.pid)
+        if self.worker_mode in ("linked", "restricted"):
+            context = standard.limited_driver(self.exe, process.pid, self.worker_mode)
         else:
             if control and identity()[1]:
                 raise PermissionError("Elevated interaction is disabled")
@@ -514,7 +517,7 @@ class Share:
             return result("Window changed. Search again.", True)
         self.matches.clear()
         self.attempts += 1
-        reason = self.view_reason or (interact_reason(process) if permission == "interact" else "")
+        reason = self.view_reason or (interact_reason(process, self.worker_mode) if permission == "interact" else "")
         if self.preapproved:
             if not self.valid() or not in_session(self.apps, process):
                 return result("App outside this session. Ask the operator to enable again.", True)
