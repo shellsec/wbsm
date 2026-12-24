@@ -253,6 +253,64 @@ class DesktopTests(unittest.TestCase):
             self.assertTrue(call("request_app", ref=next(iter(share.matches)), permission="view")["isError"])
             self.assertIsNone(share.request)
 
+    def test_direct_session_keeps_its_original_process_and_permissions(self):
+        cs = self.cs
+        app = Mock(pid=90)
+        app.name.return_value = "demo.exe"
+        app.is_running.return_value = True
+        replacement = Mock(pid=90)
+        replacement.name.return_value = "demo.exe"
+        shell = Mock(pid=91)
+        shell.name.return_value = "powershell.exe"
+        label = "demo.exe · PID 90 · Demo"
+        with patch.object(cs, "account_sid", return_value="S-1-5-11"), \
+             patch.object(cs, "windows", return_value=[(app,label),(shell,"shell")]) as windows, \
+             patch.object(cs, "desktop_open", return_value=True), \
+             patch.object(cs.standard, "standard_target", return_value=True) as medium:
+            apps = cs.session_apps()
+            self.assertEqual(apps,{90:app})
+            s = cs.Share("wbsm-a",lambda _:True,apps=apps)
+            s.initialized = True
+            apps.clear()
+            def call(name, **args):
+                msg = dict(method="tools/call", jsonrpc="2.0", id=5, params=dict(name=name, arguments=args))
+                return json.loads(s._dispatch(None, msg))["result"]
+            self.assertTrue(call("computer")["isError"])
+            call("find_app",query="demo")
+            ref = next(iter(s.matches))
+            with patch.object(s, "_connect") as connect:
+                medium.return_value = False
+                self.assertTrue(call("request_app", ref=ref, permission="view")["isError"])
+                medium.return_value = True
+                windows.return_value = [(replacement,label)]
+                call("find_app",query="demo")
+                self.assertFalse(s.matches)
+                windows.return_value = [(app,label)]
+                call("find_app",query="demo")
+                s.close()
+                self.assertTrue(call("request_app",ref=next(iter(s.matches)),permission="view")["isError"])
+                connect.assert_not_called()
+                self.assertIsNone(s.request)
+
+    def test_direct_ambiguous_and_empty_scope_fail_closed(self):
+        cs = self.cs
+        with patch.object(cs, "account_sid", return_value="S-1-5-11"), \
+             patch.object(cs.standard, "standard_target", return_value=True), \
+             patch.object(cs, "windows") as windows:
+            apps = {pid:Mock(pid=pid) for pid in (2,3)}
+            for app in apps.values():
+                app.name.return_value = "sample.exe"
+                app.is_running.return_value = True
+            windows.return_value = [(a, "sample") for a in apps.values()]
+            for scope in ({},apps):
+                share = cs.Share("wbsm-a",lambda _:True,apps=scope)
+                share.initialized = True
+                msg = dict(method="tools/call",jsonrpc="2.0",id=9,
+                           params=dict(name="find_app", arguments=dict(query="sample")))
+                share._dispatch(None,msg)
+                self.assertFalse(share.matches)
+                self.assertTrue(share.preapproved)
+
     def test_interaction_can_only_be_granted_for_eligible_request(self):
         cs = self.cs
         for requested, reason in [(False, ""), (True, "elevated app")]:

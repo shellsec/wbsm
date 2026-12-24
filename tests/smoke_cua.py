@@ -17,7 +17,7 @@ import cua_runtime as rt
 import cua_session as cs
 
 
-def run(folder, archive, control=False):
+def run(folder, archive, control=False, *, direct=False):
     rt.install(folder, print, archive)
     assert rt.installed(folder)
     assert rt.install(folder, print) == ["apps", "browser", "computer", "recording"]
@@ -33,7 +33,7 @@ def run(folder, archive, control=False):
                 time.sleep(.1)
             # A venv launcher may have a different PID than the actual window.
             pid = int((folder / "window.pid").read_text())
-            check_share(folder, account, psutil.Process(pid), control)
+            check_share(folder, account, psutil.Process(pid), control, direct)
         finally:
             (folder / "stop").touch()
             try:
@@ -80,7 +80,7 @@ def test_window(folder, control):
     root.mainloop()
 
 
-def check_share(folder, account, target, control):
+def check_share(folder, account, target, control, direct=False):
     replies = queue.Queue()
 
     def wait_until(check):
@@ -107,7 +107,12 @@ def check_share(folder, account, target, control):
             return response
 
     with patch.object(rt,"home",return_value=folder):
-        share = cs.Share(account,lambda name:name==account)
+        apps = None
+        if direct:
+            with patch.object(cs, "windows", return_value=[(target, "WBSM disposable test")]):
+                apps = cs.session_apps()
+            assert apps == {target.pid:target}
+        share = cs.Share(account,lambda name:name==account,apps=apps)
         share.start()
         proxy = None
         try:
@@ -134,10 +139,14 @@ def check_share(folder, account, target, control):
                 req = share.request
                 if req.process == target and req.control == control:
                     req.decide("interact" if control else "view")
-            threading.Thread(target=approve_test_app, daemon=True).start()
+            if not direct:
+                threading.Thread(target=approve_test_app, daemon=True).start()
             grant = send("tools/call",12,name="request_app",
                          arguments=dict(ref=ref,permission="interact" if control else "view"))
             assert not grant["result"]["isError"] and share.process == target and share.control == control, grant
+            if direct:
+                assert share.preapproved and share.request is None
+                print("Local enable consent, one-app binding without second dialog OK",flush=True)
             assert send("tools/call",13,name="find_app",arguments=dict(query="test"))["result"]["isError"]
             if not control:
                 assert send("tools/call",4,name="computer",arguments={"actions":[]})["result"]["isError"]
@@ -155,6 +164,7 @@ def check_share(folder, account, target, control):
                 print("Confirmed interaction in disposable text box",flush=True)
             proxy.stdin.close()
             wait_until(lambda: share.state=="ended")
+            assert not share.valid() and share.stop.is_set()
             print("SSH client disconnect ended the share",flush=True)
         finally:
             share.close()
@@ -169,4 +179,5 @@ if __name__=="__main__":
         test_window(Path(sys.argv[2]), bool(int(sys.argv[3])))
     else:
         with tempfile.TemporaryDirectory(dir="build") as temp:
-            run(Path(temp).resolve(),Path(sys.argv[1]).resolve(),control='--interact' in sys.argv)
+            run(Path(temp).resolve(),Path(sys.argv[1]).resolve(),control='--interact' in sys.argv,
+                direct='--direct' in sys.argv)

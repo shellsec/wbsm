@@ -125,13 +125,13 @@ Enable API authentication with a custom primary key. An independent **disk** key
 
 ### First-time setup
 
-1. Open **Remote Access → Enable** on the Windows target and confirm the address and port your development machine can reach.
+1. Open **Remote Access → Enable SSH** on the Windows target and confirm the address and port your development machine can reach.
 2. Click **Copy AI Connection** and paste the clipboard JSON into Codex or Claude Code. Invite it to verify the server fingerprint and match its local SSH key.
 3. If no authorized key is usable, paste the development machine’s `.pub` into **Remote Access → Manage Keys → Import Key**. Retry with the same key. Verify SSH with `hostname`, SFTP with `pwd`, and access to the actual project directory separately.
 
 | Target OS | How to connect |
 | --- | --- |
-| **Windows** | Open **Remote Access → Enable** in WBSM and approve the administrator prompt. WBSM configures OpenSSH Server and a dedicated standard account. The offline build includes the installer. Select **Copy AI Connection** and share the details with Codex or Claude Code on your development machine. |
+| **Windows** | Open **Remote Access → Enable SSH** in WBSM and approve the administrator prompt. WBSM configures OpenSSH Server and a dedicated standard account. The offline build includes the installer. Select **Copy AI Connection** and share the details with Codex or Claude Code on your development machine. |
 | **Linux / macOS** | Use the SSH/SFTP service already enabled on the target. The default port is **22**. No WBSM installation or platform-specific setup is needed. If the service uses a custom port, connect on that port. |
 
 ### Day-to-day use
@@ -140,11 +140,11 @@ Send the AI the copied connection details and your task. Codex and Claude Code c
 
 For an internet connection, include the verified external endpoint when the generated commands use a private address. Example: “Use only the verified public SSH/SFTP endpoint `203.0.113.10:5020`; skip the private address.” Confirm the inbound endpoint separately from the detected egress address `outboundPublicIp`.
 
-For production work, use **Remote Access → Copy Production Approval**, next to **Remove Remote Access**, and paste the instructions separately into the AI session. Read-only checks can proceed directly. Production changes require an operation plan and explicit approval. High-risk actions require an additional confirmation. The clipboard contains only the approval instructions; enforcement depends on the AI client and Windows permissions.
+For production work, use **Remote Access → More → Copy Production Approval**, next to **Remove Remote Access**, and paste the instructions separately into the AI session. Read-only checks can proceed directly. Production changes require an operation plan and explicit approval. High-risk actions require an additional confirmation. The clipboard contains only the approval instructions; enforcement depends on the AI client and Windows permissions.
 
 ### SSH forwarding
 
-1. In **Remote Access**, check **Enable forwarding**. If no destinations are saved, enter the target IPv4 address or DNS name and TCP port (default 22). Select **Apply** and confirm the SSH restart and Windows administrator prompt.
+1. In **Remote Access → More**, check **Enable forwarding**. If no destinations are saved, enter the target IPv4 address or DNS name and TCP port (default 22). Select **Apply** and confirm the SSH restart and Windows administrator prompt.
 2. Use **Targets** to add, edit or remove up to 32 destinations. Saving a nonempty list enables forwarding. Saving an empty list removes all destinations and disables forwarding. Unchecking the switch alone preserves the list.
 3. Reconnect existing sessions. The destinations apply to all keys of this managed account. AI handoff includes the list unless previously opted out. Existing global OpenSSH restrictions still apply. Wildcards and unspecified addresses are rejected. Use the same host spelling as the saved entry.
 
@@ -174,18 +174,20 @@ With a session-capable runtime, **Copy AI Connection** includes the built-in WBS
 2. WBSM verifies a headless launch over local SSH as the remote account without asking for its password. **Ready** appears after verification.
 3. Select **Copy AI Connection**, share the screenshot example with the AI client, and retrieve the PNG via SFTP from the remote account's `WBSM-Screenshots` folder.
 
-### Built-in Cua desktop tool · Find an app by name
+### Built-in Cua desktop tool
 
-**Remote Access → Enable desktop → Copy AI Connection → ask the AI to find an open app**. Use this for an open Windows application or a dialog on an attended desktop. Keep using Playwright for unattended web checks and screenshots.
+1. **Target PC**. Open the application first and leave the desktop unlocked. In **Remote Access**, select a reachable SSH address if several are listed, then click **Allow & copy**. Wait for **Waiting** and keep the window open.
+2. **Controller**. Paste the command into PowerShell and press Enter. Ask the new Codex CLI session to find the application and perform the task. If the machines do not share a clipboard, transfer the command privately. Do not publish or persist it.
 
-1. **First use** requires an unlocked desktop, an enabled remote account and a running SSH service. WBSM includes the sharing controls and downloads, verifies and tests the [Cua Driver 0.85.0 prerelease](https://github.com/trycua/cua/releases/tag/cua-driver-rs-v0.85.0) on first use. Later shares reuse the driver. For offline setup, import the matching official ZIP. Preflight requires Windows 10 / Server 2016 or later on x86_64 or ARM64. Check the local verification result.
-2. **Find and approve an app**. Ask the AI to find an open application, for example “Find Tencent iOA and check the sign-in screen.” The AI calls `find_app` with a name, then `request_app` with the matching reference. Search returns matching executable names and temporary references only. The target PC shows the application and title for local approval. Deny, allow viewing, or explicitly allow requested interaction. Unanswered requests expire after 45 seconds. All windows of the approved process may be visible. Do not approve shells or sensitive windows. Keys for the same SSH account share access.
-   - Elevated WBSM checks whether Windows can run the Cua worker with the same user's limited desktop token. If that check fails or the target is elevated or cannot be verified, only viewing is offered. To interact, run WBSM and the app as a standard user.
-3. **Choose an endpoint** reachable from the controller. Verify the SSH host key, record it in the controller's `known_hosts` and check noninteractive key login. An outbound IP does not establish inbound connectivity. Cua uses the existing SSH connection. No task API / MCP service, SSH forwarding, extra listening port or controller-side Cua installation is needed.
-4. **When Waiting, choose one method**. Run the command from **CLI** on the controller to start a new Codex CLI session with a temporary tool, or use **Copy SSH MCP** in a client supporting temporary stdio configuration. **Copy AI Connection** includes `desktopEnvironment.codexCommand`, `mcpConfig`, endpoint, discovery permissions and expiry. Open conversations do not load the tool automatically. Once connected, the commands are omitted. Do not forward or persist the temporary configuration.
-5. **Verify and stop**. After approval, check the granted permission and PID. Inspect the window with `computer({})` first. One approved app and one connection per share, up to ten minutes. Stop, closing Remote Access, locking the screen, desktop or client disconnection, or application exit ends the share. Share again and copy fresh connection details to reconnect.
+**Session scope**. The button allows the SSH account to bind one standard-user app already open at activation, inspect its windows and interact without another prompt. All keys for that account share this permission. Close sensitive windows first. One connection, up to ten minutes. New, restarted or elevated processes are excluded. Stop, closing Remote Access, locking the screen, disconnecting the desktop or client, or closing the app ends the session.
 
-**Local MCP** gives a same-host client broader access. Keep that configuration local. **Remove Cua** removes only the managed driver. A legacy WBSM-managed Windows-MCP installation shows only an uninstall option. Upgrades leave it and existing AI client settings intact. After uninstalling, remove any corresponding client entry yourself.
+**Ask first**. For per-app approval use **More → Ask first**, then copy the Codex command. Review the application and title on the target PC and deny, allow viewing or allow interaction. Unanswered requests expire after 45 seconds. Elevated WBSM verifies that it can run the driver with the same user's limited token. If that fails or the target is elevated, try view-only access with local approval.
+
+**First use** requires a verified SSH host key and noninteractive key login. WBSM prepares and verifies the [Cua Driver 0.85.0 prerelease](https://github.com/trycua/cua/releases/tag/cua-driver-rs-v0.85.0) on demand. Preflight requires Windows 10 / Server 2016 or later on x64 or ARM64. No new listening port, task API/MCP, SSH forwarding or controller-side Cua installation is needed. Use Playwright for unattended web checks.
+
+Other clients can use **More → Copy SSH MCP** or `desktopEnvironment.mcpConfig` from **Copy AI Connection**. The AI searches by name with `find_app`, binds a unique match with `request_app`, then inspects it with `computer({})`. Use one client only. Open conversations do not load new tools automatically.
+
+**More** also contains account, port, log, forwarding, Tailscale, offline ZIP and uninstall options. Keep the broader **Local MCP** configuration on the target PC. Uninstall removes only managed components. Remove any client configuration separately. Legacy Windows-MCP shows an uninstall option only if installed.
 
 ## Remote API and MCP
 

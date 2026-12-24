@@ -434,7 +434,7 @@ def _connection_handoff(connection, detected_public_ip=None, *, tailscale=None, 
                                    expiresInSeconds=remaining, singleUse=True,
                                    expiresAtUtc=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time()+remaining)))
                     if process is None:
-                        desktop.update(appDiscovery=True, requiresLocalApproval=True,
+                        desktop.update(appDiscovery=True, requiresLocalApproval=app_share.preapproved is not True,
                                        controlAllowed=bool(app_share.can_control))
                     else:
                         desktop["controlAllowed"] = bool(app_share.control)
@@ -636,6 +636,10 @@ def show_remote_access(parent, get_public_ip=lambda: None, *, get_task_api=None)
                 browser_status.set("已停止 / Stopped" if stopped else "未安装或未验收 / Not ready")
         browser_button.configure(text="修复或更新 / Repair or Update" if ready or stopped else
                                  "启用浏览器自动化 / Enable Browser Automation")
+        if ready or stopped:
+            browser_toggle_button.pack(side="left", before=browser_label, padx=(0, 8))
+        else:
+            browser_toggle_button.pack_forget()
         browser_button.state(["!disabled"] if account and not browser_busy else ["disabled"])
         browser_zip_button.state(["!disabled"] if account and not browser_busy else ["disabled"])
         browser_toggle_button.configure(text="继续接入 / Resume" if stopped else "停止新截图 / Stop New Captures")
@@ -1636,23 +1640,37 @@ def show_remote_access(parent, get_public_ip=lambda: None, *, get_task_api=None)
 
     buttons = ttk.Frame(dialog)
     buttons.grid(row=0, column=0, sticky="ew", padx=8, pady=(8, 0))
-    enable = ttk.Button(buttons, text="启用 / Enable", command=lambda: start("enable"))
-    disable = ttk.Button(buttons, text="禁用账号 / Disable Account", command=lambda: start("disable"))
+    details = ttk.LabelFrame(dialog, text="更多设置 / More settings", padding=5)
+    credentials = ttk.Frame(details)
+    credentials.pack(anchor="w")
+    ssh_options = ttk.Frame(details)
+    ssh_options.pack(anchor="w", pady=3)
+    def toggle_details():
+        if details.grid_info():
+            details.grid_remove()
+            more.configure(text="更多设置 ▾ / More")
+        else:
+            details.grid(row=9, column=0, sticky="ew", padx=8, pady=4)
+            more.configure(text="收起设置 ▴ / Less")
+    more = ttk.Button(buttons, text="更多设置 ▾ / More", command=toggle_details)
+    more.pack(side="right", padx=4)
+    enable = ttk.Button(buttons, text="启用 SSH / Enable SSH", command=lambda: start("enable"))
+    disable = ttk.Button(credentials, text="禁用账号 / Disable Account", command=lambda: start("disable"))
     enable.pack(side="left", padx=4)
     change_account = ttk.Button(
-        buttons, text="修改账号 / Account",
+        credentials, text="修改账号 / Account",
         command=lambda: edit_credential("rename", "修改账号 / Change account", "name"),
     )
     change_account.pack(side="left", padx=4)
     change_password = ttk.Button(
-        buttons, text="修改密码 / Password",
+        credentials, text="修改密码 / Password",
         command=lambda: edit_credential("password", "修改密码 / Change password", "password"),
     )
     change_password.pack(side="left", padx=4)
     disable.pack(side="left", padx=4)
     access_bar = ttk.Frame(dialog)
     access_bar.grid(row=3, column=0, sticky="ew", padx=8, pady=(6, 0))
-    tailscale_bar = ttk.Frame(access_bar)
+    tailscale_bar = ttk.Frame(details)
     tailscale_bar.pack(anchor="w")
     tailscale = {}
     tailscale_results = queue.Queue()
@@ -1702,12 +1720,12 @@ def show_remote_access(parent, get_public_ip=lambda: None, *, get_task_api=None)
     copy_bar = ttk.Frame(access_bar)
     copy_bar.pack(anchor="w")
     copy_account = ttk.Button(
-        copy_bar, text="复制账号 / Copy Account", command=lambda: copy_text(connection.get("account")),
+        credentials, text="复制账号 / Copy Account", command=lambda: copy_text(connection.get("account")),
     )
     copy_password = ttk.Button(
-        copy_bar, text="复制密码 / Copy Password", command=copy_current_password,
+        credentials, text="复制密码 / Copy Password", command=copy_current_password,
     )
-    copy_ssh = ttk.Button(copy_bar, text="复制 SSH 命令 / Copy SSH", command=copy_ssh_command)
+    copy_ssh = ttk.Button(credentials, text="复制 SSH 命令 / Copy SSH", command=copy_ssh_command)
     copy_button = ttk.Button(copy_bar, text="复制 AI 接入信息 / Copy AI Connection", command=copy_connection)
     for button in (copy_account, copy_password, copy_ssh, copy_button):
         button.state(["disabled"])
@@ -1719,16 +1737,16 @@ def show_remote_access(parent, get_public_ip=lambda: None, *, get_task_api=None)
     import_key.state(["disabled"])
     import_key.pack(side="left", padx=4)
     startup = ttk.Checkbutton(
-        dialog, text="随 WBSM 启动 / Start with WBSM",
+        buttons, text="随 WBSM 启动 / Start with WBSM",
         variable=start_with_app, command=change_startup,
     )
-    startup.grid(row=1, column=0, sticky="w", padx=8, pady=(6, 0))
+    startup.pack(side="left", padx=6)
 
     service_bar = ttk.Frame(dialog)
     service_bar.grid(row=2, column=0, sticky="ew", padx=8, pady=(6, 0))
     ttk.Label(service_bar, textvariable=service_status).pack(side="left", padx=(0, 8))
-    package_bar = ttk.Frame(dialog)
-    package_bar.grid(row=6, column=0, sticky="w", padx=8, pady=(0, 6))
+    package_bar = ttk.Frame(details)
+    package_bar.pack(anchor="w", pady=3)
     bundled = _bundled_installer()
     installer = bundled.name if bundled else ""
     match = re.search(r"-v([\d.]+)\.msi$", installer, re.IGNORECASE)
@@ -1746,39 +1764,34 @@ def show_remote_access(parent, get_public_ip=lambda: None, *, get_task_api=None)
 
     start_service = ttk.Button(service_bar, text="启动服务 / Start", command=lambda: control_service("service-start"))
     stop_service = ttk.Button(service_bar, text="停止服务 / Stop", command=lambda: control_service("service-stop"))
-    restart_service = ttk.Button(service_bar, text="重启服务 / Restart", command=lambda: control_service("service-restart"))
+    restart_service = ttk.Button(ssh_options, text="重启服务 / Restart", command=lambda: control_service("service-restart"))
     refresh_service = ttk.Button(service_bar, text="刷新 / Refresh", command=lambda: start("status"))
-    ssh_audit_button = ttk.Button(service_bar, text="SSH/SFTP 日志 / Logs", command=lambda: start("ssh-audit"))
+    ssh_audit_button = ttk.Button(ssh_options, text="SSH/SFTP 日志 / Logs", command=lambda: start("ssh-audit"))
     ttk.Label(service_bar, textvariable=port_status).pack(side="left", padx=(0, 4))
-    change_port = ttk.Button(service_bar, text="修改端口 / Change Port", command=edit_port)
+    change_port = ttk.Button(ssh_options, text="修改端口 / Change Port", command=edit_port)
     change_port.state(["disabled"])
     change_port.pack(side="left", padx=(0, 4))
     forward_enabled = tk.BooleanVar(dialog,False)
-    forward_button = ttk.Checkbutton(service_bar, text="启用 SSH 转发 / Enable forwarding",
+    forward_button = ttk.Checkbutton(ssh_options, text="启用 SSH 转发 / Enable forwarding",
                                      variable=forward_enabled,command=edit_forwarding)
     forward_button.pack(side="left", padx=(0,4))
     forward_button.state(["disabled"])
-    target_button = ttk.Button(service_bar,text="管理授权 / Targets",command=manage_targets)
+    target_button = ttk.Button(ssh_options,text="管理授权 / Targets",command=manage_targets)
     target_button.pack(side="left",padx=(0,4))
     target_button.state(["disabled"])
     for button in (start_service, stop_service, restart_service, refresh_service, ssh_audit_button):
         button.pack(side="left", padx=4)
     help_text = ttk.Label(
         dialog,
-        text=(
-            "关闭窗口后 SSH/SFTP 继续运行。「随 WBSM 启动」在打开程序时启动服务。\n"
-            "禁用账号会阻止该账号的新登录。停止服务会停止整台机器的 SSH/SFTP 接入。\n"
-            "Closing this window leaves SSH/SFTP running. Start with WBSM starts it when you open the app.\n"
-            "Disable Account blocks new logins for that account. Stop stops SSH/SFTP for everyone."
-        ),
-        wraplength=590,
+        text="关闭此窗口会结束桌面控制，SSH/SFTP 继续运行。 / Closing ends desktop control only.",
+        wraplength=720,
         justify="left",
     )
     help_text.grid(row=4, column=0, sticky="w", padx=8, pady=(8, 0))
-    cleanup_bar = ttk.Frame(dialog)
-    cleanup_bar.grid(row=5, column=0, sticky="ew", padx=8, pady=(6, 0))
+    cleanup_bar = ttk.Frame(details)
+    cleanup_bar.pack(anchor="w", pady=3)
     grant_directory = ttk.Button(
-        cleanup_bar, text="授权目录 / Directory Access",
+        copy_bar, text="授权目录 / Directory Access",
         command=lambda: start("list-directories", account=connection["account"]),
     )
     grant_directory.state(["disabled"])
@@ -1793,30 +1806,32 @@ def show_remote_access(parent, get_public_ip=lambda: None, *, get_task_api=None)
     ).pack(side="left", padx=4)
     browser_bar = ttk.Frame(dialog)
     browser_bar.grid(row=7, column=0, sticky="w", padx=8, pady=(0, 6))
+    browser_options = ttk.Frame(details)
+    browser_options.pack(anchor="w")
     browser_button = ttk.Button(
         browser_bar, text="安装浏览器环境 / Install Browser Environment", command=install_browser,
     )
     browser_button.pack(side="left", padx=(0, 8))
     browser_zip_button = ttk.Button(
-        browser_bar, text="离线安装 / Install from ZIP", command=install_browser_zip,
+        browser_options, text="浏览器离线安装 / Browser ZIP", command=install_browser_zip,
     )
     browser_zip_button.pack(side="left", padx=(0, 8))
     browser_toggle_button = ttk.Button(browser_bar, command=toggle_browser)
-    browser_toggle_button.pack(side="left", padx=(0, 8))
     browser_remove_button = ttk.Button(
-        browser_bar, text="卸载浏览器环境 / Uninstall Browser", command=uninstall_browser,
+        browser_options, text="卸载浏览器环境 / Uninstall Browser", command=uninstall_browser,
     )
     browser_remove_button.pack(side="left", padx=(0, 8))
     if desktop_mcp.has_installation(_desktop_mcp_root()):
-        mcp_bar = ttk.Frame(dialog)
-        mcp_bar.grid(row=9, column=0, sticky="w", padx=8, pady=(0, 6))
+        mcp_bar = ttk.Frame(details)
+        mcp_bar.pack(anchor="w", pady=3)
         uninstall_mcp_button = ttk.Button(
             mcp_bar, text="卸载 Windows-MCP / Uninstall Windows-MCP", command=uninstall_legacy_mcp,
         )
         uninstall_mcp_button.pack(side="left", padx=(0, 8))
         mcp_status = ttk.Label(mcp_bar, text="旧版组件 / Legacy component")
         mcp_status.pack(side="left")
-    ttk.Label(browser_bar, textvariable=browser_status).pack(side="left")
+    browser_label = ttk.Label(browser_bar, textvariable=browser_status)
+    browser_label.pack(side="left")
     def can_share(account):
         saved = _load_connection_info(identity_only=True)
         return (bool(account) and saved.get("enabled") is True and saved.get("account")==account
@@ -1832,6 +1847,6 @@ def show_remote_access(parent, get_public_ip=lambda: None, *, get_task_api=None)
         dialog, connection, lambda:current_service_status, can_share, copy_text,
         lambda:current_handoff(connection) if connection else None,
         lambda:show_result(connection_summary(connection)) if connection else None,
-        desktop_endpoints)
+        desktop_endpoints, extras=details)
     start("status")
     refresh_tailscale()
