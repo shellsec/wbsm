@@ -9,6 +9,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import zipfile
 
 from browser_runtime import _download, _regular, _runtime_lock
@@ -83,6 +84,18 @@ def local_config(root):
     return {"mcpServers": {"cua-driver": {"command": str(executable(root)), "args": ["mcp"], "env": ENV}}}
 
 
+def _retry_busy(operation, *args, **kwargs):
+    """Windows can briefly deny access after extracting or executing a binary."""
+    for delay in (0.1, 0.25, 0.5, 1, 2):
+        try:
+            return operation(*args, **kwargs)
+        except OSError as exc:
+            if getattr(exc, "winerror", None) not in (5, 32, 33, 145):
+                raise
+            time.sleep(delay)
+    return operation(*args, **kwargs)
+
+
 def check_stdio(exe, pid=None):
     """Negotiate real MCP without reading a user's windows or performing actions."""
     def rpc(method, **data):
@@ -90,20 +103,29 @@ def check_stdio(exe, pid=None):
     requests = rpc("initialize", id=1, params=dict(protocolVersion="2025-06-18", capabilities={},
                    clientInfo={"name": "WBSM", "version": "1"}))
     requests += rpc("notifications/initialized") + rpc("tools/list", id=2)
-    result = subprocess.run([str(exe), "mcp", *(["--pid", str(pid)] if pid else [])],
-                            cwd=exe.parent, input=requests.encode(), capture_output=True, timeout=15,
-                            env=dict(os.environ, **ENV), creationflags=subprocess.CREATE_NO_WINDOW)
-    messages = {r.get("id"): r.get("result", {}) for r in map(json.loads, result.stdout.splitlines())}
-    info = messages.get(1, {}).get("serverInfo", {})
-    tools = {t["name"] for t in messages.get(2, {}).get("tools", [])}
-    if (result.returncode or info.get("name") != "cua-driver" or info.get("version") != VERSION
+    mode = "单应用 / App" if pid else "本机 / Local"
+    try:
+        result = _retry_busy(subprocess.run, [str(exe), "mcp", *(["--pid", str(pid)] if pid else [])],
+                             cwd=exe.parent, input=requests.encode(), capture_output=True, timeout=15,
+                             env=dict(os.environ, **ENV), creationflags=subprocess.CREATE_NO_WINDOW)
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(f"Cua MCP · {mode} · 验收超时 / Timed out (15s)") from exc
+    except OSError as exc:
+        raise RuntimeError(f"Cua MCP · {mode} · 启动失败 / Launch failed: {exc}") from exc
+    try:
+        messages = {r.get("id"): r.get("result", {}) for r in map(json.loads, result.stdout.splitlines())}
+        info = messages.get(1, {}).get("serverInfo", {})
+        tools = {t["name"] for t in messages.get(2, {}).get("tools", [])}
+    except (ValueError, AttributeError, KeyError, TypeError) as exc:
+        raise RuntimeError(f"Cua MCP · {mode} · 响应无效 / Invalid response ({result.returncode})") from exc
+    if (result.returncode or not isinstance(info, dict) or info.get("name") != "cua-driver" or info.get("version") != VERSION
             or not (tools == {"computer"} if pid else {"computer", "apps"} <= tools)):
-        raise RuntimeError(f"Cua MCP 验收失败 / Verification failed ({result.returncode})")
+        raise RuntimeError(f"Cua MCP · {mode} · 验收失败 / Verification failed (exit {result.returncode})")
     return sorted(tools)
 
 
 def verify(path):
-    _validate(path)
+    _retry_busy(_validate, path)
     tools = check_stdio(path / FILES[0])
     check_stdio(path / FILES[0], os.getpid())
     return tools
@@ -111,6 +133,7 @@ def verify(path):
 
 def install(root, report, offline=None):
     spec = artifact()
+    root = Path(root).absolute()
     root.mkdir(parents=True, exist_ok=True)
     with _runtime_lock(root):
         dest = executable(root).parent
@@ -122,8 +145,12 @@ def install(root, report, offline=None):
                 return verify(dest)
             except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
                 pass
-        with tempfile.TemporaryDirectory(dir=root) as temp:
-            work = Path(temp)
+        # Python 3.10 TemporaryDirectory can recurse into a locked EXE as if
+        # it were a directory, masking the actual error with WinError 267.
+        work = Path(tempfile.mkdtemp(prefix=".cua-install-", dir=root))
+        old, marker = work / "old", root / "verified"
+        preserve_work = False
+        try:
             archive = work / "driver.zip"
             if offline:
                 report("verify ZIP", VERSION)
@@ -142,22 +169,46 @@ def install(root, report, offline=None):
                     with package.open(spec["name"] + "/" + name) as src, (stage/name).open("xb") as dst:
                         shutil.copyfileobj(src, dst)
             (stage / "wbsm.json").write_bytes(b'{"owner":"WBSM-Cua"}')
-            report("verify MCP", VERSION)
-            tools = verify(stage)
-            old = work / "old"
-            if dest.exists():
-                dest.rename(old)
+            _retry_busy(_validate, stage)
+            # Probe at the permanent path so success needs no directory move
+            # while Windows may still hold a handle to the driver.
+            (work / "verified").write_text(VERSION, encoding="ascii")
+            previous_marker = work / "old-verified"
+            moved = False
             try:
-                stage.rename(dest)
-                (work / "verified").write_text(VERSION, encoding="ascii")
-                (work / "verified").replace(root / "verified")
-            except OSError:
+                if os.path.lexists(marker):
+                    if not _regular(marker, stat.S_ISREG):
+                        raise ValueError("Invalid Cua verification marker")
+                    _retry_busy(marker.rename, previous_marker)
                 if dest.exists():
-                    dest.rename(stage)
-                if old.exists():
-                    old.rename(dest)
+                    _retry_busy(dest.rename, old)
+                _retry_busy(stage.rename, dest)
+                moved = True
+                report("verify MCP", VERSION)
+                tools = verify(dest)
+                _retry_busy((work / "verified").replace, marker)
+            except Exception as failure:
+                preserve_work = True
+                try:
+                    if moved:
+                        _retry_busy(dest.rename, stage)
+                    if old.exists():
+                        _retry_busy(old.rename, dest)
+                    if previous_marker.exists():
+                        _retry_busy(previous_marker.rename, marker)
+                except OSError as rollback:
+                    raise RuntimeError(f"{failure}\n回滚未完成 / Rollback incomplete: {rollback}\n{work}") from failure
+                preserve_work = False
                 raise
             return tools
+        finally:
+            # A rollback failure must not destroy the previous installation.
+            if not preserve_work:
+                try:
+                    _retry_busy(shutil.rmtree, work)
+                except OSError:
+                    # A busy file must not mask probe errors or invalidate a successful install.
+                    report("临时文件暂被占用 / Cleanup pending", str(work))
 
 
 def uninstall(root):

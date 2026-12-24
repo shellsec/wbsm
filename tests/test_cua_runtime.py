@@ -1,9 +1,11 @@
 import json
+import hashlib
 import os
 import secrets
 from pathlib import Path
 import tempfile
 import unittest
+import zipfile
 from unittest.mock import Mock, patch
 
 import cua_runtime as rt
@@ -17,6 +19,77 @@ class DesktopTests(unittest.TestCase):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.root = Path(folder.name)
+
+    def fixture(self):
+        # Exercise the ZIP validation, transaction and cleanup with synthetic binaries.
+        archive = self.root / "driver.zip"
+        spec = rt.artifact()
+        with zipfile.ZipFile(archive, "w") as z:
+            for name in rt.FILES:
+                z.writestr(spec["name"] + "/" + name, name.encode())
+        spec.update(size=archive.stat().st_size, sha256=hashlib.sha256(archive.read_bytes()).hexdigest())
+        pins = (spec["size"], spec["sha256"], *(hashlib.sha256(n.encode()).hexdigest() for n in rt.FILES[:2]))
+        build = patch.dict(rt.BUILDS, {rt.architecture(): pins})
+        build.start()
+        self.addCleanup(build.stop)
+        return archive
+
+    def test_real_file_lock_during_probe_success_does_not_break_activation(self):
+        archive = self.fixture()
+        handles = []
+        def probe(exe, pid=None):
+            self.assertEqual(exe, rt.executable(self.root))
+            self.assertFalse(rt.installed(self.root))
+            handles.append(exe.open("rb"))
+            return ["computer"]
+        try:
+            with patch.object(rt, "check_stdio", side_effect=probe):
+                self.assertEqual(rt.install(self.root, Mock(), archive), ["computer"])
+            self.assertEqual(len(handles), 2)
+            self.assertTrue(rt.installed(self.root))
+            self.assertFalse(list(self.root.glob(".cua-install-*")))
+        finally:
+            for handle in handles:
+                handle.close()
+
+    def test_probe_failure_retries_rollback_and_restores_old_driver(self):
+        archive = self.fixture()
+        with patch.object(rt, "check_stdio", return_value=["computer"]):
+            rt.install(self.root, Mock(), archive)
+        exe = rt.executable(self.root)
+        exe.write_bytes(b"previous")
+        (self.root / "verified").write_text("previous-version")
+        handles = []
+        def fail(path, pid=None):
+            handles.append(path.open("rb"))
+            raise RuntimeError("MCP probe failed")
+        try:
+            with patch.object(rt, "check_stdio", side_effect=fail), \
+                    patch.object(rt.time, "sleep", side_effect=lambda _: handles[0].close()) as wait:
+                with self.assertRaisesRegex(RuntimeError, "^MCP probe failed$"):
+                    rt.install(self.root, Mock(), archive)
+                wait.assert_called()
+        finally:
+            for handle in handles:
+                handle.close()
+        self.assertEqual(exe.read_bytes(), b"previous")
+        self.assertEqual((self.root / "verified").read_text(), "previous-version")
+        self.assertFalse(list(self.root.glob(".cua-install-*")))
+
+    def test_locked_temp_file_does_not_hide_primary_error(self):
+        archive = self.fixture()
+        handles = []
+        def fail(path):
+            handles.append((path / rt.FILES[0]).open("rb"))
+            raise ValueError("probe preparation failed")
+        try:
+            with patch.object(rt, "_validate", side_effect=fail), patch.object(rt.time, "sleep"):
+                with self.assertRaisesRegex(ValueError, "probe preparation failed"):
+                    rt.install(self.root, Mock(), archive)
+            self.assertFalse(rt.installed(self.root))
+        finally:
+            for handle in handles:
+                handle.close()
 
     def test_invalid_zip_does_not_replace_current_install(self):
         dest = self.root/"managed"
