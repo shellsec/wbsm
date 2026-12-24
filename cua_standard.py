@@ -5,8 +5,6 @@ from ctypes import wintypes as w
 import msvcrt
 import os
 import subprocess
-import json
-import threading
 import _winapi
 
 import cua_runtime as runtime
@@ -115,21 +113,22 @@ def failure_detail(exc):
     return f"WinError {code}" if code else str(exc)[:120] or type(exc).__name__
 
 
-def worker_mode(elevated, exe=None):
-    """When an EXE is supplied, prove that the exact launch method works before sharing."""
+def prepare_worker(elevated, exe=None):
+    """Return the mode and, for a limited launch, the verified single-app schema."""
     if not elevated:
         with process_token(kernel.GetCurrentProcess()) as token:
             if standard(token):
-                return "standard"
+                return "standard", None
         raise PermissionError("WBSM 权限不符合要求，请以普通用户运行 / Standard desktop required")
     failures = []
     for mode, factory in (("linked", limited_token), ("restricted", restricted_token)):
         try:
             if exe is None:
                 with factory():
-                    return mode
-            if check_limited_driver(exe, mode):
-                return mode
+                    return mode, None
+            schema = check_limited_driver(exe, mode)
+            if schema:
+                return mode, schema
             failures.append(f"{mode}: MCP handshake failed")
         except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
             failures.append(f"{mode}: {failure_detail(exc)}")
@@ -139,7 +138,7 @@ def worker_mode(elevated, exe=None):
 
 def can_interact(elevated):
     try:
-        worker_mode(elevated)
+        prepare_worker(elevated)
         return True
     except OSError:
         return False
@@ -232,18 +231,6 @@ def limited_driver(exe, pid, mode="linked"):
 
 
 def check_limited_driver(exe, mode="linked"):
-    """Prove the child can launch and talk over its restricted handles before offering input."""
+    """Query the catalog with the actual restricted worker, before opening the pipe."""
     with limited_driver(exe, os.getpid(), mode) as driver:
-        timer = threading.Timer(10, driver.terminate)
-        timer.start()
-        try:
-            request = dict(jsonrpc="2.0", id=1, method="initialize",
-                           params=dict(protocolVersion="2025-06-18", capabilities={},
-                                       clientInfo=dict(name="WBSM", version="1")))
-            driver.stdin.write((json.dumps(request)+"\n").encode())
-            driver.stdin.flush()
-            info = json.loads(driver.stdout.readline(65536))["result"]["serverInfo"]
-            return info.get("name") == "cua-driver" and info.get("version") == runtime.VERSION
-        finally:
-            timer.cancel()
-            timer.join()
+        return runtime.initialize_app_driver(driver, catalog=True)

@@ -7939,9 +7939,9 @@ class BatchManagerApp(TaskFeatureMixin):
                 ctx.add_command(label=self._lang["menu_visit"] % p, command=lambda _p=p: self._on_visit_port(_p))
         ctx.tk_popup(event.x_root, event.y_root)
 
-    def _save_config(self):
+    def _save_config(self, *, expected=None):
         arr = [config_item_to_save(it) for it in self.items]
-        if not save_config(arr):
+        if not save_config(arr, expected=expected):
             self.status_var.set(self._lang["status_config_save_failed"])
             return False
         try:
@@ -7949,6 +7949,19 @@ class BatchManagerApp(TaskFeatureMixin):
         except OSError:
             pass
         return True
+
+    def _save_config_before_restart(self):
+        """Don't overwrite an API/CLI edit that the UI hasn't loaded yet."""
+        expected = None
+        if getattr(self, "_config_mtime", 0):
+            expected = CONFIG_PATH.read_bytes()
+            if CONFIG_PATH.stat().st_mtime != self._config_mtime:
+                raise OSError(self._task_text(
+                    "任务配置已被其他程序修改，请刷新后重试。已保留磁盘上的配置。",
+                    "Tasks changed outside WBSM. Refresh and retry. The file was preserved.",
+                ))
+        if not self._save_config(expected=expected):
+            raise OSError(self._lang["status_config_save_failed"])
 
     def _make_log_path(self, it: dict) -> Optional[str]:
         """当 it 勾选 log_output 且支持日志时，生成 logs/ 下路径；否则 None。"""
@@ -8594,6 +8607,7 @@ class BatchManagerApp(TaskFeatureMixin):
                     "path": it.get("path"),
                     "pid_set_at": it.get("pid_set_at"),
                     "_popen": it.get("_popen"),
+                    "_startup_owned_process": it.get("_startup_owned_process"),
                     "_log_path": it.get("_log_path"),
                     "_restart_history": it.get("_restart_history", []),
                     "_startup_confirmed": it.get("_startup_confirmed", False),
@@ -8608,6 +8622,7 @@ class BatchManagerApp(TaskFeatureMixin):
                 it["pid"] = saved["pid"]
                 it["pid_set_at"] = saved["pid_set_at"]
                 it["_popen"] = saved["_popen"]
+                it["_startup_owned_process"] = saved["_startup_owned_process"]
                 it["_log_path"] = saved["_log_path"]
                 it["_restart_history"] = saved["_restart_history"]
                 it["_startup_confirmed"] = saved["_startup_confirmed"]
@@ -11716,9 +11731,15 @@ class BatchManagerApp(TaskFeatureMixin):
     def _show_update_progress(self, stage, details):
         labels = {
             'checking': ('正在检查新版（GitHub 官方 API）…', 'Checking for updates (official GitHub API)…'),
-            'checking_release_page': ('GitHub API 已限流，正在查询官方发布页…',
-                                      'GitHub API rate limited. Checking the official Releases page…'),
+            'checking_release_page': (
+                ('GitHub API 已限流，正在查询官方发布页…',
+                 'GitHub API rate limited. Checking the official Releases page…')
+                if details.get('limited') else
+                ('GitHub API 暂时不可用，正在查询官方发布页…',
+                 'GitHub API unavailable. Checking the official Releases page…')),
             'checksum': ('正在获取官方 SHA-256 校验文件…', 'Fetching the official SHA-256 checksum…'),
+            'retry_checksum': ('读取校验文件失败，正在从 GitHub 官方重试一次…',
+                               'Retrying the official GitHub checksum once…'),
             'source': ('正在下载，线路：', 'Downloading from: '),
             'retry': ('线路失败，将尝试下一条可用线路：', 'Source failed; trying the next available source: '),
             'verifying': ('正在校验下载包 SHA-256…', 'Verifying package SHA-256…'),
@@ -11774,8 +11795,7 @@ class BatchManagerApp(TaskFeatureMixin):
             self._run_update_job(lambda progress: program_update.stage_update(release, executable, language=language, progress=progress),
                                  lambda staged: self._install_program_update(executable, staged))
 
-        self._show_update_progress('checking', {})
-        self._run_update_job(lambda progress: program_update.check_release(__version__), checked)
+        self._run_update_job(lambda progress: program_update.check_release(__version__, progress=progress), checked)
 
     def _poll_api_update_request(self):
         self.root.after(1500, self._poll_api_update_request)
@@ -11813,7 +11833,7 @@ class BatchManagerApp(TaskFeatureMixin):
     def _restart_waits_for_tasks(self):
         pending = getattr(self, "_task_queue", None)
         active = getattr(self, "_task_active", {})
-        return bool(getattr(self, "_disk_jobs", {}) or getattr(self, "_schedule_timers", 0)
+        return bool(getattr(self, "_sync_busy", False) or getattr(self, "_disk_jobs", {}) or getattr(self, "_schedule_timers", 0)
                     or (pending and pending.pending)) or any(
             _is_http_task_item(run["item"]) or run["item"].get("on_success") or run["item"].get("on_failure")
             or run["process"].poll() is not None
@@ -11852,8 +11872,8 @@ class BatchManagerApp(TaskFeatureMixin):
         if self._restart_waits_for_tasks():
             self._update_busy = True
             waiting_message = self._task_text(
-                "新版已下载，等待队列和任务串联完成后安装。",
-                "Update downloaded. Installation will begin after queued tasks and workflows finish.",
+                "新版已下载，等待任务队列、串联和 API 同步完成后安装。",
+                "Update downloaded. Waiting for queued tasks, workflows and API sync.",
             )
             self.status_var.set(waiting_message)
             if not getattr(self, '_update_wait_logged', False):
@@ -11865,8 +11885,8 @@ class BatchManagerApp(TaskFeatureMixin):
         self._update_wait_logged = False
         try:
             program_update.require_update_runtime(self._current_language)
+            self._save_config_before_restart()
             self._show_update_progress('installing', {})
-            self._save_config()
             program_update.write_running_tasks(staged, self._running_tasks_for_restart())
             program_update.launch_installer(launch_child_process, executable, staged,
                                             maintenance=self._maintenance_active)
@@ -11920,7 +11940,7 @@ class BatchManagerApp(TaskFeatureMixin):
                     item["_log_path"] = record["log"]
         if restarted:
             for record in records:
-                if record.get("restart_run"):
+                if record.get("restart_run") and type(record.get("id")) is int:
                     self._finish_restart_run(record, True)
         return restarted
 
@@ -11968,19 +11988,20 @@ class BatchManagerApp(TaskFeatureMixin):
                 return
         if self._restart_waits_for_tasks():
             self.status_var.set(self._task_text(
-                "等待队列和任务串联完成后重启工具。",
-                "The application will restart after queued tasks and workflows finish.",
+                "等待任务队列、串联和 API 同步完成后重启工具。",
+                "Waiting for queued tasks, workflows and API sync before restarting.",
             ))
             self.root.after(1000, self._restart_self_when_ready)
             return
         snapshot = None
         restart_runs = []
+        saved = False
         once = [it for it in due if it.get("schedule_type") in ("once", "单次执行")]
         try:
             for it in once:
                 it["schedule_enabled"] = False
-            if not self._save_config():
-                raise OSError(self._lang["status_config_save_failed"])
+            self._save_config_before_restart()
+            saved = True
             for it in due:
                 ident = it["id"]
                 self._record_execution_start(ident, "schedule")
@@ -12008,7 +12029,11 @@ class BatchManagerApp(TaskFeatureMixin):
             if once:
                 for it in once:
                     it["schedule_enabled"] = True
-                self._save_config()
+                if saved:
+                    try:
+                        self._save_config_before_restart()
+                    except OSError as rollback_error:
+                        e = RuntimeError(f"{e} / {rollback_error}")
             if snapshot is not None:
                 try:
                     snapshot.unlink(missing_ok=True)

@@ -40,7 +40,7 @@ def run(archive):
             time.sleep(.03)
         raise TimeoutError(check)
 
-    info = dict(enabled=True, host="test", account="wbsm-test", ports=[2222],
+    info = dict(enabled=True, host="test", account="wbsm-test", ports=[22,2222],
                 addresses=["192.0.2.1", "192.0.2.2"])
     proc = Mock(pid=42)
     share = Mock(state="waiting", account=info["account"], process=None, control=False,
@@ -91,13 +91,16 @@ def run(archive):
         download.assert_called_once()
         picker = next(w for w in widgets(root) if isinstance(w, ttk.Combobox)
                       and "192.0.2.2:2222" in w.cget("values"))
-        picker.current(1)
+        picker.set("192.0.2.2:2222")
         picker.event_generate("<<ComboboxSelected>>")
+        button("复制 SSH 命令").invoke()
+        assert copies.pop() == "ssh -p 2222 -l wbsm-test 192.0.2.2"
         button("复制 Codex").invoke()
         button("复制远程 MCP").invoke()
         button("复制 AI 接入信息").invoke()
         until(lambda: len(copies) == 3)
         desktop = json.loads(copies[2])["desktopEnvironment"]
+        assert json.loads(copies[2])["sftpCommands"][0] == "sftp -P 2222 wbsm-test@192.0.2.2"
         assert desktop["endpoint"] == "192.0.2.2:2222" and desktop["permission"] == "discover"
         assert desktop["processId"] is None and desktop["requiresLocalApproval"]
         assert "find_app" in json.loads(copies[2])["aiInstructions"]
@@ -136,7 +139,7 @@ def run(archive):
         with patch.object(cs, "session_apps", return_value={42:proc}):
             button("允许本次控制").invoke()
             until(lambda: len(copies) == 6)
-        assert copies[-1].startswith('codex -c ') and "192.0.2.2" in copies[-1]
+        assert copies[-1].startswith('codex -c ') and "192.0.2.2" in copies[-1] and "'2222'" in copies[-1]
         assert button("停止 / Stop").winfo_viewable()
         assert not button("允许本次控制").winfo_viewable()
         button("复制 AI 接入信息").invoke()

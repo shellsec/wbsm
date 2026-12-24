@@ -8,6 +8,40 @@ import main
 import program_update
 
 class UpdateProgressTests(unittest.TestCase):
+    def test_manual_check_forwards_actual_progress(self):
+        app = main.BatchManagerApp.__new__(main.BatchManagerApp)
+        app._update_executable = Mock(return_value=None)
+        app._run_update_job = Mock()
+        progress = Mock()
+        with patch.object(program_update, "check_release") as check:
+            app._check_program_update()
+            app._run_update_job.call_args.args[0](progress)
+            check.assert_called_once_with(main.__version__, progress=progress)
+
+    def test_update_waits_for_api_sync_and_aborts_on_failed_save(self):
+        app = main.BatchManagerApp.__new__(main.BatchManagerApp)
+        app.root = Mock()
+        app._lang = main.LANGUAGES["zh-CN"]
+        app._current_language = "zh-CN"
+        app._append_disk_cleanup_log = app.status_var = Mock()
+        app._save_config = Mock(return_value=False)
+        app._sync_busy = True
+        app._quit_for_restart = Mock()
+        with TemporaryDirectory() as directory, patch.object(main.messagebox, "showerror") as error, \
+                patch.object(program_update, "launch_installer") as launch:
+            staged = Path(directory) / ".wbsm-update-test.exe"
+            staged.touch()
+            exe = Path(directory) / "wbsm.exe"
+            app._install_program_update(exe, staged)
+            self.assertTrue(staged.exists() and app._update_busy)
+            app._save_config.assert_not_called()
+            app._sync_busy = False
+            app.root.after.call_args.args[1]()
+            self.assertFalse(staged.exists() or app._update_busy)
+            self.assertIn(app._lang["status_config_save_failed"], error.call_args.args[1])
+            launch.assert_not_called()
+            app._quit_for_restart.assert_not_called()
+
     def test_missing_frozen_runtime_stops_update_before_download(self):
         with TemporaryDirectory() as directory, patch.object(
             program_update.sys, "frozen", True, create=True,

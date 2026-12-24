@@ -9,6 +9,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import zipfile
 
@@ -94,6 +95,55 @@ def _retry_busy(operation, *args, **kwargs):
                 raise
             time.sleep(delay)
     return operation(*args, **kwargs)
+
+
+def driver_rpc(driver, message):
+    driver.stdin.write((json.dumps(message, allow_nan=False) + "\n").encode())
+    driver.stdin.flush()
+    if "id" not in message:
+        return
+    while True:
+        response = driver.stdout.readline(32 * 1024 * 1024)
+        if not response:
+            raise ValueError("Cua Driver disconnected")
+        reply = json.loads(response)
+        if not isinstance(reply, dict):
+            raise ValueError("Invalid Cua Driver response")
+        if reply.get("id") == message["id"]:
+            return reply
+
+
+def initialize_app_driver(driver, *, catalog=False, timeout=10):
+    """Bound the live MCP handshake even when a driver starts but never replies."""
+    expired = threading.Event()
+
+    def expire():
+        expired.set()
+        driver.terminate()
+
+    timer = threading.Timer(timeout, expire)
+    timer.start()
+    try:
+        hello = driver_rpc(driver, dict(jsonrpc="2.0", id=1, method="initialize",
+            params=dict(protocolVersion="2025-06-18", capabilities={}, clientInfo=dict(name="WBSM", version="1"))))
+        info = hello.get("result", {}).get("serverInfo", {})
+        if info.get("name") != "cua-driver" or info.get("version") != VERSION:
+            raise ValueError("Cua Driver identity or version mismatch")
+        driver_rpc(driver, dict(jsonrpc="2.0", method="notifications/initialized"))
+        if catalog:
+            reply = driver_rpc(driver, dict(jsonrpc="2.0", id=2, method="tools/list"))
+            tools = reply.get("result", {}).get("tools", [])
+            if (not isinstance(tools, list) or len(tools) != 1 or tools[0].get("name") != "computer"
+                    or not isinstance(tools[0].get("inputSchema", {}).get("properties"), dict)):
+                raise ValueError("Invalid Cua single-app tool list")
+            return tools[0]
+    except (AttributeError, TypeError) as exc:
+        raise ValueError("Invalid Cua handshake") from exc
+    finally:
+        timer.cancel()
+        timer.join()
+        if expired.is_set():
+            raise TimeoutError(f"Cua MCP 握手超时 / Handshake timed out ({timeout}s)")
 
 
 def check_stdio(exe, pid=None, *, return_schema=False):

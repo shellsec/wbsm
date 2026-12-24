@@ -1,13 +1,66 @@
 import io
+import hashlib
 import json
+from pathlib import Path
+import ssl
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
+from zipfile import ZipFile
 
 import program_update
 
 
 class UpdateRepositoryTests(unittest.TestCase):
+    def test_transient_api_errors_use_only_the_official_release_page(self):
+        for error in (TimeoutError(), URLError(TimeoutError()), HTTPError("", 503, "", {}, None)):
+            page = io.BytesIO()
+            page.geturl = lambda: program_update.RELEASES + "/tag/v1.3.79"
+            stages = []
+            with self.subTest(error=error), patch.object(program_update, "_open", side_effect=[error, page]) as get:
+                release = program_update.check_release("1.3.78", progress=lambda *event: stages.append(event))
+                self.assertEqual(release.version, "1.3.79")
+                self.assertEqual(get.call_args.args, (program_update.RELEASES + "/latest",))
+                self.assertEqual(stages[-1], ("checking_release_page", {"limited": False}))
+        with patch.object(program_update, "_open", side_effect=URLError(ssl.SSLCertVerificationError())) as get:
+            self.assertRaises(URLError, program_update.check_release, "1.3.78")
+            get.assert_called_once()
+
+    def test_checksum_retries_official_source_only_once_and_verifies_mirror(self):
+        payload = io.BytesIO()
+        with ZipFile(payload, "w") as z:
+            z.writestr("wbsm.exe", b"MZtest")
+        payload.seek(0)
+        payload.headers = {}
+        checksum = io.BytesIO((hashlib.sha256(payload.getvalue()).hexdigest()+"  release.zip\n").encode())
+        url = program_update.RELEASES + "/download/v1.3.79/release.zip"
+        release = program_update.Release("1.3.79", url, url+".sha256")
+        events = []
+        with TemporaryDirectory() as directory:
+            exe = Path(directory) / "wbsm.exe"
+            with patch.object(program_update, "_open", side_effect=[TimeoutError(), checksum, payload]) as get:
+                result = program_update.stage_update(release, exe, language="zh-CN",
+                                                     progress=lambda stage, _: events.append(stage))
+                self.assertEqual(result.read_bytes(), b"MZtest")
+                self.assertEqual([call.args[0] for call in get.call_args_list],
+                                 [url+".sha256", url+".sha256", program_update.UPDATE_MIRRORS[0]+"/"+url])
+                self.assertEqual(events.count("retry_checksum"), 1)
+            with patch.object(program_update, "_open", side_effect=TimeoutError()) as get:
+                self.assertRaises(TimeoutError, program_update.stage_update, release, exe)
+                self.assertEqual(get.call_count, 2)
+            with patch.object(program_update, "_open", return_value=io.BytesIO(b"corrupt")) as get:
+                self.assertRaises(ValueError, program_update.stage_update, release, exe)
+                get.assert_called_once()
+
+    def test_invalid_request_cannot_block_the_next_api_update(self):
+        with TemporaryDirectory() as folder:
+            exe = Path(folder) / "wbsm.exe"
+            exe.with_suffix(".update-request.json").write_bytes(b"\xff")
+            self.assertIsNone(program_update.take_update_request(exe, "1.3.78"))
+            program_update.request_update(exe, "1.3.78", "latest")
+            self.assertEqual(program_update.take_update_request(exe, "1.3.78"), "latest")
+
     def test_rate_limit_uses_official_page_and_requires_checksum(self):
         limited = HTTPError("", 403, "Forbidden", {"X-RateLimit-Remaining": "0"}, None)
         page = io.BytesIO()

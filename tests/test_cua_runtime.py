@@ -186,6 +186,8 @@ class DesktopTests(unittest.TestCase):
                 return ra._connection_handoff(conn, service_status="Running", app_share=share,
                                               desktop_endpoint=("192.0.2.20", 2222), **kwargs)
             result = info()
+            self.assertEqual(result["sshCommands"], ["ssh -p 2222 -l ops 192.0.2.20", "ssh -p 2222 -l ops 192.0.2.10"])
+            self.assertEqual(result["sftpCommands"][0], "sftp -P 2222 ops@192.0.2.20")
             self.assertIn("最新 view", result["aiInstructions"])
             desktop = result["desktopEnvironment"]
             self.assertEqual(desktop["endpoint"], "192.0.2.20:2222")
@@ -193,6 +195,7 @@ class DesktopTests(unittest.TestCase):
             self.assertIn("192.0.2.20", desktop["mcpConfig"]["mcpServers"]["wbsm-app"]["args"])
             self.assertIn("expiresAtUtc", desktop)
             ts = info(tailscale={"name":"pc.example.ts.net","address":"100.64.1.2"})
+            self.assertEqual(ts["sshCommands"][0], "ssh -p 2222 -l ops pc.example.ts.net")
             self.assertIn("pc.example.ts.net", ts["desktopEnvironment"]["codexCommand"])
             self.assertNotIn("192.0.2.20", ts["desktopEnvironment"]["codexCommand"])
             share.control = False
@@ -204,6 +207,21 @@ class DesktopTests(unittest.TestCase):
             share.deadline = 0
             self.assertNotIn("mcpConfig", info()["desktopEnvironment"])
             self.assertNotIn("codexCommand", info()["desktopEnvironment"])
+
+    def test_handoff_scalar_values_and_selected_port(self):
+        import remote_access as ra
+        info = dict(host="win",account="ops",ports=5020,addresses="192.0.2.10",hostKeyFingerprints="sample")
+        actual = ra._connection_handoff(info)
+        self.assertEqual(actual["sshCommands"], ["ssh -p 5020 -l ops 192.0.2.10"])
+        self.assertEqual(actual["hostKeyFingerprints"], ["sample"])
+        info.update(ports=[22, "5020", 5020, None, -1, True],addresses=[None, "192.0.2.10", "bad", "192.0.2.20"])
+        actual = ra._connection_handoff(info, desktop_endpoint=("192.0.2.20",5020))
+        self.assertEqual(actual["ports"], [22,5020])
+        self.assertEqual(actual["addresses"], ["192.0.2.10","192.0.2.20"])
+        self.assertEqual(actual["sshCommands"][0], "ssh -p 5020 -l ops 192.0.2.20")
+        self.assertEqual(actual["sftpCommands"][0], "sftp -P 5020 ops@192.0.2.20")
+        self.assertEqual(len(set(actual["sshCommands"])),4)
+        self.assertFalse(ra._ssh_endpoints(dict(info,ports=[65536])))
 
     def test_legacy_windows_mcp_only_removes_existing_private_install(self):
         import desktop_mcp
@@ -331,15 +349,56 @@ class DesktopTests(unittest.TestCase):
     def test_worker_prefers_linked_token_and_retries_actual_launch(self):
         std = self.cs.standard
         exe = self.root / "cua-driver.exe"
-        with patch.object(std, "check_limited_driver", return_value=True) as probe:
-            self.assertEqual(std.worker_mode(True, exe), "linked")
+        schema = {"name": "computer"}
+        with patch.object(std, "check_limited_driver", return_value=schema) as probe:
+            self.assertEqual(std.prepare_worker(True, exe), ("linked", schema))
             probe.assert_called_once_with(exe, "linked")
-        with patch.object(std, "check_limited_driver", side_effect=[PermissionError("No split UAC token"), True]) as probe:
-            self.assertEqual(std.worker_mode(True, exe), "restricted")
+        with patch.object(std, "check_limited_driver", side_effect=[PermissionError("No split UAC token"), schema]) as probe:
+            self.assertEqual(std.prepare_worker(True, exe), ("restricted", schema))
             self.assertEqual([call.args[1] for call in probe.call_args_list], ["linked", "restricted"])
         with patch.object(std, "check_limited_driver", side_effect=[False, PermissionError("blocked")]):
             with self.assertRaisesRegex(PermissionError, "linked: MCP handshake failed, restricted: blocked"):
-                std.worker_mode(True, exe)
+                std.prepare_worker(True, exe)
+
+    def test_limited_probe_reuses_schema_without_an_elevated_second_launch(self):
+        from contextlib import nullcontext
+        cs = self.cs
+        schema = {"name":"computer","description":"app","inputSchema":{"properties":{}}}
+        with patch.object(cs, "account_sid", return_value="S-1-5-11"), \
+             patch.object(cs, "identity", return_value=("S-1-5-99", True)), \
+             patch.object(rt, "_runtime_lock", return_value=nullcontext()), \
+             patch.object(rt, "_validate"), patch.object(rt,"check_stdio") as other, \
+             patch.object(cs.standard, "check_limited_driver", return_value=schema) as probe, \
+             patch.object(cs, "desktop_open", return_value=True), \
+             patch.object(cs, "create_pipe", side_effect=OSError("test boundary")) as pipe:
+            share = cs.Share("wbsm-a", lambda _:True, apps={42:Mock()})
+            share._run()
+            self.assertEqual(share.error,"test boundary")
+            self.assertEqual(share.worker_mode, "linked")
+            self.assertEqual(share.catalog["tools"][-1]["name"], "computer")
+            probe.assert_called_once()
+            other.assert_not_called()
+            pipe.assert_called_once()
+
+    def test_driver_rejects_wrong_version_and_unscoped_catalog(self):
+        info = {"name":"cua-driver","version":"unexpected"}
+        hello = {"result":{"serverInfo":info}}
+        with patch.object(rt,"driver_rpc",return_value=hello):
+            with self.assertRaisesRegex(ValueError,"version"):
+                rt.initialize_app_driver(Mock())
+        info["version"] = rt.VERSION
+        with patch.object(rt,"driver_rpc",side_effect=[hello,None,{"result":{"tools":[{"name":"apps"}]}}]):
+            with self.assertRaisesRegex(ValueError,"tool list"):
+                rt.initialize_app_driver(Mock(), catalog=True)
+
+    def test_driver_handshake_timeout_terminates_pending_worker(self):
+        import threading
+        driver, ended = Mock(), threading.Event()
+        driver.terminate.side_effect = ended.set
+        driver.stdout.readline.side_effect = lambda _: b"" if ended.wait(2) else b"{}"
+        with self.assertRaisesRegex(TimeoutError,"Handshake timed out"):
+            rt.initialize_app_driver(driver,timeout=.05)
+        driver.terminate.assert_called_once()
 
     def test_worker_rejects_wrong_session_user_or_elevation(self):
         std = self.cs.standard
@@ -368,7 +427,7 @@ class DesktopTests(unittest.TestCase):
              patch.object(cs, "identity", return_value=("S-1-5-99", True)), \
              patch.object(rt, "_runtime_lock", return_value=nullcontext()), \
              patch.object(rt, "_validate"), patch.object(cs, "create_pipe") as pipe, \
-             patch.object(cs.standard, "worker_mode", side_effect=PermissionError("restricted: WinError 5")):
+             patch.object(cs.standard, "prepare_worker", side_effect=PermissionError("restricted: WinError 5")):
             share = cs.Share("wbsm-a", lambda _:True, apps={42:Mock()})
             share._run()
             pipe.assert_not_called()

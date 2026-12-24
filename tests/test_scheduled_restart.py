@@ -141,6 +141,30 @@ class ScheduledRestartTests(unittest.TestCase):
         self.app._check_schedules()
         self.launch.assert_called_once()
 
+    def test_restart_preserves_external_edits_even_for_once_schedule(self):
+        self.assertTrue(self.app._save_config())
+        self.app._check_schedules()
+        self.assertTrue(main.save_config([self.item, dict(self.item, id=2, name="API edit")]))
+        self.app._config_mtime = main.CONFIG_PATH.stat().st_mtime - 3
+        before = main.CONFIG_PATH.read_bytes()
+        self.app._restart_self_when_ready()
+        self.launch.assert_not_called()
+        self.assertTrue(self.item["schedule_enabled"])
+        self.assertEqual(main.CONFIG_PATH.read_bytes(), before)
+        self.assertFalse(self.app._restart_pending)
+
+    def test_reload_preserves_owned_process_for_unchanged_task_only(self):
+        self.item.update(script_type="exe", path="old.exe")
+        owner = Mock()
+        self.item.update(pid=320, _startup_owned_process=owner)
+        for path, same in ((self.item["path"], True), ("new.exe", False)):
+            self.assertTrue(main.save_config([dict(main.config_item_to_save(self.item), path=path)]))
+            self.app._config_mtime = -1
+            self.app._config_reload_cooldown = 0
+            self.app._check_config_changed()
+            self.assertEqual(self.app.items[0]["path"], path)
+            self.assertIs(self.app.items[0].get("_startup_owned_process"), owner if same else None)
+
     def test_non_schedule_paths_do_not_restart(self):
         self.app._confirm_batch_action = Mock(return_value=True)
         self.app._on_start_all()

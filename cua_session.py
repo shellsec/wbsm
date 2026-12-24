@@ -107,7 +107,8 @@ def inventory(account):
                   remote="requires-local-share", version=runtime.VERSION if installed else None)
     try:
         owner, elevated = identity()
-        result["controlAllowed"] = psutil is not None and standard.can_interact(elevated) and result["interactiveDesktop"] and installed
+        result["controlAllowed"] = (installed and result["interactiveDesktop"] and psutil is not None
+                                    and standard.can_interact(elevated))
         if account:
             result["sameAccount"] = owner == account_sid(account)
     except (OSError, ValueError):
@@ -373,20 +374,6 @@ def interact_reason(process, mode=None):
     return ""
 
 
-def driver_rpc(driver, message):
-    driver.stdin.write((json.dumps(message, allow_nan=False) + "\n").encode())
-    driver.stdin.flush()
-    if "id" not in message:
-        return
-    while True:
-        response = driver.stdout.readline(32 * 1024 * 1024)
-        if not response:
-            raise ValueError("Cua Driver disconnected")
-        reply = json.loads(response)
-        if reply.get("id") == message["id"]:
-            return reply
-
-
 class Share:
     def __init__(self, account, authorized, *, apps=None):
         self.account, self.authorized = account, authorized
@@ -431,16 +418,19 @@ class Share:
             with runtime._runtime_lock(root), ExitStack() as stack:
                 self.stack = stack
                 runtime._validate(self.exe.parent)
+                schema = None
                 try:
-                    self.worker_mode = standard.worker_mode(identity()[1], self.exe)
+                    self.worker_mode, schema = standard.prepare_worker(identity()[1], self.exe)
                     self.can_control = True
                 except OSError as exc:
                     self.view_reason = str(exc)
                 if self.preapproved and not self.can_control:
                     raise PermissionError(self.view_reason + "\n请用普通用户打开 WBSM 和目标应用，或在更多设置中逐次确认查看。")
-                # Read the driver's real schema via an isolated metadata-only probe.
-                # This probe has exited before the SSH pipe accepts a connection.
-                schema = runtime.check_stdio(self.exe, os.getpid(), return_schema=True)
+                if self.stop.is_set():
+                    return
+                # Only standard launches and attended view-only fallback need a separate probe.
+                if schema is None:
+                    schema = runtime.check_stdio(self.exe, os.getpid(), return_schema=True)
                 self.catalog = tools(schema, self.can_control, self.preapproved)
                 if not self.valid():
                     raise ValueError("请检查账号、桌面及权限 / Check account, desktop and privileges")
@@ -460,7 +450,8 @@ class Share:
                 worker.start()
                 try:
                     while not self.stop.wait(.2) and self.valid():
-                        if self.driver and self.driver.poll() is not None:
+                        if self.process and self.driver and self.driver.poll() is not None:
+                            self.error = "Cua 驱动已退出，请重新启用 / Cua Driver exited"
                             break
                 finally:
                     self.close()
@@ -498,11 +489,7 @@ class Share:
         if self.stop.is_set() or not process.is_running():
             driver.terminate()
             raise ValueError("Session closed")
-        hello = driver_rpc(driver, dict(jsonrpc="2.0", id=1, method="initialize",
-            params=dict(protocolVersion="2025-06-18", capabilities={}, clientInfo=dict(name="WBSM", version="1"))))
-        if hello.get("result", {}).get("serverInfo", {}).get("name") != "cua-driver":
-            raise ValueError("Cua initialization failed")
-        driver_rpc(driver, dict(jsonrpc="2.0", method="notifications/initialized"))
+        runtime.initialize_app_driver(driver)
         self.process, self.control = process, control
 
     def _approve(self, handle, args):
@@ -576,7 +563,7 @@ class Share:
             elif self.process is None and name == "request_app":
                 reply["result"] = self._approve(handle, args)
             elif self.process is not None and permitted(message, self.control):
-                reply = driver_rpc(self.driver, dict(jsonrpc="2.0", id=message["id"], method="tools/call",
+                reply = runtime.driver_rpc(self.driver, dict(jsonrpc="2.0", id=message["id"], method="tools/call",
                                                      params=dict(name="computer", arguments=args)))
             else:
                 reply["result"] = result("Not allowed. Check app approval and permission.", True)

@@ -29,7 +29,7 @@ WBSM stands for **Windows Batch Script Manager** and supports batch, Python, Nod
 
 When upgrading, keep your existing `WindowsBatchScriptManager_scripts.json` and other configuration files.
 
-Use **Check for Updates** to check for a new release. After confirmation, the Windows single-file EXE downloads and verifies the ZIP, replaces itself, and restarts. Tasks configured to start with WBSM are skipped during the update restart.
+Select **Check for Updates**. If the GitHub API times out or rate-limits requests, WBSM checks the official release page and logs the source. After confirmation, the Windows single-file app verifies the ZIP against its SHA-256 digest and waits for queued tasks, workflows and API script synchronization before replacing the EXE. It resumes managing running tasks and skips startup tasks. If saving fails or WBSM detects external task changes it has not loaded, the update stops. Refresh the task list and try again.
 
 - **Local scripts**: add a script and configure its schedule, queue, or keep-alive rules. [Task management](docs/TASK_MANAGEMENT.md)
 - **AI remote access**: enable SSH/SFTP on the target and copy the AI connection details. [First-time setup](#first-time-setup)
@@ -176,8 +176,10 @@ With a session-capable runtime, **Copy AI Connection** includes the built-in WBS
 
 ### Built-in Cua desktop tool
 
-1. **Target PC**. Open the application first and leave the desktop unlocked. In **Remote Access**, select a reachable SSH address if several are listed, then click **Allow & copy**. Wait for **Waiting** and keep the window open.
+1. **Target PC**. Open the application first and leave the desktop unlocked. In **Remote Access**, select a reachable SSH address and port if several are listed, then click **Allow & copy**. Wait for **Waiting** and keep the window open.
 2. **Controller**. Paste the command into PowerShell and press Enter. Ask the new Codex CLI session to find the application and perform the task. If the machines do not share a clipboard, transfer the command privately. Do not publish or persist it.
+
+**Multiple network adapters.** Copy SSH, the Codex command and the remote MCP configuration use the selected address and port. That endpoint also comes first in the SSH and SFTP commands in the AI handoff. If you change it while waiting, copy the command again. Selecting Tailscale limits these commands to Tailscale endpoints.
 
 **Session scope**. The button allows the SSH account to bind one standard-user app already open at activation, inspect its windows and interact without another prompt. All keys for that account share this permission. Close sensitive windows first. One connection, up to ten minutes. New, restarted or elevated processes are excluded. Stop, closing Remote Access, locking the screen, disconnecting the desktop or client, or closing the app ends the session.
 

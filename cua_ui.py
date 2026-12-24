@@ -43,15 +43,19 @@ def attach(dialog, connection, service, authorized, copy, handoff, display, endp
         picker.configure(state="readonly" if editable and len(choices)>1 else "disabled")
 
     def update():
+        nonlocal auto_copied, copied_until
         if busy:
             return
         ready = rt.installed(root)
         active = share and share.state != "ended"
+        previous_endpoint = endpoint()
         choices.clear()
         choices.update({f"{host}:{port}": (host, port) for host, port in endpoints()})
         picker.configure(values=list(choices))
         if not endpoint():
             picker.set(next(iter(choices), "—"))
+        if previous_endpoint != endpoint():
+            auto_copied, copied_until = False, 0
         if len(choices) > 1:
             picker.pack(side="left", before=actions, padx=(0,5))
         else:
@@ -231,7 +235,9 @@ def attach(dialog, connection, service, authorized, copy, handoff, display, endp
         status.set(f"{state[phase]} · {mode} · {max(0,int(current.deadline-time.monotonic()))}s")
         if snapshot != previous or time.monotonic() >= copied_until:
             if phase == "waiting":
-                if current.preapproved is True:
+                if not endpoint():
+                    hint.set("请核对 SSH 地址和端口 / Check SSH endpoint")
+                elif current.preapproved is True:
                     hint.set("在开发机 PowerShell 运行本次命令。保持本窗口打开。/ Run on controller, keep this window open."
                              if auto_copied else "请点「复制 Codex 命令」，在开发机终端运行。")
                 else:
@@ -273,7 +279,7 @@ def attach(dialog, connection, service, authorized, copy, handoff, display, endp
         monitor(share)
 
     def remote_config(as_command=False, *, automatic=False):
-        nonlocal copied_until
+        nonlocal auto_copied, copied_until
         info = handoff()
         desktop = (info or {}).get("desktopEnvironment",{})
         config = desktop.get("codexCommand" if as_command else "mcpConfig")
@@ -284,6 +290,8 @@ def attach(dialog, connection, service, authorized, copy, handoff, display, endp
                 hint.set("剪贴板正忙，请重试 / Clipboard busy")
                 return False
             copied_until = time.monotonic() + 3
+            if as_command:
+                auto_copied = True
             hint.set("命令已复制，在开发机终端粘贴并回车 / Paste on controller" if as_command else "已复制远程 MCP / Copied")
             return True
         elif not automatic:

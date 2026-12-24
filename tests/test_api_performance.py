@@ -64,6 +64,15 @@ class Performance(unittest.TestCase):
     def call(self,*args):
         return asyncio.run(request(self.app,*args))
 
+    def test_update_check_allows_official_page_fallback_without_relaxing_post(self):
+        with patch.object(api, "run_cli", return_value=("{}", "", 0)) as run:
+            self.assertEqual(self.call("/program/update", None, "wrong")[0], 401)
+            run.assert_not_called()
+            self.assertEqual(self.call("/program/update")[0], 200)
+            run.assert_called_once_with("--check-program-update", timeout=36)
+            self.assertEqual(self.call("/program/update", {})[0], 202)
+            run.assert_called_with("--request-program-update", "latest", timeout=25)
+
     def test_alias_and_batch(self):
         with patch.object(api,"_invoke_cli",return_value=OK) as invoke,patch.object(api,"_SNAPSHOT_TTL",5):
             for url in ("/status?id=2","/status?id_or_name=Demo2","/status?id=DEMO2"):

@@ -105,7 +105,7 @@ from pathlib import Path
 try:
     from version import __version__
 except ImportError:
-    __version__ = "1.3.78"
+    __version__ = "1.3.79"
 
 ROOT = Path(__file__).resolve().parent
 # 主程序：有 main.py 时用当前 Python 跑 CLI，避免拉起需 UAC 的 GUI exe（WinError 740）
@@ -1729,7 +1729,9 @@ def create_app():
         return json.loads(out)
 
     def program_update_command(*args):
-        out, err, code = run_cli(*args, timeout=25)
+        # The metadata check can make two 15s requests (API and official page).
+        # Leave time to launch the EXE while staying within the fleet's 40s timeout.
+        out, err, code = run_cli(*args, timeout=36 if args[0] == "--check-program-update" else 25)
         if code != 0:
             raise HTTPException(status_code=503, detail=err or "Program update command failed")
         try:

@@ -256,13 +256,15 @@ def _load_connection_info(*, identity_only=False):
         return {}
     if identity_only:
         return info
+    info["addresses"] = _connection_addresses(info)
     try:
         addresses = list(dict.fromkeys(
             item[4][0] for item in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET)
             if not item[4][0].startswith(("127.", "169.254."))
         ))
         if addresses:
-            info["addresses"] = list(dict.fromkeys([*info.get("addresses", []), *addresses]))
+            # DHCP changes should not leave the original address as the default.
+            info["addresses"] = list(dict.fromkeys([*addresses, *info["addresses"]]))
     except OSError:
         pass
     info["forwarding"] = _forward_status(info)
@@ -400,22 +402,55 @@ def _forward_handoff(connection):
         "目标端口只从 sshForwarding.ports 选择，确认目标服务和实例，实际请求验证，结束后关闭隧道。API 仍需按配置鉴权。")
 
 
+def _entries(value):
+    """PowerShell may serialize a single result as a scalar."""
+    return value if isinstance(value, (list, tuple)) else [] if value is None else [value]
+
+
+def _connection_addresses(connection):
+    addresses = []
+    for value in _entries(connection.get("addresses")):
+        if not isinstance(value, str):
+            continue
+        try:
+            address = ipaddress.IPv4Address(value.strip())
+        except ValueError:
+            continue
+        if not address.is_unspecified and not address.is_multicast:
+            addresses.append(str(address))
+    return list(dict.fromkeys(addresses))
+
+
+def _connection_ports(connection):
+    ports = []
+    for value in _entries(connection.get("ports")) or [22]:
+        if isinstance(value, str) and re.fullmatch("[0-9]{1,5}", value):
+            value = int(value)
+        if type(value) is int and 1 <= value <= 65535:
+            ports.append(value)
+    return list(dict.fromkeys(ports))
+
+
 def _ssh_endpoints(connection, tailscale=None):
-    hosts = connection.get("addresses") or [connection["host"]]
+    hosts = _connection_addresses(connection) or [connection["host"]]
     if tailscale:
         hosts = list(dict.fromkeys(filter(None, (tailscale.get("name"), tailscale["address"]))))
-    return [(host, port) for host in hosts for port in (connection.get("ports") or [22])]
+    return [(host, port) for host in hosts for port in _connection_ports(connection)]
 
 
 def _connection_handoff(connection, detected_public_ip=None, *, tailscale=None, service_status="Unknown", task_api=None,
                         app_share=None, desktop_endpoint=None):
-    addresses = connection.get("addresses") or []
+    addresses = _connection_addresses(connection)
     endpoints = _ssh_endpoints(connection, tailscale)
+    # Use the same selection for the SSH copy button, AI handoff and Cua.
+    if desktop_endpoint in endpoints:
+        endpoints.remove(desktop_endpoint)
+        endpoints.insert(0, desktop_endpoint)
     public_addresses = [
         address for address in addresses
         if ipaddress.IPv4Address(address).is_global and not ipaddress.IPv4Address(address).is_multicast
     ]
-    ports = connection.get("ports") or [22]
+    ports = _connection_ports(connection)
     account = connection["account"]
     browser = _browser_handoff(account)
     desktop = cua_session.inventory(account)
@@ -439,7 +474,7 @@ def _connection_handoff(connection, detected_public_ip=None, *, tailscale=None, 
                     else:
                         desktop["controlAllowed"] = bool(app_share.control)
                     if phase == "waiting":
-                        host, port = desktop_endpoint if desktop_endpoint in endpoints else endpoints[0]
+                        host, port = endpoints[0]
                         config = cua_session.ssh_config(account, host, port, app_share.name)
                         command = cua_session.codex_command(config, app_share.name)
                         desktop.update(endpoint=f"{host}:{port}", mcpConfig=config, codexCommand=command)
@@ -473,7 +508,7 @@ def _connection_handoff(connection, detected_public_ip=None, *, tailscale=None, 
         "account": account,
         "enabled": connection.get("enabled", False),
         "ports": ports,
-        "hostKeyFingerprints": connection.get("hostKeyFingerprints") or [],
+        "hostKeyFingerprints": _entries(connection.get("hostKeyFingerprints")),
         "directories": connection.get("directories") or [],
         "services": connection.get("services") or [],
         "browserEnvironment": browser,
@@ -878,6 +913,9 @@ def show_remote_access(parent, get_public_ip=lambda: None, *, get_task_api=None)
         if handoff is None:
             messagebox.showwarning(dialog.title(), "请先刷新 Tailscale，或明确选择原有地址。", parent=dialog)
             return
+        if not handoff["sshCommands"]:
+            messagebox.showwarning(dialog.title(), "SSH 端口无效，请刷新。/ Invalid SSH port. Refresh.", parent=dialog)
+            return
         copy_text(handoff["sshCommands"][0])
 
     def show_result(message):
@@ -905,6 +943,8 @@ def show_remote_access(parent, get_public_ip=lambda: None, *, get_task_api=None)
         action, result, status = results.get_nowait()
         display_service_status(status)
         if action == "status":
+            if not result.get("enabled") or connection.get("account") != result.get("account"):
+                current_password = None
             connection.clear()
             if result.get("enabled") is True:
                 connection.update(result)
@@ -920,7 +960,12 @@ def show_remote_access(parent, get_public_ip=lambda: None, *, get_task_api=None)
             else:
                 dialog.after_idle(lambda: show_ssh_audit(result))
         elif action == "key-list-for-copy":
-            if result.get("error"):
+            latest = _load_connection_info()
+            if not latest.get("enabled") or latest.get("account") != connection.get("account"):
+                current_password = None
+                messagebox.showwarning(dialog.title(),"账号已变化，请刷新 / Account changed. Refresh.",parent=dialog)
+            elif result.get("error"):
+                connection.update(latest)
                 if messagebox.askyesno(
                     dialog.title(),
                     "无法读取授权公钥。是否继续复制基础接入信息？\n"
@@ -930,12 +975,8 @@ def show_remote_access(parent, get_public_ip=lambda: None, *, get_task_api=None)
                 ):
                     copy_connection_result(None)
             else:
-                latest = _load_connection_info()
-                if latest.get("account") == connection.get("account") and latest.get("enabled"):
-                    connection.update(latest)
-                    copy_connection_result(result.get("keys") or [])
-                else:
-                    messagebox.showwarning(dialog.title(),"账号已变化，请刷新 / Account changed. Refresh.",parent=dialog)
+                connection.update(latest)
+                copy_connection_result(result.get("keys") or [])
         elif action in ("key-list", "key-revoke", "key-revoke-all"):
             if action in ("key-revoke", "key-revoke-all") and not result.get("error"):
                 show_result(connection_summary(connection))
@@ -1021,7 +1062,7 @@ def show_remote_access(parent, get_public_ip=lambda: None, *, get_task_api=None)
             if password:
                 details += f"\n\n新密码 / New password: {password}"
             show_result(details)
-        ports = connection.get("ports") or []
+        ports = _connection_ports(connection) if connection else []
         port_status.set("SSH/SFTP: " + (", ".join(map(str, ports)) if ports else "22 (default)" if status == "Missing" else "—"))
         change_port.state(["!disabled"] if status == "Running" and len(ports) == 1 else ["disabled"])
         policy = connection.get("forwarding") or {}
@@ -1038,7 +1079,7 @@ def show_remote_access(parent, get_public_ip=lambda: None, *, get_task_api=None)
         if action in ("forwarding", "port", "grant-directory", "grant-directories", "revoke-directory", "revoke-all-directories") and result.get("error"):
             messagebox.showerror(dialog.title(), result["error"], parent=dialog)
         copy_button.state(["!disabled"] if connection else ["disabled"])
-        copy_ssh.state(["!disabled"] if connection else ["disabled"])
+        copy_ssh.state(["!disabled"] if ports else ["disabled"])
         copy_account.state(["!disabled"] if connection.get("account") else ["disabled"])
         copy_password.state(["!disabled"])
         enable.state(["!disabled"])
@@ -1433,7 +1474,7 @@ def show_remote_access(parent, get_public_ip=lambda: None, *, get_task_api=None)
             start("forwarding",account=connection["account"],enabled=enabled)
 
     def edit_port():
-        ports = connection.get("ports") or []
+        ports = _connection_ports(connection) if connection else []
         if len(ports) != 1:
             return
         port = simpledialog.askinteger(

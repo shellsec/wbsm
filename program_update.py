@@ -3,17 +3,18 @@ import base64
 from codecs import utf_16_le_encode
 from dataclasses import dataclass
 import hashlib
-from http.client import HTTPException
+from http.client import HTTPException, IncompleteRead
 import json
 import os
 from pathlib import Path
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
 import time
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 from zipfile import ZipFile
@@ -99,12 +100,12 @@ def request_update(executable, current, version):
 def take_update_request(executable, current):
     request = executable.with_suffix(".update-request.json")
     try:
-        payload = request.read_text(encoding="utf-8")
+        payload = request.read_bytes()
         request.unlink()
     except FileNotFoundError:
         return None
     try:
-        data = json.loads(payload)
+        data = json.loads(payload.decode("utf-8-sig"))
         version = data["version"]
         if (data["current"] == current and data["expires"] > time.time()
                 and (version == "latest" or (re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version)
@@ -145,22 +146,31 @@ def _check_release_from_page(current):
     return Release(version, package, package + ".sha256")
 
 
+def _transient(error):
+    if isinstance(error, HTTPError):
+        return error.code in (408, 500, 502, 503, 504)
+    reason = error.reason if isinstance(error, URLError) else error
+    return isinstance(reason, (TimeoutError, ConnectionError, socket.gaierror, IncompleteRead))
+
+
 def check_release(current, *, progress=None):
     if progress:
         progress('checking', {'source': 'api.github.com'})
     try:
         data = release_metadata("latest")
-    except HTTPError as error:
-        headers = error.headers or {}
-        limited = error.code == 429 or (error.code == 403 and (
-            headers.get("X-RateLimit-Remaining") == "0" or headers.get("Retry-After")
-            or "rate limit" in str(error.reason).lower()
-        ))
-        if not limited:
+    except (OSError, HTTPException) as error:
+        limited = False
+        if isinstance(error, HTTPError):
+            headers = error.headers or {}
+            limited = error.code == 429 or (error.code == 403 and (
+                headers.get("X-RateLimit-Remaining") == "0" or headers.get("Retry-After")
+                or "rate limit" in str(error.reason).lower()
+            ))
+            error.close()
+        if not limited and not _transient(error):
             raise
-        error.close()
         if progress:
-            progress('checking_release_page', {})
+            progress('checking_release_page', {"limited": limited})
         return _check_release_from_page(current)
     tag = data["tag_name"]
     if not isinstance(tag, str) or not re.fullmatch(r"v\d+\.\d+\.\d+", tag):
@@ -227,8 +237,19 @@ def stage_update(release, executable, *, language="en-US", progress=None):
     if not expected:
         if progress:
             progress('checksum', {'source': 'github.com'})
-        with _open(release.checksum_url) as response:
-            checksum = response.read(4096).decode("ascii").split()
+        # Never use a download mirror as the source of the expected hash.
+        for attempt in range(2):
+            try:
+                with _open(release.checksum_url) as response:
+                    checksum = response.read(4096).decode("ascii").split()
+                break
+            except (OSError, HTTPException) as error:
+                if isinstance(error, HTTPError):
+                    error.close()
+                if attempt or not _transient(error):
+                    raise
+                if progress:
+                    progress("retry_checksum", {})
         if len(checksum) != 2 or checksum[1].lstrip("*") != name or not re.fullmatch(r"[a-fA-F0-9]{64}", checksum[0]):
             raise ValueError("Invalid SHA-256 checksum file.")
         expected = checksum[0].lower()
@@ -248,10 +269,12 @@ def stage_update(release, executable, *, language="en-US", progress=None):
                     _download_package(url, payload, expected)
                 break
             except (OSError, HTTPException, ValueError) as exc:
-                if progress:
-                    progress('retry', {'source': urlsplit(url).hostname, 'error': str(exc)})
+                if isinstance(exc, HTTPError):
+                    exc.close()
                 if index == len(urls) - 1:
                     raise
+                if progress:
+                    progress('retry', {'source': urlsplit(url).hostname, 'error': str(exc)})
         with ZipFile(payload) as archive:
             if progress:
                 progress('extracting', {})
