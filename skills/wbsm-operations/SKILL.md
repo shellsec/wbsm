@@ -15,6 +15,9 @@ When remoteManagement is present, use the matching controller alias and the plug
 
 Use the WBSM MCP endpoint for the selected instance. If unavailable, check the authorized management route first. Supply the API key using the client's credential configuration.
 
+- For an authorized WBSM self-update, use authenticated HTTP over HTTPS or a local tunnel. Check `GET /program/update` and `can_request_install`. Send one empty `POST /program/update` for the latest release, or supply the approved version with `confirm: true`. Use a dedicated upgrade key when available. Respect the configured approval policy. Keep keys out of URLs and logs.
+- A 202 response only queues the update. Poll `GET /program/update/status?id=<operation_id>` on the same instance. Reconnect after a restart without resubmitting. If the response was lost, check the latest receipt and correlate the target and time. Report failures by stage. Verify the expected EXE version with `GET /capabilities` (`wbsmVersion`), including on older installations without receipts. A custom API process may still report its own older version at `/health`.
+
 - Start with get_capabilities. Detected binaries do not prove runtime readiness. Verify SSH and SFTP under the intended SSH identity. A configured directory grant does not prove effective access.
 - When offered, use `batch_status` with up to 100 positive integer task IDs in `ids` for multi-task checks. Inspect `missing` separately. Status snapshots can lag external changes by 400 ms. Check a run receipt to confirm completion.
 - For slow read-only inspections, use `submit_job` with an advertised `tool` and its `arguments`. Poll `get_job` using the returned `job_id`, same instance and same credential every 1–2 seconds. A queued job is pending. Results expire after ten minutes and are lost on API restart. Task changes still use the approval workflow.

@@ -39,6 +39,7 @@ from version import __version__
 from windows_launch import child_start
 import ops_store
 import program_update
+import update_receipts
 from task_features import FEATURE_FIELDS, migrate_items, parse_codes, link_ids, validate_links, environment_vars, merge_task_items
 from task_feature_ui import TaskFeatureMixin
 from ui_language import (LANGUAGE_OPTIONS, detect_system_language, load_ui_catalogs,
@@ -11736,6 +11737,13 @@ class BatchManagerApp(TaskFeatureMixin):
         self.root.after(150, poll)
 
     def _show_update_progress(self, stage, details):
+        job = getattr(self, "_api_update_id", None)
+        if job:
+            status = {"available": "downloading", "source": "downloading",
+                      "verifying": "verifying", "extracting": "extracting",
+                      "installing": "installing", "failed": "failed", "latest": "current"}.get(stage)
+            if status:
+                self._record_api_update(status, target=details.get("version"))
         labels = {
             'checking': ('正在检查新版（GitHub 官方 API）…', 'Checking for updates (official GitHub API)…'),
             'checking_release_page': (
@@ -11804,6 +11812,24 @@ class BatchManagerApp(TaskFeatureMixin):
 
         self._run_update_job(lambda progress: program_update.check_release(__version__, progress=progress), checked)
 
+    def _record_api_update(self, state, *, target=None):
+        job = getattr(self, "_api_update_id", None)
+        if not job:
+            return
+        reason = None
+        if state == "failed":
+            reason = {"checking": "release_check_failed", "downloading": "download_failed",
+                      "verifying": "verification_failed", "extracting": "extraction_failed",
+                      "installing": "install_failed", "waiting": "install_failed"}.get(
+                          getattr(self, "_api_update_stage", ""), "update_failed")
+        try:
+            update_receipts.record(self._update_executable(), job, state, target=target, error=reason)
+        except OSError:
+            self._append_disk_cleanup_log(self._task_text("无法保存更新状态。", "Unable to save update status."))
+        self._api_update_stage = state
+        if state in ("current", "failed"):
+            self._api_update_id = None
+
     def _poll_api_update_request(self):
         self.root.after(1500, self._poll_api_update_request)
         if getattr(self, "_update_busy", False) or getattr(self, "_restart_pending", False):
@@ -11812,13 +11838,14 @@ class BatchManagerApp(TaskFeatureMixin):
         if executable is None:
             return
         try:
-            expected = program_update.take_update_request(executable, __version__)
+            request = program_update.take_update_request(executable, __version__, with_id=True)
         except OSError as exc:
             self._show_update_progress("failed", {"error": str(exc)})
             return
-        if expected is None:
+        if request is None:
             return
-
+        self._api_update_id, expected = request
+        self._api_update_stage = "checking"
         language = self._current_language
 
         def stage(progress):
@@ -11827,6 +11854,7 @@ class BatchManagerApp(TaskFeatureMixin):
                 return None
             if release is None or (expected != "latest" and release.version != expected):
                 raise ValueError("The requested version is no longer the latest release.")
+            progress("available", {"version": release.version})
             return program_update.stage_update(release, executable, language=language, progress=progress)
 
         def finish(staged):
@@ -11878,6 +11906,7 @@ class BatchManagerApp(TaskFeatureMixin):
         return running
 
     def _install_program_update(self, executable, staged):
+        remote_id = getattr(self, "_api_update_id", None)
         if self._restart_waits_for_tasks():
             self._update_busy = True
             waiting_message = self._task_text(
@@ -11886,6 +11915,7 @@ class BatchManagerApp(TaskFeatureMixin):
             )
             self.status_var.set(waiting_message)
             if not getattr(self, '_update_wait_logged', False):
+                self._record_api_update("waiting")
                 self._append_disk_cleanup_log(waiting_message)
                 self._update_wait_logged = True
             self.root.after(1000, lambda: self._install_program_update(executable, staged))
@@ -11893,12 +11923,13 @@ class BatchManagerApp(TaskFeatureMixin):
         self._update_busy = False
         self._update_wait_logged = False
         try:
+            self._api_update_stage = "installing"
             program_update.require_update_runtime(self._current_language)
             self._save_config_before_restart()
             self._show_update_progress('installing', {})
             program_update.write_running_tasks(staged, self._running_tasks_for_restart())
             program_update.launch_installer(launch_child_process, executable, staged,
-                                            maintenance=self._maintenance_active)
+                                            maintenance=self._maintenance_active, operation_id=remote_id)
         except Exception as exc:
             if isinstance(exc, FileNotFoundError) and "base_library.zip" in str(exc).lower():
                 try:
@@ -11911,7 +11942,8 @@ class BatchManagerApp(TaskFeatureMixin):
                 except OSError:
                     pass
             self._show_update_progress('failed', {'error': str(exc)})
-            messagebox.showerror(self._lang["menu_check_update"], str(exc), parent=self.root)
+            if not remote_id:
+                messagebox.showerror(self._lang["menu_check_update"], str(exc), parent=self.root)
             return
         self._quit_for_restart()
 
@@ -12105,9 +12137,19 @@ class BatchManagerApp(TaskFeatureMixin):
         self.root.after(600, self._update_api_status_label)
         if self._update_executable() is not None:
             from disk_space import prune_update_backups
+            operation_id = os.environ.pop("WBSM_PROGRAM_UPDATE_ID", None)
+            try:
+                receiver = update_receipts.register(self._update_executable(), __version__, operation_id)
+            except OSError:
+                receiver = False
+            if not receiver:
+                self._append_disk_cleanup_log(self._task_text(
+                    "当前实例未接收远程升级请求，请检查目录写入权限和同目录实例。",
+                    "Remote updates unavailable. Check folder access and other instances in this directory."))
             self.root.after_idle(lambda: threading.Thread(
                 target=prune_update_backups, name="update-backups", daemon=True).start())
-            self.root.after(1500, self._poll_api_update_request)
+            if receiver:
+                self.root.after(1500, self._poll_api_update_request)
         try:
             self.root.mainloop()
         finally:
@@ -12449,15 +12491,20 @@ def cli_main(argv=None) -> int:
                     "current_version": __version__,
                     "available_version": release.version if release else None,
                     "release_url": f"{program_update.RELEASES}/tag/v{release.version}" if release else None,
-                    "can_request_install": executable is not None,
+                    "can_request_install": bool(executable and update_receipts.available(executable, __version__)),
                 }
             elif executable is None:
                 output = {"error": "Automatic installation requires the Windows single-file EXE.", "status": 409}
             else:
-                program_update.request_update(executable, __version__, args.request_program_update)
-                output = {"status": "queued", "current_version": __version__, "requested_version": args.request_program_update}
-        except FileExistsError:
+                ident = program_update.request_update(executable, __version__, args.request_program_update)
+                output = {"status": "queued", "current_version": __version__, "requested_version": args.request_program_update,
+                          "operation_id": ident, "status_url": f"/program/update/status?id={ident}"}
+        except FileExistsError as exc:
             output = {"error": "An update request is already pending.", "status": 409}
+            if re.fullmatch("[0-9a-f]{32}", str(exc)):
+                output["operation_id"] = str(exc)
+        except RuntimeError as exc:
+            output = {"error": str(exc), "status": 409}
         except ValueError as exc:
             output = {"error": str(exc), "status": 400 if args.request_program_update else 503}
         except (OSError, KeyError) as exc:

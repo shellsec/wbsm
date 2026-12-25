@@ -233,7 +233,19 @@ Copy AI Connection includes the task API process status, access scope, port, and
 2. **Access scope** defaults to **Local only** at `http://127.0.0.1:8765/mcp`. Use **Copy MCP URL** or **Open API Page**.
 3. For network access, enable authentication, save a key, change the scope and restart API/MCP. Send the key in `X-API-Key`. A unique, randomly generated key is recommended. The public default `change-me-in-production` requires explicit confirmation in Authentication settings. Anyone who can reach the service knows this key and may control tasks. Use it only for isolated tests. Disk operations and program updates still require a custom primary key.
 
-Authenticated `GET /program/update` checks for updates. Send `POST /program/update` with no body and a custom API key to queue an update to the latest official release. The running Windows single-file desktop app checks the official release, waits for queued tasks and workflows, then installs and restarts if a newer release is available. HTTP 202 means the request is queued.
+### Update WBSM from the controller
+
+Run the Windows single-file desktop app and API on the target. Enable authentication and configure a custom primary key. The controller can use a separate `upgrade` key in the `X-API-Key` header over HTTPS or a local SSH tunnel. Existing approval policies apply.
+
+1. For a preflight check, use `GET /program/update` to read the installed version, available version and `can_request_install`.
+2. Send an empty `POST /program/update` for the latest official release. WBSM verifies the download, waits for queued tasks and workflows, replaces the EXE and restarts while preserving running tasks. No desktop confirmation is needed.
+3. HTTP `202` means queued. Save the `operation_id` and poll the relative `status_url` on the same instance. Reconnect after a brief restart interruption. `GET /program/update/status` returns the latest request. Add `?id=<operation_id>` for a specific receipt. Each installation keeps the last 32 receipts.
+4. `current` means up to date. `succeeded` means the requested version started. For `failed` or `unconfirmed`, check `error` and verify the version. On `409`, check for a pending update or a stopped desktop app before submitting again.
+
+Verify the EXE via `wbsmVersion` from `GET /capabilities`. This also works with older or custom API scripts that lack receipts. The `version` reported by `/health` belongs to the API script. WBSM preserves custom scripts and launch options, so these versions can differ.
+
+### Remote diagnostics and API examples
+
 **Host Diagnostics**, beside **Ports/Processes**, collects CPU, available memory, disk space, boot time, RDP and OpenSSH service status, local TCP listeners, and task process status. Use the desktop report, authenticated `GET /host/diagnostics`, or MCP `get_host_diagnostics` with API authentication enabled. The report reflects the target host. Check client reachability and login from the development machine.
 
 Open the API page, enter your API key in **Host Diagnostics**, and select **Refresh**. You can copy the report from the card.

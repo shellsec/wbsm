@@ -315,7 +315,7 @@ def nodes(app,core):
             action=current["action"]
             selection=[n for n in p.items.values() if n["name"] in current["results"] and
                 current["results"][n["name"]]["state"] in ({"error","pending"} if mode=="retry" else
-                {"queued","unconfirmed","pending_approval","approved","executing","reserved"})]
+                fleet.UPDATE_IN_PROGRESS | {"unconfirmed","pending_approval","approved","executing","reserved"})]
         if not selection:
             p.text.set(t("本组没有匹配节点。","No matching nodes in group."))
             return

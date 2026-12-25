@@ -11,6 +11,9 @@ from uuid import uuid4
 from ops_store import rows, store
 
 
+UPDATE_IN_PROGRESS = frozenset({"queued","checking","downloading","verifying","extracting","waiting","installing"})
+
+
 def endpoint(url):
     url=url.strip().rstrip("/")
     parts=urlsplit(url)
@@ -35,7 +38,8 @@ def request(node, route, body=None):
     variable=node["credential"]
     if route.startswith("/disk/") and os.environ.get(variable+"_DISK"):
         variable+="_DISK"
-    if route=="/program/update" and body is not None and os.environ.get(variable+"_UPGRADE"):
+    if (route=="/program/update" or route.startswith("/program/update/status?")) and (
+            body is not None or not os.environ.get(variable)) and os.environ.get(variable+"_UPGRADE"):
         variable+="_UPGRADE"
     key=os.environ.get(variable)
     if not key:
@@ -58,6 +62,37 @@ def request(node, route, body=None):
         return obj
     finally:
         conn.close()
+
+
+def _verify_update(node, previous):
+    result = {k:v for k,v in previous.items() if k != "error"}
+    ident = previous.get("operation_id")
+    if ident:
+        if not isinstance(ident, str) or not re.fullmatch("[a-f0-9]{32}", ident):
+            raise ValueError("Invalid update operation ID")
+        try:
+            receipt = request(node, "/program/update/status?id=" + ident)
+        except ValueError as exc:
+            # A custom API script can predate the desktop that returned this id.
+            if str(exc) != "HTTP 404":
+                raise
+        else:
+            if receipt.get("operation_id") != ident:
+                raise ValueError("Update receipt does not match this request")
+            state = receipt.get("state")
+            if state in UPDATE_IN_PROGRESS:
+                return state, result
+            if state in ("failed", "unconfirmed"):
+                return state, dict(result, error=receipt.get("error"))
+            if (state != "succeeded" or receipt.get("current_version") != result["requested"]
+                    or receipt.get("target_version") != result["requested"]):
+                return "unconfirmed", result
+    # Older nodes return only 202. Always verify the EXE, never the API script version.
+    if node and not os.environ.get(node["credential"]) and os.environ.get(node["credential"]+"_UPGRADE"):
+        node = dict(node, credential=node["credential"]+"_UPGRADE")
+    data = request(node, "/capabilities")
+    return ("verified" if data["wbsmVersion"] == result["requested"] else "unconfirmed"), dict(
+        result, current=data["wbsmVersion"])
 
 
 def operate(node, action, batch, previous=None):
@@ -102,16 +137,18 @@ def operate(node, action, batch, previous=None):
                       "outcome":result.get("outcome"),"exitCode":result.get("exitCode"),"error":result.get("error")}
     if action in ("check","upgrade"):
         if previous and previous.get("requested"):
-            data=request(node,"/capabilities")
-            return ("verified" if data["wbsmVersion"]==previous["requested"] else "unconfirmed"),dict(
-                previous,current=data["wbsmVersion"])
+            try:
+                return _verify_update(node, previous)
+            except (OSError,http.client.HTTPException):
+                # API restart can close the current connection. Keep the original ID for the next poll.
+                return "unconfirmed",dict(previous,error="connection_interrupted")
         data=request(node,"/program/update")
         version=data.get("available_version")
         result={"current":data["current_version"],"available":version}
         if action=="check" or not version:
             return "checked" if version else "current",result
         if not data["can_request_install"]:
-            raise ValueError("Not an updatable EXE")
+            raise ValueError("No running WBSM desktop for this installation")
         result["requested"]=version
         try:
             reply=request(node,"/program/update",{"version":version,"confirm":True})
@@ -119,6 +156,8 @@ def operate(node, action, batch, previous=None):
             return "unconfirmed",result
         if reply.get("status")!="queued":
             raise ValueError("Update not queued")
+        if reply.get("operation_id"):
+            result["operation_id"]=reply["operation_id"]
         return "queued",result
     raise ValueError("Unknown fleet action")
 

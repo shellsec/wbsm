@@ -11,6 +11,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import ops_store
+import update_receipts
 import WindowsBatchScriptManager_api_server as api
 
 KEY = "local-test-credentials-only"
@@ -63,6 +64,48 @@ class Performance(unittest.TestCase):
 
     def call(self,*args):
         return asyncio.run(request(self.app,*args))
+
+    def test_update_status_is_authenticated_read_only_and_correlated(self):
+        path = "/program/update/status"
+        self.assertEqual(self.call(path, None, "wrong")[0], 401)
+        with patch.object(api, "DISABLE_AUTH", True):
+            self.assertEqual(self.call(path)[0], 403)
+        self.assertEqual(self.call(path)[1]["state"], "unavailable")
+        self.assertFalse(update_receipts.database(api.MAIN_EXE).exists())
+        self.assertEqual(self.call(path+"?id=bogus")[0], 400)
+        self.assertEqual(self.call(path+"?id="+"a"*32)[0], 404)
+        update_receipts.register(api.MAIN_EXE, "1.0.0")
+        self.assertEqual(self.call(path)[1]["state"], "idle")
+        ident = update_receipts.enqueue(api.MAIN_EXE, "1.0.0", "latest", require_manager=False)
+        update_receipts.claim(api.MAIN_EXE, "1.0.0")
+        update_receipts.record(api.MAIN_EXE, ident, "installing", target="1.0.1")
+        read = ops_store.issue(self.root, "read", "read", [], 5)
+        upgrade = ops_store.issue(self.root, "update", "upgrade", [], 5)
+        with patch.object(api, "run_cli") as run:
+            self.assertEqual(self.call(path, None, read)[1]["state"], "installing")
+            self.assertEqual(self.call("/program/update", {}, read)[0], 403)
+            update_receipts.register(api.MAIN_EXE, "1.0.1", ident)
+            code, data, _ = self.call(path+"?id="+ident, None, upgrade)
+            self.assertEqual(code, 200)
+            self.assertEqual((data["operation_id"], data["state"], data["current_version"]),
+                             (ident, "succeeded", "1.0.1"))
+            self.assertNotIn("pid",data)
+            run.assert_not_called()
+
+    def test_update_remains_protected_and_offline_desktop_returns_conflict(self):
+        with patch.object(api, "run_cli", return_value=(
+                '{"error":"No running WBSM desktop","status":409}', "", 0)) as run:
+            with patch.object(api, "API_KEY", "change-me-in-production"):
+                self.assertEqual(self.call("/program/update", {}, "change-me-in-production")[0], 403)
+            with patch.object(api, "task_approval_required", return_value=True):
+                self.assertEqual(self.call("/program/update", {})[0], 403)
+            run.assert_not_called()
+            self.assertEqual(self.call("/program/update", {})[0], 409)
+            ident = "e" * 32
+            run.return_value = (json.dumps(dict(error="Already queued", status=409, operation_id=ident)), "", 0)
+            code, data, _ = self.call("/program/update", {})
+            self.assertEqual((code, data["operation_id"], data["status_url"]),
+                             (409, ident, "/program/update/status?id=" + ident))
 
     def test_update_check_allows_official_page_fallback_without_relaxing_post(self):
         with patch.object(api, "run_cli", return_value=("{}", "", 0)) as run:

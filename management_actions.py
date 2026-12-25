@@ -364,6 +364,6 @@ class Operations:
             release = program_update.check_release(__version__)
             return {"installed": __version__, "latest": release.version if release else __version__}
         if action == "program.update":
-            program_update.request_update(program_update.installed_executable(), __version__, "latest")
-            return {"requested": "latest", "installed": __version__, "state": "queued"}
+            operation = program_update.request_update(program_update.installed_executable(), __version__, "latest")
+            return {"requested": "latest", "installed": __version__, "state": "queued", "operation_id": operation}
         raise ValueError("Unsupported management operation.")

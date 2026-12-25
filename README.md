@@ -233,7 +233,19 @@ python .\remote_cli.py office --manage status
 2. 「访问范围」默认是「仅本机」，MCP 地址为 `http://127.0.0.1:8765/mcp`。可点「复制 MCP 地址」或「打开 API 页面」。
 3. 其他机器直连时，启用鉴权并保存密钥，再切换访问范围、重启 API/MCP。请求携带 `X-API-Key`。推荐随机生成专用密钥。默认值 `change-me-in-production` 可在「API / MCP 鉴权设置」中确认风险后保存。该值公开，任何能访问接口的人都可能控制任务，仅建议在隔离测试环境使用。磁盘管理和程序升级等接口仍要求配置自定义主密钥。
 
-通过鉴权的 `GET /program/update` 检查更新。直接调用 `POST /program/update` 即可排队升级到最新正式版，提交自定义 API Key 即可，请求体可省略。正在运行的 Windows 单文件桌面版会检查官方发布，发现新版后等待队列和任务串联完成，再安装并重启。HTTP 202 表示请求已排队。
+### 从控制端升级 WBSM
+
+目标机需运行 Windows 单文件版和 API，启用鉴权并设置自定义主密钥。控制端可用单独的 `upgrade` 密钥，通过 HTTPS 或本地 SSH 隧道访问同一实例。密钥放在请求头 `X-API-Key`。已启用的审批策略仍生效。
+
+1. 需要预检时，调用 `GET /program/update`，查看主程序版本、可用版本和 `can_request_install`。
+2. 直接调用 `POST /program/update`，请求体留空即可升级到最新正式版。WBSM 校验下载包，等待队列和串联任务完成，替换主程序并重启，保留运行中的任务。目标机无需点击确认。
+3. HTTP `202` 表示已排队。保存 `operation_id`，按返回的相对路径 `status_url` 回查，重启期间短暂断线时重连原地址。`GET /program/update/status` 返回最近一次请求，带 `?id=<operation_id>` 可查指定请求。每个安装目录保留最近 32 条回执。
+4. `current` 表示已是最新版，`succeeded` 表示目标版本已启动。`failed` 或 `unconfirmed` 时先看 `error` 并核实版本。收到 `409` 时先检查是否已有进行中的请求或桌面主程序未运行，避免重复提交。
+
+用 `GET /capabilities` 的 `wbsmVersion` 复核主程序版本。旧版或自定义 API 脚本可能没有回执接口，仍可这样核实。`/health` 的 `version` 是 API 脚本版本。WBSM 保留自定义启动参数和脚本，两者的版本可能不同。
+
+### 远程体检和 API 调用示例
+
 「端口／进程」旁的「远程体检」可查看 CPU、可用内存、磁盘空间、开机时间、RDP 和 OpenSSH 服务状态、本机 TCP 监听端口及任务进程状态。启用 API 鉴权后，可通过 `GET /host/diagnostics` 或 MCP `get_host_diagnostics` 读取同一份只读报告。客户端连通性和登录结果需从开发机验证。
 
 打开 API 页面，在「主机体检」卡片输入 API 密钥后点「刷新体检」，即可在浏览器查看并复制报告。

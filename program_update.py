@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import update_receipts
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
@@ -82,22 +83,18 @@ def installed_executable():
 
 
 def request_update(executable, current, version):
-    """Publish a complete request without overwriting another pending request."""
+    """Serialize requests with the GUI consumer, including while a download is running."""
     if version != "latest" and (not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version) or _version(version) <= _version(current)):
         raise ValueError("Expected a version newer than the installed version.")
-    request = executable.with_suffix(".update-request.json")
-    with tempfile.NamedTemporaryFile(dir=executable.parent, delete=False) as handle:
-        temporary = Path(handle.name)
-    try:
-        temporary.write_text(json.dumps({
-            "current": current, "version": version, "expires": time.time() + 300,
-        }), encoding="utf-8")
-        os.link(temporary, request)
-    finally:
-        temporary.unlink(missing_ok=True)
+    return update_receipts.enqueue(executable, current, version,
+                                   require_manager=installed_executable() is not None)
 
 
-def take_update_request(executable, current):
+def take_update_request(executable, current, *, with_id=False):
+    job = update_receipts.claim(executable, current)
+    if job:
+        return job if with_id else job[1]
+    # Consume a pending request left by older releases after an in-place upgrade.
     request = executable.with_suffix(".update-request.json")
     try:
         payload = request.read_bytes()
@@ -110,7 +107,7 @@ def take_update_request(executable, current):
         if (data["current"] == current and data["expires"] > time.time()
                 and (version == "latest" or (re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version)
                      and _version(version) > _version(current)))):
-            return version
+            return (None, version) if with_id else version
     except (ValueError, KeyError, TypeError):
         pass
     return None
@@ -339,11 +336,11 @@ def read_running_tasks(executable):
             pass
 
 
-def launch_installer(launch_process, executable, staged, *, maintenance=False):
+def launch_installer(launch_process, executable, staged, *, maintenance=False, operation_id=None):
     """Wait for GUI exit, replace atomically, and retain the old EXE for recovery."""
     powershell = Path(os.environ.get("SystemRoot") or r"C:\Windows") / "System32/WindowsPowerShell/v1.0/powershell.exe"
     args = base64.b64encode(json.dumps([
-        str(executable), str(staged), os.getpid(), str(task_snapshot_path(staged)), maintenance,
+        str(executable), str(staged), os.getpid(), str(task_snapshot_path(staged)), maintenance, operation_id,
     ]).encode()).decode("ascii")
     script = r"""
 $ErrorActionPreference = 'Stop'
@@ -353,9 +350,20 @@ $staged = $paths[1]
 $guiPid = $paths[2]
 $backup = $staged + '.bak'
 $replaced = $false
+$exited = $false
+function Start-WbsmUpdatedManager {
+    Remove-Item Env:_PYI_APPLICATION_HOME_DIR -ErrorAction SilentlyContinue
+    $env:PYINSTALLER_RESET_ENVIRONMENT = '1'
+    $env:WBSM_UPDATE_TASKS = $paths[3]
+    if ($paths[5]) { $env:WBSM_PROGRAM_UPDATE_ID = $paths[5] }
+    $launch = @{ FilePath = $target; WorkingDirectory = ([IO.Path]::GetDirectoryName($target)) }
+    if ($paths[4]) { $launch.ArgumentList = '-m' }
+    Start-Process @launch
+}
 try {
     $gui = Get-Process -Id $guiPid -ErrorAction SilentlyContinue
     if ($gui -and -not $gui.WaitForExit(30000)) { throw 'The application did not exit.' }
+    $exited = $true
     for ($attempt = 0; $attempt -lt 30; $attempt++) {
         try {
             [IO.File]::Replace($staged, $target, $backup)
@@ -366,21 +374,22 @@ try {
             Start-Sleep -Milliseconds 500
         }
     }
-    Remove-Item Env:_PYI_APPLICATION_HOME_DIR -ErrorAction SilentlyContinue
-    $env:PYINSTALLER_RESET_ENVIRONMENT = '1'
-    $env:WBSM_UPDATE_TASKS = $paths[3]
-    $launch = @{ FilePath = $target; WorkingDirectory = ([IO.Path]::GetDirectoryName($target)) }
-    if ($paths[4]) { $launch.ArgumentList = '-m' }
-    Start-Process @launch
+    Start-WbsmUpdatedManager
 } catch {
     $reason = $_.Exception.Message
     if ($replaced) {
         # Windows PowerShell can coerce $null into an empty backup path.
         # Put the failed build back at its original staging path for cleanup.
-        try { [IO.File]::Replace($backup, $target, $staged) }
+        try { [IO.File]::Replace($backup, $target, $staged); $replaced = $false }
         catch { $reason += " (Backup: $backup)" }
     }
     Remove-Item -LiteralPath $staged -ErrorAction SilentlyContinue
+    if ($paths[5]) {
+        if ($exited -and -not $replaced) {
+            try { Start-WbsmUpdatedManager; exit 1 } catch { }
+        }
+        exit 1
+    }
     Remove-Item -LiteralPath $paths[3] -ErrorAction SilentlyContinue
     Add-Type -AssemblyName System.Windows.Forms
     [void][Windows.Forms.MessageBox]::Show($reason, 'WindowsBatchScriptManager Update')

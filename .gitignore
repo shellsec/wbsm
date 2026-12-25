@@ -9,6 +9,7 @@ build/
 develop-eggs/
 dist/
 /api-sync.sqlite3*
+/wbsm.update.sqlite3*
 /task-launch-locks/
 /ai_operations.sqlite3*
 /ai_operations.audit-key.sqlite3*

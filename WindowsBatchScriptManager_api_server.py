@@ -105,7 +105,7 @@ from pathlib import Path
 try:
     from version import __version__
 except ImportError:
-    __version__ = "1.3.86"
+    __version__ = "1.3.87"
 
 ROOT = Path(__file__).resolve().parent
 # 主程序：有 main.py 时用当前 Python 跑 CLI，避免拉起需 UAC 的 GUI exe（WinError 740）
@@ -852,7 +852,7 @@ def _route_allowed(user, method, path):
             method=="GET" and re.fullmatch(r"/jobs/[a-f0-9]{32}",path)):
         return True
     if method=="GET":
-        return path in {"/capabilities","/task-runs","/handoffs","/program/update","/health","/source"} or bool(
+        return path in {"/capabilities","/task-runs","/handoffs","/program/update","/program/update/status","/health","/source"} or bool(
             re.fullmatch(r"/(?:task-runs|task-operations)/[a-f0-9]{32}(?:/diagnosis)?",path))
     return method=="POST" and ((path in {"/handoffs","/task-operations"} and user["role"]=="request")
                                 or (path=="/program/update" and user["role"]=="upgrade"))
@@ -1479,6 +1479,7 @@ DOCS_HTML = r"""<!DOCTYPE html>
   <tr><td>GET</td><td><code>/capabilities</code></td><td>Execution inventory</td></tr>
   <tr><td>GET</td><td><code>/task-runs</code></td><td>Run history and approvals</td></tr>
   <tr><td><span class="method get">GET</span> <span class="method post">POST</span></td><td><code>/program/update</code></td><td>Check or request a WBSM program update</td></tr>
+  <tr><td><span class="method get">GET</span></td><td><code>/program/update/status?id=…</code></td><td>Track an update across restart. Omit id to see the latest request.</td></tr>
   <tr><td><span class="method get">GET</span></td><td><code>/list</code></td><td>列出脚本</td></tr>
   <tr><td><span class="method get">GET</span></td><td><code>/status?id=1</code></td><td>查询状态（id 或名称）</td></tr>
   <tr><td>POST</td><td><code>/status/batch</code></td><td>批量状态 / Batch status <code>{"ids":[1,2,3]}</code></td></tr>
@@ -1703,6 +1704,42 @@ def require_api_key(x_api_key: str = Header(None, alias="X-API-Key")):
         raise HTTPException(status_code=401, detail="Invalid or missing X-API-Key")
 
 
+def _program_update_status(ident):
+    """Standalone API script. Polling must not launch or hold open the EXE being replaced."""
+    if ident is not None and not re.fullmatch(r"[a-f0-9]{32}", ident):
+        raise HTTPException(status_code=400, detail="Invalid update operation ID.")
+    path = MAIN_EXE.with_suffix(".update.sqlite3")
+    manager = receipt = None
+    if path.is_file():
+        try:
+            db = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.5)
+            try:
+                db.row_factory = sqlite3.Row
+                db.execute("BEGIN")
+                manager = db.execute("SELECT version FROM manager WHERE id=1").fetchone()
+                receipt = db.execute(
+                    """SELECT id,previous,requested,target,state,error,updated FROM updates
+                       WHERE (? IS NULL OR id=?) ORDER BY rowid DESC LIMIT 1""", (ident, ident)).fetchone()
+            finally:
+                db.close()
+        except (sqlite3.Error, OSError):
+            raise HTTPException(status_code=503, detail="Update status temporarily unavailable.")
+    result = {"api_version": __version__, "current_version": manager["version"] if manager else None}
+    if not receipt:
+        if ident is not None:
+            raise HTTPException(status_code=404, detail="Update operation not found.")
+        return dict(result, state="idle" if manager else "unavailable", operation_id=None)
+    state, error = receipt["state"], receipt["error"]
+    age = time.time() - receipt["updated"]
+    if state == "queued" and age > 300:
+        state, error = "failed", "queue_expired"
+    elif state == "installing" and age > 180:
+        state, error = "unconfirmed", "restart_not_confirmed"
+    return dict(result, operation_id=receipt["id"], state=state, error=error,
+                previous_version=receipt["previous"], requested_version=receipt["requested"],
+                target_version=receipt["target"], updated_at=receipt["updated"])
+
+
 def create_app():
     app = FastAPI(title="Batch Script Manager API", version=__version__)
 
@@ -1802,6 +1839,10 @@ def create_app():
         except ValueError:
             raise HTTPException(status_code=503, detail="The running WBSM executable does not support program updates via API.")
         if result.get("error"):
+            ident = result.get("operation_id")
+            if result.get("status") == 409 and isinstance(ident, str) and re.fullmatch(r"[a-f0-9]{32}", ident):
+                return JSONResponse({"detail": result["error"], "operation_id": ident,
+                                     "status_url": "/program/update/status?id=" + ident}, status_code=409)
             raise HTTPException(status_code=result["status"], detail=result["error"])
         return result
 
@@ -1811,6 +1852,13 @@ def create_app():
             raise HTTPException(status_code=403, detail="Program update checks require API authentication.")
         require_api_key(x_api_key)
         return program_update_command("--check-program-update")
+
+    @app.get("/program/update/status")
+    def api_program_update_status(id: str = None, x_api_key: str = Header(None, alias="X-API-Key")):
+        if DISABLE_AUTH:
+            raise HTTPException(status_code=403, detail="Program update status requires API authentication.")
+        require_api_key(x_api_key)
+        return _program_update_status(id)
 
     @app.post("/program/update", status_code=202)
     def api_request_program_update(body: dict = Body(None), x_api_key: str = Header(None, alias="X-API-Key")):
