@@ -23,6 +23,7 @@ def attach(dialog, connection, service, authorized, copy, handoff, display, endp
     sharing.pack(anchor="w", pady=(3, 0))
     status = dialog.variable()
     hint = dialog.variable()
+    view_only = dialog.variable(tk.BooleanVar, False)
     root = rt.home()
     share = None
     busy = False
@@ -74,7 +75,11 @@ def attach(dialog, connection, service, authorized, copy, handoff, display, endp
             picker.pack_forget()
             single.configure(text=picker.get() if connection else "")
             single.pack(side="left")
-        install.configure(text=tr("检查 Cua", "Verify Cua") + f" {rt.VERSION}" if ready else tr("准备 Cua", "Set up Cua"))
+        version = rt.installed_version(root) if ready else None
+        verify = tr("更新 Cua", "Update Cua") if version == rt.PREVIOUS_VERSION else tr("检查 Cua", "Verify Cua")
+        install.configure(text=f"{verify} {rt.VERSION}" if ready else tr("准备 Cua", "Set up Cua"))
+        direct.configure(text=tr("允许本次查看并复制 Codex 命令", "Allow viewing & copy Codex command")
+                         if view_only.get() else tr("允许本次控制并复制 Codex 命令", "Allow & copy Codex command"))
         supported = rt.supported()
         available = supported and cs.desktop_open()
         online = connection.get("enabled") and service()=="Running" and choices
@@ -93,11 +98,12 @@ def attach(dialog, connection, service, authorized, copy, handoff, display, endp
         for button, enabled in ((install, not active and supported), (offline, not active and supported),
                                 (remove, not active and os.path.lexists(rt.executable(root).parent)),
                                 (local, ready and not active), (select, available and not active and online),
+                                (read_only, supported and not active),
                                 (direct, available and not active and online), (end, active)):
             button.state(["!disabled" if enabled else "disabled"])
         if active:
             return
-        status.set(tr("已就绪", "Ready") if ready else
+        status.set(f"{tr('已就绪', 'Ready')} · {version}" if ready else
                    tr("首次使用自动安装", "Installs on first use") if supported else tr("系统不支持", "Unsupported"))
         if not supported:
             hint.set(tr("需要 Windows 10 / Server 2016 或更高版本（x64 / ARM64）", "Requires Windows 10 / Server 2016 or later (x64 / ARM64)."))
@@ -108,11 +114,14 @@ def attach(dialog, connection, service, authorized, copy, handoff, display, endp
         elif (ready and share and share.account == connection.get("account")
               and share.startup_status == rt.DLL_INIT_FAILED):
             startup_notice()
+        elif view_only.get():
+            hint.set(tr("本次远程共享仅允许查看和截图，禁止点击和输入。用完点「停止控制」。",
+                        "This remote share allows viewing and screenshots only. Click Stop control when done."))
         else:
             hint.set(tr("先打开应用。通过 SSH 控制一个普通应用，不限时，可重连。用完点「停止控制」。",
                         "Open the app first. Control one app over SSH and reconnect without a time limit. Click Stop control when finished."))
 
-    def operate(action, apps=None):
+    def operate(action, apps=None, revision=None):
         nonlocal busy
         account = connection.get("account")
         archive = None
@@ -165,7 +174,7 @@ def attach(dialog, connection, service, authorized, copy, handoff, display, endp
                     messagebox.showerror(title,value,parent=dialog)
                 elif action == "share":
                     if account == connection.get("account") and endpoint():
-                        enable(apps=apps)
+                        enable(apps=apps, revision=revision)
                     else:
                         messagebox.showinfo(title, "SSH 接入已变化，请重新共享。/ SSH access changed. Share again.", parent=dialog)
                 else:
@@ -236,6 +245,15 @@ def attach(dialog, connection, service, authorized, copy, handoff, display, endp
             display()
             if current.startup_status == rt.DLL_INIT_FAILED:
                 return
+            if current.enrollment_changed is True:
+                status.set(tr("公钥授权已变化", "Key enrollment changed"))
+                hint.set(tr("本次桌面授权已结束，请核对公钥后重新授权。", "Share ended. Review the SSH keys before sharing again."))
+                return
+            if current.permission_denied is True:
+                status.set(tr("桌面权限不足", "Permission denied"))
+                hint.set(tr("请解锁当前桌面，用同一用户以普通权限打开 WBSM 和目标应用。无需关闭 UAC。",
+                            "Unlock the desktop. Run WBSM and the app as the same standard user. Leave UAC enabled."))
+                return
             status.set(tr("桌面操作已结束", "Session ended"))
             if current.error:
                 messagebox.showerror(title,current.error,parent=dialog)
@@ -245,7 +263,7 @@ def attach(dialog, connection, service, authorized, copy, handoff, display, endp
             req.shown = True
             prompt(current, req)
         sync_remote_buttons()
-        snapshot = (phase, process, current.control)
+        snapshot = (phase, process, current.control, current.recovering is True)
         if snapshot != previous and phase in ("waiting", "connected"):
             display()
             if phase == "waiting" and current.preapproved is True and not current.has_connected:
@@ -253,8 +271,9 @@ def attach(dialog, connection, service, authorized, copy, handoff, display, endp
         state = {"starting":tr("准备中", "Starting"),"waiting":tr("待接入", "Waiting"),"connected":tr("已连接", "Connected")}
         if process is None:
             mode = tr("等待确认", "Approval") if req else (
+                tr("仅查看", "View only") if not current.can_control else
                 tr("本次已授权", "Authorized") if current.preapproved is True else
-                tr("按应用授权", "Per app") if current.can_control else tr("仅查看", "View only"))
+                tr("按应用授权", "Per app"))
         else:
             mode = tr("可操作", "Control") if current.control else tr("只读", "View only")
         if phase == "waiting" and current.has_connected:
@@ -277,6 +296,9 @@ def attach(dialog, connection, service, authorized, copy, handoff, display, endp
             elif process is None and phase == "connected":
                 hint.set(tr("请在本机确认应用。", "Approve the app here.") if req else
                          tr("等待 AI 查找应用。", "Waiting for the AI to find the app."))
+            elif current.recovering is True:
+                hint.set(tr("驱动中断。让 AI 用 computer({}) 重新查看原应用，先核对结果，勿重复操作。",
+                            "Worker interrupted. Use computer({}) to check the app before any further input."))
             elif process is not None:
                 hint.set(tr("客户端断开后可重连此应用。点「停止控制」结束授权，SSH/SFTP 继续运行。",
                             "Reconnect to this app after disconnecting. Stop control ends the grant and leaves SSH running.")
@@ -286,12 +308,16 @@ def attach(dialog, connection, service, authorized, copy, handoff, display, endp
                 hint.set(tr("准备中", "Starting"))
         dialog.after(250,lambda:monitor(current,snapshot))
 
-    def enable(*, direct_control=False, apps=None):
+    def enable(*, direct_control=False, apps=None, revision=None):
         nonlocal share, auto_copied, copied_until
         if busy or (share and share.state != "ended"):
             return
         account = connection.get("account")
         try:
+            if revision is None:
+                revision = cs.grant_revision()
+            elif revision != cs.grant_revision():
+                raise ValueError("准备期间公钥授权已变化，请核对后重新授权。/ SSH keys changed during setup. Review and share again.")
             if not endpoint() or not cs.desktop_open() or not authorized(account):
                 raise ValueError("请解锁此桌面，确认远程账号和 SSH 服务已启用。\nUnlock this desktop and check SSH access.")
             if direct_control:
@@ -300,13 +326,13 @@ def attach(dialog, connection, service, authorized, copy, handoff, display, endp
                     raise ValueError("请先打开要控制的普通权限应用。管理员应用请在更多设置中逐次确认查看。\n"
                                      "Open a standard-user application first.")
             if not rt.installed(root):
-                operate("share", apps)
+                operate("share", apps, revision)
                 return
             if not cs.psutil:
                 raise ValueError("缺少 psutil / Install psutil")
             auto_copied = False
             copied_until = 0
-            share = cs.Share(account, authorized, apps=apps)
+            share = cs.Share(account, authorized, apps=apps, view_only=view_only.get(), revision=revision)
             share.start()
         except Exception as exc:
             messagebox.showerror(title,str(exc),parent=dialog)
@@ -341,6 +367,8 @@ def attach(dialog, connection, service, authorized, copy, handoff, display, endp
         b.pack(side="left",padx=(0,5))
         return b
     ttk.Label(sharing,text=tr("Cua 桌面", "Cua desktop"),width=12).pack(side="left")
+    read_only = ttk.Checkbutton(setup, text=tr("仅查看", "View only"), variable=view_only, command=update)
+    read_only.pack(side="left", padx=(0,5))
     select = button(setup,tr("启用桌面操作（逐次确认）", "Ask per app"),enable)
     install = button(setup,"",lambda:operate("install"))
     offline = button(setup,tr("离线 ZIP", "Offline ZIP"),lambda:operate("zip"))
@@ -359,7 +387,7 @@ def attach(dialog, connection, service, authorized, copy, handoff, display, endp
     direct = button(actions,tr("允许本次控制并复制 Codex 命令", "Allow & copy Codex command"),lambda:enable(direct_control=True))
     codex = button(actions,tr("复制 Codex 命令", "Copy Codex command"),lambda:remote_config(True))
     end = button(actions,tr("停止控制", "Stop control"),end_share)
-    buttons = (install,offline,local,select,direct,remote,codex,end,remove)
+    buttons = (install,offline,local,select,direct,remote,codex,end,remove,read_only)
     ttk.Label(sharing,textvariable=status).pack(side="left")
     ttk.Label(bar,textvariable=hint,wraplength=530).pack(anchor="w", pady=(4,0))
     dialog.bind("<Destroy>",lambda event:end_share() if event.widget==dialog else None,add="+")

@@ -21,7 +21,7 @@ import cua_session as cs
 def run(folder, archive, control=False, *, direct=False, long_idle=False):
     rt.install(folder, print, archive)
     assert rt.installed(folder)
-    assert rt.install(folder, print) == ["apps", "browser", "computer", "recording"]
+    assert rt.install(folder, print) == ["apps", "browser", "computer"]
     account = psutil.Process().username().split("\\")[-1]
     assert cs.account_sid(account) == cs.identity()[0]
     print("interactive:",cs.desktop_open(), "elevated:",cs.identity()[1],flush=True)
@@ -59,14 +59,18 @@ def test_window(folder, control, long_idle):
         cs.user.CreateWindowExW.restype=w.HWND
         edit=w.HWND(cs.user.CreateWindowExW(0,"EDIT","sample",0x50810080,12,40,290,32,
                     w.HWND(root.winfo_id()),None,None,None))
-        assert edit
+        box=w.HWND(cs.user.CreateWindowExW(0,"BUTTON","Confirm test",0x50010003,12,82,200,32,
+                    w.HWND(root.winfo_id()),None,None,None))
+        assert edit and box
         root.update()
         def check_value():
+            if cs.user.SendMessageW(box, 0x00F0, 0, 0) == 1:  # BM_GETCHECK
+                (folder / "clicked").touch()
             value = c.create_unicode_buffer(64)
             cs.user.GetWindowTextW(edit, value, len(value))
             if value.value == "WBSM测试":
                 (folder / "confirmed").touch()
-            else:
+            if not ((folder / "clicked").exists() and (folder / "confirmed").exists()):
                 root.after(100, check_value)
         root.after(100, check_value)
     def watch():
@@ -83,6 +87,7 @@ def test_window(folder, control, long_idle):
 
 def check_share(folder, account, target, control, direct=False, long_idle=False):
     replies = queue.Queue()
+    notifications = []
 
     def wait_until(check):
         limit = time.monotonic()+20
@@ -103,6 +108,10 @@ def check_share(folder, account, target, control, direct=False, long_idle=False)
             if replies.empty():
                 raise RuntimeError(proxy.stderr.read()[:500])
             response = json.loads(replies.get())
+            if response.get("method") == "notifications/tools/list_changed":
+                notifications.append(response)
+                wait_until(lambda: not replies.empty())
+                response = json.loads(replies.get())
             print("reply",rid,flush=True)
             assert response["id"] == rid
             return response
@@ -116,7 +125,7 @@ def check_share(folder, account, target, control, direct=False, long_idle=False)
             with patch.object(cs, "windows", return_value=[(target, "WBSM disposable test")]):
                 apps = cs.session_apps()
             assert apps == {target.pid:target}
-        share = cs.Share(account,lambda name:name==account,apps=apps)
+        share = cs.Share(account,lambda name:name==account,apps=apps,view_only=direct and not control)
         share.start()
         proxy = None
         try:
@@ -136,6 +145,7 @@ def check_share(folder, account, target, control, direct=False, long_idle=False)
             proxy = connect()
             init=send("initialize",1,protocolVersion="2025-06-18",capabilities={},clientInfo={"name":"Test","version":"1"})
             assert init["result"]["serverInfo"]["name"]=="wbsm-app"
+            assert init["result"]["capabilities"]["tools"]["listChanged"]
             send("notifications/initialized")
             tools = send("tools/list",2)["result"]["tools"]
             assert [t["name"] for t in tools]==["find_app","request_app","computer"]
@@ -145,6 +155,9 @@ def check_share(folder, account, target, control, direct=False, long_idle=False)
             rows = json.loads(matches["result"]["content"][0]["text"])
             ref = next(row["ref"] for row in rows if share.matches[row["ref"]][0] == target)
             assert all(set(row)=={"ref","app"} for row in rows)
+            if direct and not control:
+                denied = send("tools/call", 31, name="request_app", arguments=dict(ref=ref, permission="interact"))
+                assert denied["result"]["isError"] and not share.process and not notifications
             def approve_test_app():
                 wait_until(lambda: share.request is not None)
                 req = share.request
@@ -155,6 +168,10 @@ def check_share(folder, account, target, control, direct=False, long_idle=False)
             grant = send("tools/call",12,name="request_app",
                          arguments=dict(ref=ref,permission="interact" if control else "view"))
             assert not grant["result"]["isError"] and share.process == target and share.control == control, grant
+            assert len(notifications) == 1
+            bound = send("tools/list", 32)["result"]["tools"]
+            assert [t["name"] for t in bound] == ["computer"]
+            assert ("actions" in bound[0]["inputSchema"]["properties"]) == control
             if direct:
                 assert share.preapproved and share.request is None
                 print("Local enable consent, one-app binding without second dialog OK",flush=True)
@@ -180,10 +197,31 @@ def check_share(folder, account, target, control, direct=False, long_idle=False)
             assert any(part.get("type")=="image" for part in result["content"]),str(result)[:270]
             print("Selected test app image returned",flush=True)
             if control:
+                def view_id(observation):
+                    text = " ".join(part.get("text","") for part in observation["content"])
+                    view = re.search(r"Current view (\d+)", text)
+                    assert "WBSM disposable test" in text and view, text[:550]
+                    return int(view[1])
+                click = dict(view=view_id(result),actions=[{"click":{"name":"Confirm test"}}])
+                if direct and share.worker_mode == "standard":
+                    old = share.driver
+                    old.terminate()
+                    wait_until(lambda: old.poll() is not None)
+                    denied = send("tools/call",33,name="computer",arguments=click)["result"]
+                    assert denied["isError"] and not (folder / "clicked").exists()
+                    result = send("tools/call",34,name="computer",arguments={})["result"]
+                    assert share.driver is not old and share.process == target and not (folder / "clicked").exists()
+                    click["view"] = view_id(result)
+                    print("Worker exit: stale click blocked, observation recovered same PID", flush=True)
+                result=send("tools/call",35,name="computer",arguments=click)["result"]
+                assert not result.get("isError"),str(result)[:250]
+                wait_until(lambda: (folder / "clicked").exists())
+                print("Confirmed checkbox click in disposable app",flush=True)
+                result=send("tools/call",36,name="computer",arguments={})["result"]
                 text = " ".join(part.get("text","") for part in result["content"])
-                view = re.search(r"Current view (\d+)", text)
-                assert "WBSM disposable test" in text and "[0] Edit" in text and view
-                result=send("tools/call",6,name="computer",arguments=dict(view=int(view[1]),actions=[{"set":{"row":0,"value":"WBSM测试"}}]))["result"]
+                row = re.search(r"\[(\d+)\] Edit", text)
+                assert row, text[:550]
+                result=send("tools/call",6,name="computer",arguments=dict(view=view_id(result),actions=[{"set":{"row":int(row[1]),"value":"WBSM测试"}}]))["result"]
                 assert not result.get("isError"), str(result)[:200]
                 wait_until(lambda: (folder / "confirmed").exists())
                 print("Confirmed interaction in disposable text box",flush=True)

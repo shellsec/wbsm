@@ -456,31 +456,20 @@ def _connection_handoff(connection, detected_public_ip=None, *, tailscale=None, 
     ports = _connection_ports(connection)
     account = connection["account"]
     browser = _browser_handoff(account)
-    desktop = cua_session.session_inventory(account, app_share)
-    desktop["windowsMcpInstalled"] = desktop_mcp.is_ready(_desktop_mcp_root())
-    if (desktop["installed"] and app_share and app_share.account == account and service_status == "Running"
-            and connection.get("enabled") and not app_share.stop.is_set()
-            and app_share.state in ("waiting","connected")):
+    available = service_status == "Running" and connection.get("enabled") and endpoints
+    desktop = cua_session.session_inventory(account, app_share if available else None)
+    if desktop["remote"] == "waiting":
         try:
-            if app_share.valid() and endpoints:
-                phase = app_share.state
-                if phase in ("waiting", "connected") and not app_share.stop.is_set():
-                    process = app_share.process
-                    desktop.update(remote=phase, processId=process.pid if process else None,
-                                   permission=("interact" if app_share.control else "view") if process else "discover",
-                                   singleUse=app_share.preapproved is not True)
-                    if process is None:
-                        desktop.update(appDiscovery=True, requiresLocalApproval=app_share.preapproved is not True,
-                                       controlAllowed=bool(app_share.can_control))
-                    else:
-                        desktop["controlAllowed"] = bool(app_share.control)
-                    if phase == "waiting":
-                        host, port = endpoints[0]
-                        config = cua_session.ssh_config(account, host, port, app_share.name)
-                        command = cua_session.codex_command(config, app_share.name)
-                        desktop.update(endpoint=f"{host}:{port}", mcpConfig=config, codexCommand=command)
+            host, port = endpoints[0]
+            config = cua_session.ssh_config(account, host, port, app_share.name)
+            command = cua_session.codex_command(config, app_share.name)
+            if app_share.state == "waiting" and not app_share.stop.is_set():
+                desktop.update(endpoint=f"{host}:{port}", mcpConfig=config, codexCommand=command)
+            else:
+                desktop = cua_session.session_inventory(account, app_share)
         except (OSError, ValueError, TypeError, OverflowError):
-            desktop["remote"] = "check-account-or-endpoint"
+            desktop.update(remote="check-account-or-endpoint", controlAllowed=False)
+    desktop["windowsMcpInstalled"] = desktop_mcp.is_ready(_desktop_mcp_root())
     try:
         detected_ip = ipaddress.ip_address(detected_public_ip)
     except ValueError:

@@ -32,7 +32,7 @@ Repository commit authors at this review were shellsec (two email identities). N
 
 The offline OpenSSH installer is `OpenSSH-Win64-v10.4.0.0.msi`, SHA-256 `788d8643464a01eb63640a2fd746f9ed23d106b5a901a35f88dc8cd40e446ac9`, from upstream tag **10.4.0.0p1-Preview**. It remains a preview upstream component, reused from the previous release; this release does not install or update system OpenSSH merely by starting WBSM.
 
-The optional [Cua Driver 0.85.0 prerelease](https://github.com/trycua/cua/releases/tag/cua-driver-rs-v0.85.0) (MIT, copyright 2025 Cua AI, Inc.) is downloaded separately. WBSM retains its LICENSE and THIRD_PARTY_NOTICES.md alongside the driver files.
+The optional [Cua Driver 0.86.0 prerelease](https://github.com/trycua/cua/releases/tag/cua-driver-rs-v0.86.0) (MIT, copyright 2025 Cua AI, Inc.) is downloaded separately. Verified installations of the [0.85.0 prerelease](https://github.com/trycua/cua/releases/tag/cua-driver-rs-v0.85.0) remain supported. WBSM retains the driver's LICENSE and THIRD_PARTY_NOTICES.md alongside its files.
 
 ## Corresponding source and build
 

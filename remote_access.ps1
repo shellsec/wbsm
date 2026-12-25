@@ -705,11 +705,18 @@ function Enter-DeploymentKeyWriteLock {
     }
 }
 
-function Write-DeploymentKeyLines([string]$Path, [string[]]$Lines) {
+function Write-DeploymentKeyLines([string]$Path, [string[]]$Lines, [switch]$ChangeEnrollment) {
     $staged = "$Path.$([Guid]::NewGuid().ToString('N')).tmp"
     $backup = "$staged.bak"
     try {
         [IO.File]::WriteAllLines($staged, $Lines)
+        if ($ChangeEnrollment) {
+            # All SSH keys share a Windows SID. Invalidate existing desktop grants in every
+            # WBSM instance before replacing the key file, including imports from the API.
+            if (!(Test-Path -LiteralPath $registry)) { New-Item -Path $registry -Force | Out-Null }
+            New-ItemProperty -LiteralPath $registry -Name DesktopGrantRevision -PropertyType String -Force `
+                -Value ([Guid]::NewGuid().ToString('N')) | Out-Null
+        }
         [IO.File]::Replace($staged, $Path, $backup)
     } finally {
         Remove-Item -LiteralPath $staged, $backup -ErrorAction SilentlyContinue
@@ -742,7 +749,7 @@ function Update-DeploymentKeys($Request) {
         if ($Request.keepOne -eq $true -and @(Get-DeploymentKeyRows $remaining).Count -eq 0) {
             throw 'Cannot remotely remove the last SSH public key. Enroll and test a replacement first.'
         }
-        Write-DeploymentKeyLines $file ([string[]]$remaining)
+        Write-DeploymentKeyLines $file ([string[]]$remaining) -ChangeEnrollment
         $rows = @(Get-DeploymentKeyRows $remaining)
     }
     @{
@@ -793,7 +800,7 @@ function Add-DeploymentKey([string]$PublicKey, $Sid, [string]$Fingerprint) {
     $lines = [IO.File]::ReadAllLines($file)
     $rows = @(Get-DeploymentKeyRows $lines)
     if ($keyFingerprint -cnotin $rows.fingerprint) {
-        Write-DeploymentKeyLines $file ($lines + $PublicKey)
+        Write-DeploymentKeyLines $file ($lines + $PublicKey) -ChangeEnrollment
     }
     return $fingerprint
 }
@@ -1122,7 +1129,7 @@ try {
         }
         $backup = Join-Path $sshData 'wbsm-forwarding.bak'
         if (Test-Path -LiteralPath $backup -PathType Leaf) { Remove-Item -LiteralPath $backup -Force }
-        Remove-ItemProperty -LiteralPath $registry -Name OpenSshOwnership,ConnectionInfo,DirectoryGrants,Forwarding -ErrorAction SilentlyContinue
+        Remove-ItemProperty -LiteralPath $registry -Name OpenSshOwnership,ConnectionInfo,DirectoryGrants,Forwarding,DesktopGrantRevision -ErrorAction SilentlyContinue
         Write-Result @{ enabled = $false; restartRequired = $restartRequired }
         exit 0
     }

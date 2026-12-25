@@ -203,6 +203,28 @@ def run(archive):
             button("停止控制").invoke()
             until(lambda: share.stop.is_set() and button("允许本次控制").winfo_viewable())
         print("DLL initialization errors are inline, safe in the handoff and retryable")
+        button("更多设置").invoke()
+        view_only = next(w for w in widgets(root) if isinstance(w, ttk.Checkbutton)
+                         and w.cget("text").startswith("仅查看"))
+        until(view_only.winfo_viewable)
+        view_only.invoke()
+        assert button("允许本次查看").instate(["!disabled"])
+        count = len(copies)
+        share.view_only, share.can_control = True, False
+        with patch.object(cs, "session_apps", return_value={42:proc}):
+            button("允许本次查看").invoke()
+            until(lambda: len(copies) > count)
+        assert cs.Share.call_args.kwargs["view_only"] and view_only.instate(["disabled"])
+        button("复制 AI 接入信息").invoke()
+        until(lambda: len(copies) > count+1)
+        readonly = json.loads(copies[-1])
+        assert not readonly["desktopEnvironment"]["controlAllowed"]
+        assert "仅可查看" in readonly["aiInstructions"]
+        button("停止控制").invoke()
+        until(lambda: share.stop.is_set() and view_only.instate(["!disabled"]))
+        view_only.invoke()
+        assert button("允许本次控制").instate(["!disabled"])
+        print("View-only grant, disabled toggle while active, handoff and stop OK")
         print("Legacy removal, first-use setup, discovery, approvals, SSH endpoint, all copy modes and stop OK")
 
 

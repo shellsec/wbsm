@@ -1,4 +1,5 @@
 """Private, opt-in Cua Driver. No system installer, service, or global MCP edits."""
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -17,8 +18,18 @@ from browser_runtime import _download, _regular, _runtime_lock
 from program_update import UPDATE_MIRRORS
 from windows_launch import child_start
 
-VERSION = "0.85.0"
+VERSION = "0.86.0"
+PREVIOUS_VERSION = "0.85.0"
+CALL_TIMEOUT = 45
 BUILDS = {
+    "x86_64": (32786504, "26f2ff7ec32917113cbc72bdd3f85c5a62890df053a17a8e760c2bdd371a87f1",
+               "929b51c995f11e658d53dfe84a8b2ab1122f9ce7f037bd6661c270fd1e25dc6b",
+               "3fb54602b97cfe9bafb22147f49ee86abfe5a7275975ed012a4c69887c6a5ccd"),
+    "arm64": (30637134, "ae6d545bf740b063fbf45de4b4a6dc3cf1e620cfcb41f0c3b3990114e3d81c4a",
+              "64ac984bf1b3742ab18aaf5007c3c20185e5b0dc0c6c333f553120bb29e974c2",
+              "92f82666546dc0b5867c8e1587cee58d5df12fb8a444411abb45b60c616ff0cf"),
+}
+PREVIOUS_BUILDS = {
     "x86_64": (33117139, "1e351a02c6166c6199ecbf11faf32b44e99482b0cd6d9c1e9f76d5edd39a13bc",
                "e84fedbda19b9a1db4fbbecf1efcefe5196d60ead2578bfcdd9bdb78881fcade",
                "a5bc9f1dc98afa53209e98fcd2f84ad2b866ff1905c4b902e0df41bda71410e5"),
@@ -131,10 +142,29 @@ def _owned(path):
                     for p in path.iterdir()))
 
 
+def installed_version(root):
+    """Use the marker only to select a pin set. Always hash both binaries before use."""
+    marker = root / "verified"
+    try:
+        if _regular(marker, stat.S_ISREG) and marker.stat().st_size < 32:
+            version = marker.read_text("ascii")
+            if version in (VERSION, PREVIOUS_VERSION):
+                return version
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def expected_version(exe):
+    # An installation being probed has no marker until both real handshakes pass.
+    return installed_version(Path(exe).parent.parent) or VERSION
+
+
 def _validate(path):
     if not _owned(path):
         raise ValueError("非 WBSM 安装目录或有额外文件 / Unmanaged files")
-    for name, digest in zip(FILES, BUILDS[architecture()][2:]):
+    pins = PREVIOUS_BUILDS if installed_version(path.parent) == PREVIOUS_VERSION else BUILDS
+    for name, digest in zip(FILES, pins[architecture()][2:]):
         if hashlib.sha256((path / name).read_bytes()).hexdigest() != digest:
             raise ValueError(f"{name} 校验失败，请重新安装 / Invalid SHA-256. Reinstall.")
 
@@ -143,7 +173,7 @@ def installed(root):
     try:
         return (supported() and _regular(root, stat.S_ISDIR) and _owned(root / "managed")
                 and all(_regular(root / "managed" / n, stat.S_ISREG) for n in FILES)
-                and (root / "verified").read_text("ascii") == VERSION)
+                and installed_version(root) is not None)
     except (OSError, ValueError):
         return False
 
@@ -184,15 +214,10 @@ def driver_rpc(driver, message):
             return reply
 
 
-def initialize_app_driver(driver, *, catalog=False, timeout=10, stop=None):
-    """Bound the live MCP handshake even when a driver starts but never replies."""
-    code = driver.poll()
-    if type(code) is int:
-        if code:
-            raise DriverStartupError(code)
-        raise ValueError("Cua Driver exited before the MCP handshake")
+@contextmanager
+def rpc_deadline(driver, timeout, stop, phase):
+    """Interrupt a blocked pipe by terminating only the private worker for this request."""
     expired = threading.Event()
-
     done = threading.Event()
 
     def expire():
@@ -211,10 +236,31 @@ def initialize_app_driver(driver, *, catalog=False, timeout=10, stop=None):
     timer = threading.Thread(target=expire, daemon=True)
     timer.start()
     try:
+        yield
+    finally:
+        done.set()
+        timer.join()
+        if expired.is_set():
+            raise TimeoutError(f"Cua MCP · {phase} timed out ({timeout}s)")
+
+
+def initialize_app_driver(driver, *, catalog=False, timeout=10, stop=None, version=None):
+    """Bound the live MCP handshake even when a driver starts but never replies."""
+    code = driver.poll()
+    if type(code) is int:
+        if code:
+            raise DriverStartupError(code)
+        raise ValueError("Cua Driver exited before the MCP handshake")
+    with rpc_deadline(driver, timeout, stop, "握手超时 / Handshake"):
+        return _handshake(driver, catalog, version or VERSION)
+
+
+def _handshake(driver, catalog, version):
+    try:
         hello = driver_rpc(driver, dict(jsonrpc="2.0", id=1, method="initialize",
             params=dict(protocolVersion="2025-06-18", capabilities={}, clientInfo=dict(name="WBSM", version="1"))))
         info = hello.get("result", {}).get("serverInfo", {})
-        if info.get("name") != "cua-driver" or info.get("version") != VERSION:
+        if info.get("name") != "cua-driver" or info.get("version") != version:
             raise ValueError("Cua Driver identity or version mismatch")
         driver_rpc(driver, dict(jsonrpc="2.0", method="notifications/initialized"))
         if catalog:
@@ -231,11 +277,6 @@ def initialize_app_driver(driver, *, catalog=False, timeout=10, stop=None):
         if status:
             raise DriverStartupError(status) from exc
         raise
-    finally:
-        done.set()
-        timer.join()
-        if expired.is_set():
-            raise TimeoutError(f"Cua MCP 握手超时 / Handshake timed out ({timeout}s)")
 
 
 def check_stdio(exe, pid=None, *, return_schema=False):
@@ -278,7 +319,7 @@ def check_stdio(exe, pid=None, *, return_schema=False):
         tools = {t["name"] for t in messages.get(2, {}).get("tools", [])}
     except (ValueError, AttributeError, KeyError, TypeError) as exc:
         raise RuntimeError(f"Cua MCP · {mode} · 响应无效 / Invalid response") from exc
-    if (not isinstance(info, dict) or info.get("name") != "cua-driver" or info.get("version") != VERSION
+    if (not isinstance(info, dict) or info.get("name") != "cua-driver" or info.get("version") != expected_version(exe)
             or not (tools == {"computer"} if pid else {"computer", "apps"} <= tools)):
         raise RuntimeError(f"Cua MCP · {mode} · 验收失败 / Verification failed")
     if return_schema and pid:
@@ -301,7 +342,7 @@ def install(root, report, offline=None):
         dest = executable(root).parent
         if os.path.lexists(dest) and not _owned(dest):
             raise ValueError("非托管目录，保留原文件 / Unmanaged directory")
-        if not offline and installed(root):
+        if not offline and installed(root) and installed_version(root) != PREVIOUS_VERSION:
             try:
                 report("verify", VERSION)
                 return verify(dest)

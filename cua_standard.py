@@ -155,8 +155,9 @@ def standard_target(pid):
     if not handle:
         return False
     try:
-        with process_token(handle) as token:
-            return standard(token)
+        with process_token(handle) as token, process_token(kernel.GetCurrentProcess()) as own:
+            validate_worker(own, token)
+            return True
     except OSError:
         return False
     finally:
@@ -260,6 +261,6 @@ def check_limited_driver(exe, mode="linked"):
     """Query the catalog with the actual restricted worker, before opening the pipe."""
     def probe(retry):
         with limited_driver(exe, os.getpid(), mode, inherit_desktop=retry) as driver:
-            return runtime.initialize_app_driver(driver, catalog=True)
+            return runtime.initialize_app_driver(driver, catalog=True, version=runtime.expected_version(exe))
 
     return runtime.start_with_retry(probe)

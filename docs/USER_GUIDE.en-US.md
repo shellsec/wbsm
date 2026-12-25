@@ -421,6 +421,15 @@ Check `status.actions` first. Use only operations requested by the user.
 
 For keys, folders and logs, pass the returned `nextOffset` as `{"offset":32}` to read the next page. Pass `--no-wait` to get an immediate operation ID. If disconnected, look up the receipt before retrying. Repeating the same ID and parameters returns its receipt. New operations prune receipts completed more than 90 days ago, with 50 recent entries in the UI and `history`. The last 64 detailed results live only in the current process. Verify the actual state if a receipt says `interrupted`.
 
+### Inspect or control one app with Cua
+
+1. Open a standard-user app on the unlocked target desktop. For inspection, select **Remote Access → More → View only**, then **Allow viewing & copy Codex command**. For clicks or typing, use the default **Allow & copy Codex command**.
+2. Run the copied command on the controller or check the enrolled alias with `python remote_cli.py office --manage desktop.info`. Use `--desktop` only when `remote=waiting`. For `connected`, use the existing client.
+3. With `permission=discover`, search by name with `find_app` and bind one app with `request_app`. Ask for `view` to inspect it. Request `interact` only for authorized changes when `controlAllowed=true`. Respect the returned permission. Only `computer` remains after binding.
+4. Start with `computer({})`. After a timeout, dialog or reconnect, inspect the window again and verify the result before continuing. Never replay clicks or typing automatically. For `permission-denied`, run WBSM and the target app as the same standard user. For `keys-changed`, review the SSH keys and start a new share.
+
+Use `python remote_cli.py office --manage desktop.stop` to end the grant. The app and SSH remain running. Stop sharing before updating the driver with `desktop.install` and checking it with `desktop.verify`.
+
 ### HTTP and MCP access
 
 Send both `X-API-Key` (custom primary key) and `X-WBSM-Management-Key` over loopback or a trusted HTTPS endpoint. SSH forwarding to loopback requires a separately allowed destination. Anonymous access, the public default API key and independent role keys cannot manage this channel.

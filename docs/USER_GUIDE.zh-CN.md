@@ -467,6 +467,15 @@ python .\remote_cli.py office --manage history
 
 公钥、目录、日志列表返回 `nextOffset` 时，用 `{"offset":32}` 这样的参数读取后续内容。可加 `--no-wait` 先返回操作编号。网络中断时查询原编号，避免重复变更。同一编号与相同参数会复用回执。接受新操作时清理已结束 90 天以上的记录，界面和 `history` 读取最近 50 项，详细结果仅在当前进程中保留最近 64 项。重启后若显示 `interrupted`，先检查实际状态。
 
+### 用 Cua 远程查看或操作一个应用
+
+1. 在已解锁的目标桌面上打开普通权限的应用。只做巡检时，勾选「远程运维 → 更多设置 → 仅查看」，然后点「允许本次查看并复制 Codex 命令」。要点击和输入时，用默认的「允许本次控制并复制 Codex 命令」。
+2. 在开发机运行复制的命令，或在已登记的别名下调用 `python remote_cli.py office --manage desktop.info`。只有 `remote=waiting` 时才能用 `--desktop` 接入。看到 `connected` 时继续使用已有客户端。
+3. `permission=discover` 时用 `find_app` 按名称查找并用 `request_app` 绑定一个应用。查看用 `view`。确需操作且 `controlAllowed=true` 时才申请 `interact`。以批准结果为准，绑定后仅剩 `computer` 工具。
+4. 先发 `computer({})` 获取当前窗口。操作超时、弹窗或客户端重连后，用同一命令重新观察并确认结果。切勿自动重放点击或输入。若返回 `permission-denied`，请用同一用户以普通权限打开 WBSM 和目标应用。若返回 `keys-changed`，请核对公钥后重新授权。
+
+结束时可用 `python remote_cli.py office --manage desktop.stop` 撤销本次共享。此命令不会关闭目标应用或 SSH。更新驱动前先停止共享，再用 `desktop.install` 和 `desktop.verify`。
+
 ### 接入 API 和 MCP
 
 已启用自定义主 API Key 时，使用本机回环地址或受信任的 HTTPS 入口，同时发送 `X-API-Key` 和 `X-WBSM-Management-Key`。通过 SSH 转发到目标机回环地址时，先单独授权转发目标。API 无鉴权、公开默认密钥和其他角色的独立 Key 均不能使用管理接口。

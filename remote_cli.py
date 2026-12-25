@@ -252,7 +252,23 @@ def _desktop(args, profile):
     info = _manage(args, profile)
     result = info.get("result", {})
     if result.get("remote") != "waiting" or not result.get("pipe"):
-        raise PermissionError(info.get("error", "No waiting, locally authorized WBSM desktop session."))
+        if info.get("error"):
+            raise PermissionError(info["error"])
+        if result.get("remote") == "connected":
+            raise PermissionError("Desktop already in use. Reuse the connected client.")
+        if result.get("remote") == "keys-changed":
+            raise PermissionError("SSH keys changed. Review the authorized keys and start a new share.")
+        if result.get("remote") == "permission-denied":
+            raise PermissionError("Desktop access denied. Run WBSM and the target app as the same standard user on the unlocked desktop.")
+        if result.get("remote") == "startup-failed":
+            raise PermissionError("Cua startup failed (0xC0000142). Check the unlocked desktop and standard-user permissions.")
+        if result.get("status") == "unsupported":
+            raise PermissionError("This Windows version or architecture does not support Cua.")
+        if result.get("interactiveDesktop") is False:
+            raise PermissionError("No unlocked interactive desktop. SSH/SFTP remain independent.")
+        if result.get("installed") is False:
+            raise PermissionError("Cua not installed. Use desktop.install, then authorize a desktop share in WBSM.")
+        raise PermissionError("No waiting desktop share. Enable a desktop share in WBSM. A management key alone does not grant control.")
     client = [_tool("ssh"), "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
               "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3",
               "-o", "ClearAllForwardings=yes", "-o", "ForwardAgent=no", "-o", "ForwardX11=no",

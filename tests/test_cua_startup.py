@@ -152,7 +152,8 @@ class StartupTests(unittest.TestCase):
         with patch.object(cs, "account_sid", return_value="sid"), \
                 patch.object(rt, "_validate"), patch.object(cs, "interact_reason", return_value=""), \
                 patch.object(cs.standard, "limited_driver", side_effect=driver), \
-                patch.object(rt, "initialize_app_driver", side_effect=[rt.DriverStartupError(DLL_FAILED), None]), \
+                patch.object(rt, "initialize_app_driver", side_effect=[rt.DriverStartupError(DLL_FAILED),
+                    {"name": "computer", "inputSchema": {"properties": {}}}]), \
                 patch.object(rt, "driver_rpc") as commands, patch.object(rt.time, "sleep"), ExitStack() as stack:
             share = cs.Share("demo", lambda _: True)
             share.stack, share.worker_mode, share.can_control = stack, "restricted", True

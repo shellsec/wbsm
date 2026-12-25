@@ -201,7 +201,9 @@ With a session-capable runtime, **Copy AI Connection** includes the built-in WBS
 
 **Multiple network adapters.** Copy SSH, the Codex command and the remote MCP configuration use the selected address and port. That endpoint also comes first in the SSH and SFTP commands in the AI handoff. If you change it while waiting, copy the command again. Selecting Tailscale limits these commands to Tailscale endpoints.
 
-**Session scope**. The SSH account may bind one standard-user application that was open at activation, inspect its windows and interact without another prompt. All keys for that account share this permission. Close sensitive windows first. Cua uses SSH and a local pipe without another listening port.
+**For screenshots only**, select **More → View only** and click **Allow viewing & copy Codex command**. Leave it unchecked for the usual control workflow. Stop sharing and start a new grant to change modes. The setting covers the remote desktop share only. SSH, SFTP and standalone Local MCP have separate permissions.
+
+**Session scope**. All keys for the same SSH account share the grant. The AI can bind one standard-user application open at activation. Other windows of that process may be visible, so close sensitive windows first. WBSM checks the Windows user, desktop session and application privileges. Adding or revoking a key through WBSM ends existing desktop grants for that account in updated WBSM instances. Manage existing SSH logins separately. Cua uses SSH and a local pipe without another listening port.
 
 **One active client at a time**. Waiting, connected and reconnecting sessions have no fixed time limit. If the client exits or the network drops, rerun the original command to reconnect to the same app with the same permissions. Observe the window again before retrying an action. **Stop control**, closing Remote Access, locking or disconnecting the Windows desktop, and exiting the bound app revoke the grant. New, restarted or elevated processes cannot inherit it. The separate per-request approval mode ends on client disconnect.
 
@@ -209,7 +211,9 @@ With a session-capable runtime, **Copy AI Connection** includes the built-in WBS
 
 **If you see `0xC0000142`**, Windows failed to initialize a DLL when starting Cua. WBSM retries once before any desktop action. It never replays clicks or typing. If the problem persists, unlock the target desktop, open WBSM and the target app as the same standard user, and click **Allow & copy Codex command** again. SSH/SFTP does not need a restart.
 
-**First use** requires a verified SSH host key and noninteractive key login. WBSM prepares and verifies the [Cua Driver 0.85.0 prerelease](https://github.com/trycua/cua/releases/tag/cua-driver-rs-v0.85.0) on demand. Preflight requires Windows 10 / Server 2016 or later on x64 or ARM64. No new listening port, task API/MCP, SSH forwarding or controller-side Cua installation is needed. Use Playwright for unattended web checks.
+**First use** requires a verified SSH host key and noninteractive key login. WBSM prepares and verifies the [Cua Driver 0.86.0 prerelease](https://github.com/trycua/cua/releases/tag/cua-driver-rs-v0.86.0) on demand. Verified 0.85.0 installations still work offline. To update, stop sharing and use **More → Update Cua** or supply the official 0.86.0 ZIP for your architecture. If verification fails, WBSM attempts to restore the previous installation. Preflight requires Windows 10 / Server 2016 or later on x64 or ARM64. No new listening port, task API/MCP, SSH forwarding or controller-side Cua installation is needed. Use Playwright for unattended web checks.
+
+**If an action stalls**, the 45-second timeout applies to one `computer` call. The grant has no fixed time limit. After a timeout or driver exit, use `computer({})` to inspect the same app and verify the outcome. WBSM never replays clicks or typing. After binding, only `computer` remains and the view-only schema excludes input. Check `permission` and `controlAllowed` in `desktop.info` or a fresh AI connection handoff.
 
 Other clients can use **More → Copy SSH MCP** or `desktopEnvironment.mcpConfig` from **Copy AI Connection**. The AI searches by name with `find_app`, binds a unique match with `request_app`, then inspects it with `computer({})`. Use one client only. Open conversations do not load new tools automatically.
 

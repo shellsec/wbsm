@@ -134,8 +134,11 @@ class Operations:
                     actions.update(names)
         if not ctypes.windll.shell32.IsUserAnAdmin():
             actions.difference_update(REQUIRES_ADMIN)
+        session = self.share()
         if not cua_runtime.supported():
             actions.difference_update({"desktop.install", "desktop.verify"})
+        elif session and session.state != "ended":
+            actions.discard("desktop.install")
         if not program_update.installed_executable():
             actions.discard("program.update")
         return actions
@@ -143,7 +146,7 @@ class Operations:
     def status(self):
         info = self.check_identity()
         settings = self.core.read_api_server_launch_settings()
-        session = self.share()
+        desktop = cua_session.session_inventory(self.account, self.share())
         return {"version": __version__, "host": info["host"], "account": self.account,
                 "administrator": bool(ctypes.windll.shell32.IsUserAnAdmin()),
                 "maintenance": self.maintenance(), "approvalRequired": approvals_required(self.root),
@@ -154,8 +157,9 @@ class Operations:
                                        for d in self.policy.get("directories", [])],
                 "api": {"port": settings["port"], "customAuthentication": custom_api(settings)},
                 "browser": ra._browser_handoff(self.account)["status"],
-                "desktop": {"installed": cua_runtime.installed(cua_runtime.home()),
-                            "state": session.state if session and not session.stop.is_set() else "not-shared"}}
+                "desktop": {"installed": desktop["installed"], "version": desktop["version"],
+                            "controlAllowed": desktop["controlAllowed"], "permission": desktop.get("permission"),
+                            "state": desktop["remote"] if desktop["remote"] in ("waiting","connected") else "not-shared"}}
 
     def validate(self, action, args):
         if action not in self.available():
@@ -332,18 +336,19 @@ class Operations:
 
     def _desktop(self, action, report):
         root, session = cua_runtime.home(), self.share()
+        if session and session.account.casefold() != self.account.casefold():
+            session = None
         if action == "desktop.install":
+            if session and session.state != "ended":
+                raise RuntimeError("Stop the Cua share before updating the driver.")
             cua_runtime.install(root, report)
         elif action == "desktop.verify":
             cua_runtime.verify(cua_runtime.executable(root).parent)
         elif action == "desktop.stop" and session:
             session.close()
         desktop = cua_session.session_inventory(self.account, session)
-        if session and not session.stop.is_set() and session.account.casefold() == self.account.casefold() and session.valid():
-            desktop["remote"] = session.state
-            desktop["canReconnect"] = session.preapproved is True
-            if session.state == "waiting":
-                desktop["pipe"] = session.name
+        if desktop["remote"] == "waiting" and session.state == "waiting" and not session.stop.is_set():
+            desktop["pipe"] = session.name
         return desktop
 
     def run(self, action, args, report):

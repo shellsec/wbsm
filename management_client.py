@@ -78,6 +78,10 @@ try {
 """
 
 
+DESKTOP_BRIDGE = "notifications/wbsm/desktop-bridge-v2"
+LIST_CHANGED = '{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}'
+
+
 def desktop_args(name):
     if not re.fullmatch("wbsm-cua-[0-9a-f]{32}", name):
         raise ValueError("Invalid pipe")
@@ -92,15 +96,23 @@ try {
     $dst=[IO.StreamWriter]::new([Console]::OpenStandardOutput(),$utf)
     $read=[IO.StreamReader]::new($p,$utf)
     $write=[IO.StreamWriter]::new($p,$utf)
+    $write.WriteLine('{"jsonrpc":"2.0","method":"BRIDGE_METHOD"}')
+    $write.Flush()
+    if ($read.ReadLine() -ne '') { exit 1 }
     $input | ForEach-Object {
         $write.WriteLine([string]$_)
         $write.Flush()
         $reply=$read.ReadLine()
+        if ($reply -ceq 'TOOLS_CHANGED') {
+            $dst.WriteLine($reply)
+            $dst.Flush()
+            $reply=$read.ReadLine()
+        }
         if ($null -eq $reply) { exit 1 }
         if ($reply) { $dst.WriteLine($reply); $dst.Flush() }
     }
 } finally { $p.Dispose() }
-""".replace("PIPE_NAME", name)
+""".replace("PIPE_NAME", name).replace("BRIDGE_METHOD", DESKTOP_BRIDGE).replace("TOOLS_CHANGED", LIST_CHANGED)
     return ["powershell.exe", "-NoProfile", "-NonInteractive", "-InputFormat", "Text", "-EncodedCommand",
             base64.b64encode(script.encode("utf-16le")).decode("ascii")]
 
