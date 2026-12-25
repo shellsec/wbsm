@@ -34,6 +34,11 @@ def attach(dialog, connection, service, authorized, copy, handoff, display, endp
     def endpoint():
         return choices.get(picker.get())
 
+    def startup_notice():
+        status.set(tr("启动失败 · 0xC0000142", "Start failed · 0xC0000142"))
+        hint.set(tr("Windows DLL 初始化失败。请解锁当前桌面，用同一用户以普通权限打开 WBSM 和目标应用后重试。SSH/SFTP 不受影响。",
+                    "Windows DLL initialization failed. Unlock the desktop and retry with WBSM and the app running as the same standard user. SSH/SFTP are unaffected."))
+
     def sync_remote_buttons():
         waiting = (share and share.state == "waiting" and not share.stop.is_set()
                    and endpoint()
@@ -100,6 +105,9 @@ def attach(dialog, connection, service, authorized, copy, handoff, display, endp
             hint.set(tr("请先解锁目标机桌面，再点刷新。", "Unlock the target desktop and refresh."))
         elif not online:
             hint.set(tr("请检查 SSH 地址和端口。", "Check the SSH address and port."))
+        elif (ready and share and share.account == connection.get("account")
+              and share.startup_status == rt.DLL_INIT_FAILED):
+            startup_notice()
         else:
             hint.set(tr("先打开应用。通过 SSH 控制一个普通应用，不限时，可重连。用完点「停止控制」。",
                         "Open the app first. Control one app over SSH and reconnect without a time limit. Click Stop control when finished."))
@@ -134,6 +142,8 @@ def attach(dialog, connection, service, authorized, copy, handoff, display, endp
                 else:
                     rt.install(root, lambda phase, detail: reports.put(("progress",f"{phase} · {detail}")),archive)
                 reports.put(("done", None))
+            except rt.DriverStartupError as exc:
+                reports.put(("startup" if exc.status == rt.DLL_INIT_FAILED else "error", str(exc)))
             except Exception as exc:
                 reports.put(("error",str(exc)))
 
@@ -149,6 +159,8 @@ def attach(dialog, connection, service, authorized, copy, handoff, display, endp
                 if kind == "config":
                     copy(value)
                     status.set("已复制本机配置 / Copied local MCP")
+                elif kind == "startup":
+                    startup_notice()
                 elif kind == "error":
                     messagebox.showerror(title,value,parent=dialog)
                 elif action == "share":
@@ -222,6 +234,8 @@ def attach(dialog, connection, service, authorized, copy, handoff, display, endp
         if phase == "ended":
             update()
             display()
+            if current.startup_status == rt.DLL_INIT_FAILED:
+                return
             status.set(tr("桌面操作已结束", "Session ended"))
             if current.error:
                 messagebox.showerror(title,current.error,parent=dialog)

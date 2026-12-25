@@ -338,7 +338,7 @@ class Operations:
             cua_runtime.verify(cua_runtime.executable(root).parent)
         elif action == "desktop.stop" and session:
             session.close()
-        desktop = cua_session.inventory(self.account)
+        desktop = cua_session.session_inventory(self.account, session)
         if session and not session.stop.is_set() and session.account.casefold() == self.account.casefold() and session.valid():
             desktop["remote"] = session.state
             desktop["canReconnect"] = session.preapproved is True

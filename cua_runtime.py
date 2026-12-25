@@ -15,6 +15,7 @@ import zipfile
 
 from browser_runtime import _download, _regular, _runtime_lock
 from program_update import UPDATE_MIRRORS
+from windows_launch import child_start
 
 VERSION = "0.85.0"
 BUILDS = {
@@ -27,6 +28,73 @@ BUILDS = {
 }
 FILES = ("cua-driver.exe", "cua-driver-uia.exe", "LICENSE", "THIRD_PARTY_NOTICES.md")
 ENV = {"DO_NOT_TRACK": "1"}
+DLL_INIT_FAILED = 0xC0000142
+
+
+class DriverStartupError(OSError):
+    """Preserve the NTSTATUS instead of reporting a subsequent broken stdio pipe."""
+    def __init__(self, status):
+        self.status = status & 0xFFFFFFFF
+        meaning = {
+            DLL_INIT_FAILED: "Windows DLL 初始化失败，请确认已解锁当前桌面 / DLL initialization failed. Check the active desktop.",
+            0xC0000135: "缺少依赖的 DLL / Required DLL missing.",
+            0xC000007B: "程序或依赖与系统不兼容 / Invalid executable or DLL format.",
+            0xC0000022: "Windows 拒绝访问 / Windows denied access.",
+        }.get(self.status, "驱动启动失败 / Driver startup failed.")
+        super().__init__(f"Cua 0x{self.status:08X} · {meaning}")
+
+
+def exit_status(driver, timeout=.35):
+    # Pipes can reach EOF slightly before Windows signals the process handle.
+    until = time.monotonic() + timeout
+    code = driver.poll()
+    while code is None and time.monotonic() < until:
+        time.sleep(.01)
+        code = driver.poll()
+    return code if type(code) is int else None
+
+
+def start_with_retry(start, *, stop=None):
+    """Only retry a native loader failure, before an application can receive actions."""
+    try:
+        return start(False)
+    except DriverStartupError as exc:
+        if exc.status != DLL_INIT_FAILED:
+            raise
+        if stop is None:
+            time.sleep(.25)
+        elif stop.wait(.25):
+            raise
+    return start(True)
+
+
+def driver_environment():
+    env = dict(os.environ, **ENV)
+    frozen = getattr(sys, "_MEIPASS", None)
+    if frozen:
+        base = os.path.normcase(os.path.abspath(frozen))
+        def bundled(entry):
+            path = os.path.normcase(os.path.normpath(entry.strip('"')))
+            return path == base or path.startswith(base + os.sep)
+        if "PATH" in env:
+            env["PATH"] = os.pathsep.join(p for p in env["PATH"].split(os.pathsep) if not bundled(p))
+        for name in ("TCL_LIBRARY", "TK_LIBRARY"):
+            if name in env and bundled(env[name]):
+                env.pop(name)
+    return env
+
+
+def _spawn(exe, pid):
+    command = [str(exe), "mcp", *(["--pid", str(pid)] if pid else [])]
+    env = driver_environment()
+    with child_start(quiet=True):
+        driver = subprocess.Popen(command, cwd=exe.parent, env=env, stdin=subprocess.PIPE,
+                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                  creationflags=subprocess.CREATE_NO_WINDOW)
+    # A buffered stdin can re-flush an already broken pipe on context exit,
+    # masking the original startup exception. Keep the large stdout reads buffered.
+    driver.stdin = driver.stdin.detach()
+    return driver
 
 
 def architecture():
@@ -98,7 +166,10 @@ def _retry_busy(operation, *args, **kwargs):
 
 
 def driver_rpc(driver, message):
-    driver.stdin.write((json.dumps(message, allow_nan=False) + "\n").encode())
+    data = (json.dumps(message, allow_nan=False) + "\n").encode()
+    written = driver.stdin.write(data)
+    if type(written) is int and written != len(data):
+        raise BrokenPipeError("Incomplete Cua request")
     driver.stdin.flush()
     if "id" not in message:
         return
@@ -113,15 +184,31 @@ def driver_rpc(driver, message):
             return reply
 
 
-def initialize_app_driver(driver, *, catalog=False, timeout=10):
+def initialize_app_driver(driver, *, catalog=False, timeout=10, stop=None):
     """Bound the live MCP handshake even when a driver starts but never replies."""
+    code = driver.poll()
+    if type(code) is int:
+        if code:
+            raise DriverStartupError(code)
+        raise ValueError("Cua Driver exited before the MCP handshake")
     expired = threading.Event()
 
-    def expire():
-        expired.set()
-        driver.terminate()
+    done = threading.Event()
 
-    timer = threading.Timer(timeout, expire)
+    def expire():
+        deadline = time.monotonic() + timeout
+        while not done.is_set():
+            if stop is not None and stop.is_set():
+                driver.terminate()
+                return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                expired.set()
+                driver.terminate()
+                return
+            done.wait(min(.1, remaining) if stop is not None else remaining)
+
+    timer = threading.Thread(target=expire, daemon=True)
     timer.start()
     try:
         hello = driver_rpc(driver, dict(jsonrpc="2.0", id=1, method="initialize",
@@ -139,8 +226,13 @@ def initialize_app_driver(driver, *, catalog=False, timeout=10):
             return tools[0]
     except (AttributeError, TypeError) as exc:
         raise ValueError("Invalid Cua handshake") from exc
+    except (ValueError, OSError) as exc:
+        status = exit_status(driver)
+        if status:
+            raise DriverStartupError(status) from exc
+        raise
     finally:
-        timer.cancel()
+        done.set()
         timer.join()
         if expired.is_set():
             raise TimeoutError(f"Cua MCP 握手超时 / Handshake timed out ({timeout}s)")
@@ -154,23 +246,41 @@ def check_stdio(exe, pid=None, *, return_schema=False):
                    clientInfo={"name": "WBSM", "version": "1"}))
     requests += rpc("notifications/initialized") + rpc("tools/list", id=2)
     mode = "单应用 / App" if pid else "本机 / Local"
+    def run_probe(_retry):
+        with _retry_busy(_spawn, exe, pid) as process:
+            try:
+                output, _ = process.communicate(input=requests.encode(), timeout=15)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=3)
+                raise
+            except OSError as exc:
+                code = exit_status(process)
+                if code:
+                    raise DriverStartupError(code) from exc
+                if code is None:
+                    process.kill()
+                raise
+            if process.returncode:
+                raise DriverStartupError(process.returncode)
+            return output
     try:
-        result = _retry_busy(subprocess.run, [str(exe), "mcp", *(["--pid", str(pid)] if pid else [])],
-                             cwd=exe.parent, input=requests.encode(), capture_output=True, timeout=15,
-                             env=dict(os.environ, **ENV), creationflags=subprocess.CREATE_NO_WINDOW)
+        output = start_with_retry(run_probe)
+    except DriverStartupError:
+        raise
     except subprocess.TimeoutExpired as exc:
         raise RuntimeError(f"Cua MCP · {mode} · 验收超时 / Timed out (15s)") from exc
     except OSError as exc:
         raise RuntimeError(f"Cua MCP · {mode} · 启动失败 / Launch failed: {exc}") from exc
     try:
-        messages = {r.get("id"): r.get("result", {}) for r in map(json.loads, result.stdout.splitlines())}
+        messages = {r.get("id"): r.get("result", {}) for r in map(json.loads, output.splitlines())}
         info = messages.get(1, {}).get("serverInfo", {})
         tools = {t["name"] for t in messages.get(2, {}).get("tools", [])}
     except (ValueError, AttributeError, KeyError, TypeError) as exc:
-        raise RuntimeError(f"Cua MCP · {mode} · 响应无效 / Invalid response ({result.returncode})") from exc
-    if (result.returncode or not isinstance(info, dict) or info.get("name") != "cua-driver" or info.get("version") != VERSION
+        raise RuntimeError(f"Cua MCP · {mode} · 响应无效 / Invalid response") from exc
+    if (not isinstance(info, dict) or info.get("name") != "cua-driver" or info.get("version") != VERSION
             or not (tools == {"computer"} if pid else {"computer", "apps"} <= tools)):
-        raise RuntimeError(f"Cua MCP · {mode} · 验收失败 / Verification failed (exit {result.returncode})")
+        raise RuntimeError(f"Cua MCP · {mode} · 验收失败 / Verification failed")
     if return_schema and pid:
         return messages[2]["tools"][0]
     return sorted(tools)
@@ -195,6 +305,9 @@ def install(root, report, offline=None):
             try:
                 report("verify", VERSION)
                 return verify(dest)
+            except DriverStartupError:
+                # Re-downloading an identical, hash-verified binary cannot repair the desktop.
+                raise
             except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
                 pass
         # Python 3.10 TemporaryDirectory can recurse into a locked EXE as if

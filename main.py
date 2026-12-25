@@ -30,6 +30,7 @@ import urllib.parse
 from html.parser import HTMLParser
 
 from version import __version__
+from windows_launch import child_start
 import ops_store
 import program_update
 from task_features import FEATURE_FIELDS, migrate_items, parse_codes, link_ids, validate_links, environment_vars, merge_task_items
@@ -2298,30 +2299,10 @@ def is_process_name_str(path: str) -> bool:
     return not os.path.isfile(p)
 
 
-_child_launch_lock = threading.Lock()
-
-
 def launch_child_process(*args, **kwargs) -> subprocess.Popen:
     """Keep external processes from inheriting the frozen app's DLL directory."""
-    if sys.platform != "win32" or not getattr(sys, "_MEIPASS", None):
+    with child_start():
         return subprocess.Popen(*args, **kwargs)
-
-    import ctypes
-
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    set_directory = kernel32.SetDllDirectoryW
-    set_directory.argtypes = [ctypes.c_wchar_p]
-    with _child_launch_lock:
-        previous = ctypes.create_unicode_buffer(32768)
-        length = kernel32.GetDllDirectoryW(len(previous), previous)
-        if not length:
-            return subprocess.Popen(*args, **kwargs)
-        if not set_directory(None):
-            raise ctypes.WinError(ctypes.get_last_error())
-        try:
-            return subprocess.Popen(*args, **kwargs)
-        finally:
-            set_directory(previous.value)
 
 
 def flush_windows_dns_cache():

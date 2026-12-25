@@ -7,7 +7,6 @@ import json
 import os
 import re
 import secrets
-import subprocess
 import threading
 import time
 
@@ -117,6 +116,15 @@ def inventory(account):
     return result
 
 
+def session_inventory(account, share):
+    """Report only the native code, never the command, pipe or exception details."""
+    data = inventory(account)
+    if (share and share.state == "ended" and share.account == account and data.get("installed")
+            and share.startup_status == runtime.DLL_INIT_FAILED):
+        data.update(remote="startup-failed", startupError=f"0x{share.startup_status:08X}", controlAllowed=False)
+    return data
+
+
 def windows(query=""):
     if psutil is None:
         raise RuntimeError("共享应用需要 psutil / Install psutil for app sharing")
@@ -169,6 +177,9 @@ def codex_command(config, name):
 
 def instructions(desktop):
     state = desktop.get("remote")
+    if state == "startup-failed":
+        return ("本次 Cua 桌面控制启动失败（0xC0000142，Windows DLL 初始化失败）。"
+                "请检查桌面是否已解锁和应用权限，勿重放操作或反复重装。SSH/SFTP 可单独使用。")
     if state == "waiting":
         use = ("桌面共享待连接。仅当用户要求操作桌面时，先验证 endpoint 对应的主机指纹和非交互 SSH 密钥登录。"
                "当前客户端支持临时 stdio 时用 desktopEnvironment.mcpConfig；也可让操作者在控制端终端用 "
@@ -364,6 +375,7 @@ class Share:
         self.state = "starting"
         self.has_connected = False
         self.error = ""
+        self.startup_status = None
         self.driver = self.process = self.request = None
         self.control = False
         self.worker_mode = None
@@ -396,11 +408,15 @@ class Share:
             root = runtime.home()
             self.exe = runtime.executable(root)
             with runtime._runtime_lock(root):
+                if not self.valid():
+                    raise PermissionError("请确认当前桌面已解锁且账号仍获授权 / Active desktop and authorized account required")
                 runtime._validate(self.exe.parent)
                 schema = None
                 try:
                     self.worker_mode, schema = standard.prepare_worker(identity()[1], self.exe)
                     self.can_control = True
+                except runtime.DriverStartupError:
+                    raise
                 except OSError as exc:
                     self.view_reason = str(exc)
                 if self.preapproved and not self.can_control:
@@ -422,13 +438,18 @@ class Share:
                     checked(kernel.DisconnectNamedPipe(handle))
         except Exception as exc:
             if not self.stop.is_set():
-                self.error = str(exc)
+                self._record_error(exc)
         finally:
             self.close()
             if handle:
                 kernel.DisconnectNamedPipe(handle)
                 kernel.CloseHandle(handle)
             self.state = "ended"
+
+    def _record_error(self, exc):
+        if isinstance(exc, runtime.DriverStartupError):
+            self.startup_status = exc.status
+        self.error = str(exc)
 
     def _accept(self, handle):
         self.state = "waiting"
@@ -474,31 +495,38 @@ class Share:
                 self.driver = None
 
     def _connect(self, process, control):
-        runtime._validate(self.exe.parent)
-        if self.preapproved and not in_session(self.apps, process):
-            raise ValueError("应用或权限已变化，请重新启用 / App or permissions changed")
-        if not self.valid() or not process.is_running() or (control and
-                (not self.can_control or not self.worker_mode or interact_reason(process, self.worker_mode))):
-            raise ValueError("App or permissions changed")
-        if self.worker_mode in ("linked", "restricted"):
-            context = standard.limited_driver(self.exe, process.pid, self.worker_mode)
-        else:
-            if control and identity()[1]:
-                raise PermissionError("Elevated interaction is disabled")
-            context = subprocess.Popen([str(self.exe), "mcp", "--pid", str(process.pid)],
-                        cwd=self.exe.parent, env=dict(os.environ, **runtime.ENV),
-                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                        creationflags=subprocess.CREATE_NO_WINDOW)
-        driver = self.stack.enter_context(context)
-        self.driver = driver
-        if self.stop.is_set() or not process.is_running():
-            driver.terminate()
-            raise ValueError("Session closed")
         reconnect = self.process is not None
-        schema = runtime.initialize_app_driver(driver, catalog=reconnect)
-        if reconnect:
-            self.catalog = scoped_tools({"tools": [schema]}, control)
-        self.process, self.control = process, control
+
+        def check_target():
+            if (not self.valid() or not process.is_running()
+                    or (self.preapproved and not in_session(self.apps, process))
+                    or (control and (not self.can_control or not self.worker_mode
+                                     or interact_reason(process, self.worker_mode)))):
+                raise ValueError("应用或权限已变化，请重新启用 / App or permissions changed")
+
+        def connect(retry):
+            runtime._validate(self.exe.parent)
+            check_target()
+            limited = self.worker_mode in ("linked", "restricted")
+            if not limited and control and identity()[1]:
+                raise PermissionError("Elevated interaction is disabled")
+            # Keep a failed attempt out of the relay and close it before retrying.
+            with ExitStack() as pending:
+                if limited:
+                    driver = pending.enter_context(standard.limited_driver(
+                        self.exe, process.pid, self.worker_mode, inherit_desktop=retry))
+                else:
+                    driver = pending.enter_context(runtime._spawn(self.exe, process.pid))
+                    pending.callback(driver.terminate)
+                schema = runtime.initialize_app_driver(driver, catalog=reconnect, stop=self.stop)
+                check_target()
+                if reconnect:
+                    self.catalog = scoped_tools({"tools": [schema]}, control)
+                self.stack.enter_context(pending.pop_all())
+                self.driver = driver
+                self.process, self.control = process, control
+
+        runtime.start_with_retry(connect, stop=self.stop)
 
     def _approve(self, handle, args):
         if self.attempts >= 3:
@@ -620,7 +648,7 @@ class Share:
         except (OSError, ValueError, TypeError, KeyError, StopIteration, psutil.Error) as exc:
             disconnected = getattr(exc, "winerror", None) in (109, 232, 233)
             if not self.stop.is_set() and not disconnected:
-                self.error = str(exc)
+                self._record_error(exc)
         finally:
             if not (disconnected and self.preapproved):
                 self.close()

@@ -144,6 +144,7 @@ def run(archive):
         until(lambda:not button("修改密码").winfo_viewable())
         def restart():
             share.process, share.control, share.state, share.preapproved = None, False, "waiting", True
+            share.startup_status, share.error, share.has_connected = None, "", False
             share.stop.clear()
         share.start.side_effect = restart
         with patch.object(cs, "session_apps", return_value={42:proc}):
@@ -169,6 +170,39 @@ def run(archive):
         assert copies[-1] == direct["desktopEnvironment"]["codexCommand"]
         button("停止控制").invoke()
         until(lambda: share.stop.is_set() and button("允许本次控制").winfo_viewable())
+        count = len(copies)
+
+        def failed_start():
+            share.error = "sensitive diagnostic detail"
+            share.startup_status = rt.DLL_INIT_FAILED
+            end()
+
+        def startup_failed():
+            return any(isinstance(w, ttk.Label) and w.winfo_viewable() and "0xC0000142" in w.cget("text")
+                       for w in widgets(root))
+
+        with patch.object(cs, "session_apps", return_value={42:proc}):
+            share.start.side_effect = failed_start
+            button("允许本次控制").invoke()
+            until(startup_failed)
+            assert button("允许本次控制").instate(["!disabled"])
+            assert not button("停止控制").winfo_viewable()
+            assert len(copies) == count
+            button("复制 AI 接入信息").invoke()
+            until(lambda: len(copies) > count)
+            failure = json.loads(copies[-1])
+            assert failure["desktopEnvironment"]["startupError"] == "0xC0000142"
+            assert not failure["desktopEnvironment"]["controlAllowed"]
+            assert "0xC0000142" in failure["aiInstructions"]
+            assert "sensitive diagnostic" not in copies[-1] and "codexCommand" not in copies[-1]
+            assert failure["sshCommands"] and failure["sftpCommands"]
+            share.start.side_effect = restart
+            button("允许本次控制").invoke()
+            until(lambda: button("停止控制").winfo_viewable() and not startup_failed())
+            assert copies[-1].startswith("codex -c ")
+            button("停止控制").invoke()
+            until(lambda: share.stop.is_set() and button("允许本次控制").winfo_viewable())
+        print("DLL initialization errors are inline, safe in the handoff and retryable")
         print("Legacy removal, first-use setup, discovery, approvals, SSH endpoint, all copy modes and stop OK")
 
 

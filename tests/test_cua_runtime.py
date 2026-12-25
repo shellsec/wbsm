@@ -437,6 +437,7 @@ class DesktopTests(unittest.TestCase):
         cs = self.cs
         from contextlib import nullcontext
         with patch.object(cs, "account_sid", return_value="S-1-5-11"), \
+             patch.object(cs, "desktop_open", return_value=True), \
              patch.object(cs, "identity", return_value=("S-1-5-99", True)), \
              patch.object(rt, "_runtime_lock", return_value=nullcontext()), \
              patch.object(rt, "_validate"), patch.object(cs, "create_pipe") as pipe, \

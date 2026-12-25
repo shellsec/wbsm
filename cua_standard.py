@@ -9,6 +9,7 @@ import threading
 import _winapi
 
 import cua_runtime as runtime
+from windows_launch import child_start
 
 kernel = c.WinDLL("kernel32", use_last_error=True)
 adv = c.WinDLL("advapi32", use_last_error=True)
@@ -131,6 +132,10 @@ def prepare_worker(elevated, exe=None):
             if schema:
                 return mode, schema
             failures.append(f"{mode}: MCP handshake failed")
+        except runtime.DriverStartupError:
+            # A validated worker actually started and failed during initialization.
+            # It already had its bounded retry. Don't switch privileges on that failure.
+            raise
         except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
             failures.append(f"{mode}: {failure_detail(exc)}")
     raise PermissionError("Cua 普通权限验收失败 / Standard worker unavailable (" +
@@ -189,19 +194,21 @@ class Worker:
                 _winapi.TerminateProcess(self.handle, 1)
                 self._terminating = True
             except PermissionError:
-                if self.poll() is None:
+                # The loader can already have closed stdio while the process
+                # handle is not signaled yet. Preserve its actual exit status.
+                if runtime.exit_status(self) is None:
                     raise
 
 
 @contextmanager
-def limited_driver(exe, pid, mode="linked"):
+def limited_driver(exe, pid, mode="linked", *, inherit_desktop=False):
     """Only inherit the three stdio handles. Reject an unexpected child before any MCP I/O."""
     with ExitStack() as parent, ExitStack() as child:
         factory = {"linked": limited_token, "restricted": restricted_token}[mode]
         token = child.enter_context(factory())
         r, w1 = os.pipe()
         read = child.enter_context(os.fdopen(r, "rb"))
-        send = parent.enter_context(os.fdopen(w1, "wb"))
+        send = parent.enter_context(os.fdopen(w1, "wb", buffering=0))
         r, w1 = os.pipe()
         receive = parent.enter_context(os.fdopen(r, "rb"))
         write = child.enter_context(os.fdopen(w1, "wb"))
@@ -214,23 +221,35 @@ def limited_driver(exe, pid, mode="linked"):
         child.callback(kernel.DeleteProcThreadAttributeList, buf)
         check(kernel.UpdateProcThreadAttribute(buf, 0, 0x20002, handles, c.sizeof(handles), None, None))
         startup = Startup(size=c.sizeof(Startup), flags=subprocess.STARTF_USESTDHANDLES,
+                          desktop=None if inherit_desktop else r"WinSta0\Default",
                           stdin=handles[0], stdout=handles[1], stderr=handles[2], attributes=c.addressof(buf))
-        env = dict(os.environ, **runtime.ENV)
+        env = runtime.driver_environment()
         block = c.create_unicode_buffer("".join(f"{key}={env[key]}\0" for key in sorted(env, key=str.upper)))
         command = c.create_unicode_buffer(subprocess.list2cmdline([str(exe), "mcp", "--pid", str(pid)]))
         proc = ProcessInfo()
-        for h in handles:
-            os.set_handle_inheritable(h, True)
         flags = subprocess.CREATE_NO_WINDOW | 0x80000 | 0x400  # extended startup, Unicode
-        check(adv.CreateProcessAsUserW(token, str(exe), command, None, None, True, flags, block,
-                                       str(exe.parent), c.byref(startup), c.byref(proc)))
+        with child_start(quiet=True):
+            try:
+                for h in handles:
+                    os.set_handle_inheritable(h, True)
+                check(adv.CreateProcessAsUserW(token, str(exe), command, None, None, True, flags, block,
+                                               str(exe.parent), c.byref(startup), c.byref(proc)))
+            finally:
+                for h in handles:
+                    os.set_handle_inheritable(h, False)
         kernel.CloseHandle(proc.thread)
         parent.callback(kernel.CloseHandle, proc.process)
         driver = Worker(proc.process, send, receive)
         try:
             child.close()
-            with process_token(proc.process) as actual, process_token(kernel.GetCurrentProcess()) as own:
-                validate_worker(own, actual)
+            try:
+                with process_token(proc.process) as actual, process_token(kernel.GetCurrentProcess()) as own:
+                    validate_worker(own, actual)
+            except OSError as exc:
+                code = runtime.exit_status(driver)
+                if code:
+                    raise runtime.DriverStartupError(code) from exc
+                raise
             yield driver
         finally:
             driver.terminate()
@@ -239,5 +258,8 @@ def limited_driver(exe, pid, mode="linked"):
 
 def check_limited_driver(exe, mode="linked"):
     """Query the catalog with the actual restricted worker, before opening the pipe."""
-    with limited_driver(exe, os.getpid(), mode) as driver:
-        return runtime.initialize_app_driver(driver, catalog=True)
+    def probe(retry):
+        with limited_driver(exe, os.getpid(), mode, inherit_desktop=retry) as driver:
+            return runtime.initialize_app_driver(driver, catalog=True)
+
+    return runtime.start_with_retry(probe)

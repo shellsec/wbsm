@@ -456,7 +456,7 @@ def _connection_handoff(connection, detected_public_ip=None, *, tailscale=None, 
     ports = _connection_ports(connection)
     account = connection["account"]
     browser = _browser_handoff(account)
-    desktop = cua_session.inventory(account)
+    desktop = cua_session.session_inventory(account, app_share)
     desktop["windowsMcpInstalled"] = desktop_mcp.is_ready(_desktop_mcp_root())
     if (desktop["installed"] and app_share and app_share.account == account and service_status == "Running"
             and connection.get("enabled") and not app_share.stop.is_set()
