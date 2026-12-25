@@ -1,6 +1,6 @@
 """One attended application and SSH account, one client at a time. No TCP listener."""
 from contextlib import ExitStack
-from management_client import desktop_args as client_args, DESKTOP_BRIDGE, LIST_CHANGED
+from management_client import desktop_args as client_args, DESKTOP_BRIDGE, DESKTOP_SSH_TIMEOUT, LIST_CHANGED
 import ctypes as c
 from ctypes import wintypes as w
 import json
@@ -203,7 +203,7 @@ def ssh_config(account, host, port, name):
             or type(port) is not int or not 1 <= port <= 65535):
         raise ValueError("Invalid SSH destination")
     args = ["-T", "-o", "StrictHostKeyChecking=yes", "-o", "BatchMode=yes",
-            "-o", "ConnectTimeout=8", "-o", "ClearAllForwardings=yes", "-o", "ForwardAgent=no",
+            "-o", f"ConnectTimeout={DESKTOP_SSH_TIMEOUT}", "-o", "ClearAllForwardings=yes", "-o", "ForwardAgent=no",
             "-o", "ForwardX11=no", "-p", str(port),
             "-l", account, "--", host, *client_args(name)]
     return {"mcpServers": {"wbsm-app": {"command": "ssh", "args": args}}}
@@ -218,7 +218,9 @@ def codex_command(config, name):
     # TOML literal strings also survive legacy Windows PowerShell native quoting.
     items = ",".join(f"'{arg}'" for arg in args)
     server = f"wbsm-app-{name[-8:]}"
-    value = "{command='ssh',args=[" + items + "],startup_timeout_sec=20}"
+    # On reconnect the existing application is revalidated and the desktop
+    # helper is started again before the first MCP initialize reply.
+    value = "{command='ssh',args=[" + items + "],startup_timeout_sec=90}"
     return f'codex -c "mcp_servers.{server}={value}"'
 
 

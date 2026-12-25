@@ -9,6 +9,7 @@ import time
 
 # SHA-256 of LF-normalized, unmodified API scripts from project releases.
 RELEASES = {
+    "2b9a627cbf4b3ff9c514867f526fb12e106d10ed106c2dd146f8ec607bdfd997": "1.3.85",
     "4a06362a65742ad6efdeb11b23d14be6cc2fe3e23fea0e8edd095cabb5c327c8": "1.3.84",
     "559637552caa20986173ac96502b1300471073e947840651dee80815108b6753": "1.3.83",
     "37d2db4c5405d40e5a497d0ecaa0ac87c28fbddd08f059fd32cf0276850b9e69": "1.3.82",

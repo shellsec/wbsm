@@ -211,6 +211,8 @@ With a session-capable runtime, **Copy AI Connection** includes the built-in WBS
 
 **Running WBSM as administrator.** Open the target app normally and keep the desktop unlocked. Click **Allow & copy Codex command** as usual. If the linked UAC token cannot launch a process (`non-primary-token`), WBSM asks the same user's Explorer to start a standard desktop helper (`desktop`). It verifies the user, session, executable, privileges and single-app MCP handshake. The helper starts no tasks and opens no network port.
 
+On slower PCs, WBSM waits up to 30 seconds for the desktop helper to connect at startup or on reconnect. Locking the screen or clicking **Stop** cancels the wait. Once the status shows **Waiting**, use the newly copied command. The 30-second limit applies only to helper startup.
+
 For a verified Cua installation that inherited the private administrator staging permissions, WBSM grants only the signed-in user read access to the installation and version markers and read/execute access to the managed driver directory and its two executables. It does not grant the SSH account additional rights or change business folders. Existing custom permissions are preserved.
 
 **If startup fails**, click **Copy diagnostics**. The report includes versions, stage and launch results without accounts, addresses or connection commands. `0xC0000142` indicates DLL initialization failed. `no-split-token` means the logon has no paired standard token. If the desktop helper is unavailable, try the same unlocked standard-user session for WBSM and the app. Leave UAC enabled. SSH/SFTP can keep running. SSH login alone does not authorize a desktop session.

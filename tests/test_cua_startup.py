@@ -166,8 +166,68 @@ class StartupTests(unittest.TestCase):
         stop = threading.Event()
         stop.set()
         with self.assertRaises(PermissionError), patch.object(helper.kernel, "ConnectNamedPipe") as connect:
-            helper._accept(None, stop)
+            helper._accept(None, stop, 1e12)
         connect.assert_not_called()
+
+    def test_cold_desktop_helper_has_one_deadline_for_both_streams(self):
+        import cua_desktop as helper
+        # On build 18363 even an isolated startup and exit can take over 15 seconds.
+        # The second stream must not buy another full startup window.
+        clock = [0.0]
+        def connect(pipe, _):
+            helper.c.set_last_error(535 if pipe == 1 and clock[0] >= 18 else 536)
+            return False
+        def advance(seconds):
+            clock[0] += seconds
+        with patch.object(helper.time, "monotonic", side_effect=lambda: clock[0]), \
+                patch.object(helper.time, "sleep", side_effect=advance), \
+                patch.object(helper.kernel, "ConnectNamedPipe", side_effect=connect), \
+                patch.object(helper.kernel, "SetNamedPipeHandleState", return_value=True), \
+                patch.object(self.cs, "desktop_open", return_value=True):
+            helper._accept(1, None, helper._STARTUP_TIMEOUT)
+            self.assertGreaterEqual(clock[0], 18)
+            with self.assertRaisesRegex(TimeoutError, "desktop-helper-timeout"):
+                helper._accept(2, None, helper._STARTUP_TIMEOUT)
+            self.assertAlmostEqual(clock[0], 30, delta=.15)
+
+    def test_desktop_helper_stops_waiting_on_lock_or_cancel(self):
+        import cua_desktop as helper
+        for locked in (True, False):
+            stop = threading.Event()
+            def pending(*args):
+                if not locked:
+                    stop.set()
+                helper.c.set_last_error(536)
+                return False
+            with self.subTest(locked=locked), \
+                    patch.object(self.cs, "desktop_open", side_effect=[True, not locked]), \
+                    patch.object(helper.kernel, "ConnectNamedPipe", side_effect=pending) as connect, \
+                    self.assertRaises(PermissionError):
+                helper._accept(None, stop, helper.time.monotonic() + 30)
+            connect.assert_called_once()
+
+    def test_cancel_during_explorer_launch_ends_only_the_pending_launcher(self):
+        import cua_desktop as helper
+        import subprocess
+        stop = threading.Event()
+        launcher = Mock()
+        launcher.__enter__ = Mock(return_value=launcher)
+        launcher.__exit__ = Mock(return_value=False)
+        launcher.poll.return_value = None
+        def cancel(timeout):
+            stop.set()
+            raise subprocess.TimeoutExpired("launcher", timeout)
+        launcher.wait.side_effect = cancel
+        with patch.object(helper, "_shell", return_value=Path("Windows")), \
+                patch.object(helper, "child_start", return_value=ExitStack()), \
+                patch.object(self.cs, "desktop_open", return_value=True), \
+                patch.object(rt, "driver_environment", return_value={}), \
+                patch.object(helper.subprocess, "Popen", return_value=launcher) as start, \
+                self.assertRaisesRegex(PermissionError, "desktop-stopped"):
+            helper._launch("a"*32, stop)
+        start.assert_called_once()
+        launcher.terminate.assert_called_once()
+        launcher.wait.assert_called_once_with(timeout=.1)
 
     def test_no_split_token_and_restricted_loader_failure_use_verified_normal_user(self):
         st = self.st

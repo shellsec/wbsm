@@ -79,6 +79,9 @@ try {
 
 
 DESKTOP_BRIDGE = "notifications/wbsm/desktop-bridge-v2"
+# The OpenSSH banner can be slow on a busy Windows desktop. This applies only
+# to the desktop handoff and lookup, never to task or approval lifetimes.
+DESKTOP_SSH_TIMEOUT = 30
 LIST_CHANGED = '{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}'
 
 

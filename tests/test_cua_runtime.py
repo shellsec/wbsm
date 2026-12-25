@@ -167,6 +167,8 @@ class DesktopTests(unittest.TestCase):
         config = self.cs.ssh_config("wbsm-test", "host.local", 2222, name)
         command = self.cs.codex_command(config, name)
         self.assertTrue(command.startswith('codex -c "mcp_servers.wbsm-app-ffffffff='))
+        self.assertIn("ConnectTimeout=30", command)
+        self.assertIn("startup_timeout_sec=90", command)
         for option in ("StrictHostKeyChecking=yes", "BatchMode=yes", "ClearAllForwardings=yes", "ForwardAgent=no"):
             self.assertIn(option, command)
         self.assertNotIn("mcp add", command)

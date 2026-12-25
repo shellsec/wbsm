@@ -177,6 +177,26 @@ class ProtocolTests(unittest.TestCase):
             self.assertIn("SFTP verification failed", result["error"])
             save.assert_not_called()
 
+    def test_desktop_lookup_and_stream_allow_a_slow_banner_only_for_desktop(self):
+        args = SimpleNamespace(target="office", timeout=None)
+        profile = dict(host="192.0.2.1", port=2222, account="wbsm-demo", pin="a"*32)
+        ready = {"result": {"remote": "waiting", "pipe": "wbsm-cua-" + "a"*32}}
+        with patch.dict(os.environ, WBSM_MANAGEMENT_KEY_OFFICE=self.key), \
+                patch.object(remote_cli, "_tool", return_value="ssh"), \
+                patch.object(wire, "call", return_value=ready) as call, \
+                patch.object(remote_cli.subprocess, "call", return_value=0) as client:
+            self.assertEqual(remote_cli._desktop(args, profile), 0)
+            self.assertEqual(call.call_args.kwargs["timeout"], 45)
+            for cmd in (call.call_args.kwargs["command"], client.call_args.args[0]):
+                self.assertIn("ConnectTimeout=30", cmd)
+                self.assertIn("StrictHostKeyChecking=yes", cmd)
+                self.assertIn("BatchMode=yes", cmd)
+                self.assertNotIn(self.key, cmd)
+            args.manage = "status"
+            remote_cli._manage(args, profile)
+            self.assertIn("ConnectTimeout=10", call.call_args.kwargs["command"])
+            self.assertNotIn("timeout", call.call_args.kwargs)
+
     def test_controller_pins_alias_and_never_forwards_credentials(self):
         profile = dict(host="192.0.2.1", port=2222, account="wbsm-demo", pin="a"*32)
         args = remote_cli._endpoint("demo", profile)

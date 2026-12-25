@@ -30,7 +30,10 @@ kernel = st.kernel
 user = cs.user
 user.GetShellWindow.restype = w.HWND
 kernel.CreateFileW.restype = kernel.CreateEventW.restype = kernel.OpenEventW.restype = w.HANDLE
-_TIMEOUT = 15
+# Cold one-file extraction can itself take 15s on older Windows hosts. Both
+# helper streams share a single budget. The request after authentication is tiny.
+_STARTUP_TIMEOUT = 30
+_REQUEST_TIMEOUT = 15
 _PREFIX = "wbsm-desktop-worker-"
 
 
@@ -89,7 +92,13 @@ $desktop.Document.Application.ShellExecute($env:WBSM_CUA_APP,$env:WBSM_CUA_ARGS,
 """
 
 
-def _launch(ticket):
+def _require_active(stop):
+    if (stop is not None and stop.is_set()) or not cs.desktop_open():
+        raise PermissionError("desktop-stopped")
+
+
+def _launch(ticket, stop):
+    _require_active(stop)
     windows = _shell()
     args = ["--internal-cua-desktop", str(os.getpid()), ticket]
     if not getattr(sys, "frozen", False):
@@ -104,12 +113,21 @@ def _launch(ticket):
                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                 creationflags=subprocess.CREATE_NO_WINDOW)
     with proc:
+        deadline = time.monotonic() + 10
         try:
-            if proc.wait(timeout=10):
+            while proc.poll() is None:
+                _require_active(stop)
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("shell-launch-timeout")
+                try:
+                    proc.wait(timeout=.1)
+                except subprocess.TimeoutExpired:
+                    continue
+            if proc.returncode:
                 raise PermissionError("shell-launch-failed")
-        except subprocess.TimeoutExpired as exc:
-            proc.terminate()
-            raise TimeoutError("shell-launch-timeout") from exc
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
 
 
 def _pipe_file(handle):
@@ -153,11 +171,9 @@ class _DesktopWorker(st.Worker):
         kernel.SetEvent(self.event)
 
 
-def _accept(pipe, stop):
-    deadline = time.monotonic() + _TIMEOUT
+def _accept(pipe, stop, deadline):
     while time.monotonic() < deadline:
-        if stop is not None and stop.is_set():
-            raise PermissionError("desktop-stopped")
+        _require_active(stop)
         if not kernel.ConnectNamedPipe(pipe, None):
             err = c.get_last_error()
             if err == 535:  # ERROR_PIPE_CONNECTED
@@ -165,7 +181,10 @@ def _accept(pipe, stop):
                 return
             if err != 536:  # ERROR_PIPE_LISTENING
                 raise c.WinError(err)
-        time.sleep(.04)
+        if stop is None:
+            time.sleep(.1)
+        elif stop.wait(.1):
+            raise PermissionError("desktop-stopped")
     raise TimeoutError("desktop-helper-timeout")
 
 
@@ -192,9 +211,10 @@ def driver(exe, pid, *, stop=None):
         # concurrent write to the same file object. Keep the two streams distinct.
         reply = cs.create_pipe(_PREFIX + ticket + "-out", sid)
         output = stack.enter_context(_pipe_file(reply))
-        _launch(ticket)
-        _accept(pipe, stop)
-        _accept(reply, stop)
+        _launch(ticket, stop)
+        deadline = time.monotonic() + _STARTUP_TIMEOUT
+        _accept(pipe, stop, deadline)
+        _accept(reply, stop, deadline)
         worker = stack.enter_context(_peer(pipe))
         writer = stack.enter_context(_peer(reply))
         if not kernel.GetProcessId(worker) or kernel.GetProcessId(worker) != kernel.GetProcessId(writer):
@@ -216,7 +236,7 @@ def driver(exe, pid, *, stop=None):
 
 
 def _request(pipe, stream):
-    until = time.monotonic() + _TIMEOUT
+    until = time.monotonic() + _REQUEST_TIMEOUT
     count = w.DWORD()
     while time.monotonic() < until:
         st.check(kernel.PeekNamedPipe(pipe, None, 0, None, c.byref(count), None))

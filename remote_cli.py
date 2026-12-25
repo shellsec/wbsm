@@ -175,7 +175,7 @@ exit 0
 """
 
 
-def command_arguments(target, script, directory=None, allow_password=False, profile=None):
+def command_arguments(target, script, directory=None, allow_password=False, profile=None, *, connect_timeout=10):
     script = script.lstrip("\ufeff")
     script = "$ErrorActionPreference = 'Stop'\n& {\n" + script + "\n}\n"
     if directory:
@@ -187,7 +187,7 @@ def command_arguments(target, script, directory=None, allow_password=False, prof
     return [
         _tool("ssh"), "-T", "-o", "BatchMode=no" if allow_password else "BatchMode=yes",
         "-o", "StrictHostKeyChecking=yes",
-        "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15",
+        "-o", f"ConnectTimeout={connect_timeout}", "-o", "ServerAliveInterval=15",
         "-o", "ServerAliveCountMax=3", *_endpoint(target, profile),
         "powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded,
     ]
@@ -205,13 +205,16 @@ def _manage(args, profile):
     if not isinstance(params, dict):
         raise ValueError("Use a JSON object for --data.")
     ident = args.request_id or secrets.token_hex(16)
-    command = command_arguments(args.target, management.BRIDGE, profile=profile)
+    desktop_info = action == "desktop.info"
+    command = command_arguments(args.target, management.BRIDGE, profile=profile,
+                                connect_timeout=management.DESKTOP_SSH_TIMEOUT if desktop_info else 10)
     if action == "operation" and args.request_id:
         params = {"id": ident}
     if action not in ("operation", "status", "history"):
         print("operationId=" + ident, file=sys.stderr, flush=True)
     try:
-        result = management.call(key, action, params, command=command, operation_id=ident)
+        lookup = {"timeout": management.DESKTOP_SSH_TIMEOUT + 15} if desktop_info else {}
+        result = management.call(key, action, params, command=command, operation_id=ident, **lookup)
     except (ConnectionError, subprocess.TimeoutExpired):
         if action not in {"ssh.restart", "ssh.forwarding", "ssh.port", "ssh.audit"}:
             raise
@@ -272,7 +275,7 @@ def _desktop(args, profile):
             raise PermissionError("Cua not installed. Use desktop.install, then authorize a desktop share in WBSM.")
         raise PermissionError("No waiting desktop share. Enable a desktop share in WBSM. A management key alone does not grant control.")
     client = [_tool("ssh"), "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
-              "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3",
+              "-o", f"ConnectTimeout={management.DESKTOP_SSH_TIMEOUT}", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3",
               "-o", "ClearAllForwardings=yes", "-o", "ForwardAgent=no", "-o", "ForwardX11=no",
               *_endpoint(args.target, profile), *management.desktop_args(result["pipe"])]
     return subprocess.call(client, env=_client_env())
