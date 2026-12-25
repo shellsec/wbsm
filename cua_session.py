@@ -135,7 +135,8 @@ def session_inventory(account, share):
     if not share or not account or share.account.casefold() != account.casefold() or not data.get("installed"):
         return data
     if share.state == "ended" and share.startup_status == runtime.DLL_INIT_FAILED:
-        data.update(remote="startup-failed", startupError=f"0x{share.startup_status:08X}", controlAllowed=False)
+        data.update(remote="startup-failed", startupError=f"0x{share.startup_status:08X}",
+                    controlAllowed=False, controlAvailable=False)
         if isinstance(share.startup_diagnostics, dict):
             data["startupDiagnostics"] = share.startup_diagnostics.copy()
     elif share.enrollment_changed is True:
@@ -224,6 +225,11 @@ def instructions(desktop):
     if desktop.get("status") == "desktop-unavailable":
         return "当前没有可用的交互桌面。请操作者登录并解锁目标桌面后重新共享，SSH/SFTP 可单独使用。"
     if state == "startup-failed":
+        details = desktop.get("startupDiagnostics") or {}
+        if details.get("results", {}).get("linked") == "no-split-token":
+            return ("Cua 启动失败（0xC0000142）。此登录会话没有配对的普通权限令牌，兼容启动也未通过。"
+                    "请操作者在已解锁的普通 Windows 用户桌面运行 WBSM 和目标应用，再重新共享。"
+                    "不要关闭 UAC、重放点击或反复重装。SSH/SFTP 可单独使用。")
         return ("Cua 启动失败（0xC0000142，Windows DLL 初始化失败）。请查看 startupDiagnostics 中的失败阶段、"
                 "启动方式和系统版本。错误码不能单独确定是哪一个 DLL 或权限问题。勿重放操作、反复重装或修改 UAC。"
                 "SSH/SFTP 可单独使用。")
@@ -411,7 +417,7 @@ def discover(query, apps=None):
 
 def interact_reason(process, mode=None):
     elevated = identity()[1]
-    if mode is not None and elevated != (mode in ("linked", "restricted")):
+    if mode is not None and elevated != (mode in standard.LIMITED_MODES):
         return "桌面权限已变化，请重新启用 / Desktop privileges changed"
     if mode is None and not standard.can_interact(elevated):
         return "未获得当前账号的普通权限。请用普通用户启动 WBSM。/ No standard desktop token."
@@ -590,7 +596,7 @@ class Share:
         def connect(mode, retry):
             runtime._validate(self.exe.parent)
             check_target()
-            limited = mode in ("linked", "restricted")
+            limited = mode in standard.LIMITED_MODES
             if not limited and control and identity()[1]:
                 raise PermissionError("Elevated interaction is disabled")
             # Keep a failed attempt out of the relay and close it before retrying.

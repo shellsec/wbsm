@@ -82,7 +82,7 @@ class StartupTests(unittest.TestCase):
                 patch.object(cs.standard, "check_limited_driver", side_effect=rt.DriverStartupError(DLL_FAILED)) as start:
             share = cs.Share("demo", lambda _: True)
             share._run()
-            self.assertEqual([call.args[1] for call in start.call_args_list], ["linked","restricted"])
+            self.assertEqual([call.args[1] for call in start.call_args_list], ["linked","restricted","safer"])
             fallback.assert_not_called()
             pipe.assert_not_called()
             self.assertEqual(share.state, "ended")
@@ -93,9 +93,114 @@ class StartupTests(unittest.TestCase):
                 data = cs.session_inventory("demo", share)
                 self.assertEqual(data["startupError"], "0xC0000142")
                 self.assertEqual(data["startupDiagnostics"]["stage"], "preflight")
-                self.assertEqual(data["startupDiagnostics"]["modes"], ["linked","restricted"])
+                self.assertEqual(data["startupDiagnostics"]["modes"], ["linked","restricted","safer"])
                 self.assertFalse(data["controlAllowed"])
+                self.assertFalse(data["controlAvailable"])
                 self.assertIn("0xC0000142", cs.instructions(data))
+
+    def test_no_split_token_and_restricted_loader_failure_use_verified_normal_user(self):
+        st = self.st
+        schema = {"name": "computer"}
+        with patch.object(st, "check_limited_driver", side_effect=[
+                PermissionError("No split UAC token"), rt.DriverStartupError(DLL_FAILED), schema]) as probe:
+            self.assertEqual(st.prepare_worker(True, Path("cua-driver.exe")), ("safer", schema))
+            self.assertEqual([c.args[1] for c in probe.call_args_list], ["linked", "restricted", "safer"])
+
+    def test_normal_user_policy_rejects_original_and_unrestricted_tokens(self):
+        st = self.st
+        own, worker = st.w.HANDLE(10), st.w.HANDLE(11)
+        with patch.object(st, "number", return_value=0), patch.object(st.adv, "SetTokenInformation") as change:
+            for token in (own, st.w.HANDLE(), worker):
+                with self.assertRaises(PermissionError):
+                    st._validate_restricted(own, token)
+            change.assert_not_called()
+
+    def test_safer_uses_own_token_and_releases_handles_on_validation_failure(self):
+        st = self.st
+        own = st.w.HANDLE(10)
+        def create(scope, level, flags, handle, reserved):
+            self.assertEqual((scope, level, flags, reserved), (1, 0x20000, 1, None))
+            handle._obj.value = 11
+            return True
+        def compute(level, source, handle, flags, reserved):
+            self.assertEqual((level.value, source.value, flags, reserved), (11, 10, 0, None))
+            handle._obj.value = 12
+            return True
+        @contextmanager
+        def own_user(handle, access):
+            self.assertEqual(handle, st.kernel.GetCurrentProcess())
+            yield own
+        with patch.object(st, "process_token", side_effect=own_user), \
+                patch.object(st.adv, "SaferCreateLevel", side_effect=create), \
+                patch.object(st.adv, "SaferComputeTokenFromLevel", side_effect=compute), \
+                patch.object(st.adv, "SaferCloseLevel") as level_close, \
+                patch.object(st.kernel, "CloseHandle") as token_close, \
+                patch.object(st, "_validate_restricted", side_effect=PermissionError("different SID")):
+            with self.assertRaises(PermissionError):
+                with st.safer_token():
+                    self.fail("Unverified user token escaped")
+            level_close.assert_called_once()
+            token_close.assert_called_once()
+            self.assertEqual((level_close.call_args.args[0].value, token_close.call_args.args[0].value), (11, 12))
+
+    def test_compatibility_path_cannot_outlive_revocation(self):
+        stop = threading.Event()
+        def launch(mode):
+            if mode == "restricted":
+                stop.set()
+            raise rt.DriverStartupError(DLL_FAILED)
+        try_launch = Mock(side_effect=launch)
+        with self.assertRaises(PermissionError):
+            self.st.launch_worker("restricted", try_launch, stop=stop)
+        try_launch.assert_called_once_with("restricted")
+
+    def test_safer_failure_retains_native_code_without_exposing_private_details(self):
+        st = self.st
+        with patch.object(st, "check_limited_driver", side_effect=[
+                st.NoSplitToken("No split UAC token"), rt.DriverStartupError(DLL_FAILED),
+                PermissionError("private user details")]) as probe:
+            with self.assertRaises(rt.DriverStartupError) as ctx:
+                st.prepare_worker(True, Path("cua-driver.exe"))
+            details = ctx.exception.diagnostics("preflight", rt.VERSION)
+            self.assertEqual(details["results"], {"linked": "no-split-token",
+                             "restricted": "0xC0000142", "safer": "unavailable"})
+            self.assertNotIn("private", str(details))
+            self.assertEqual(probe.call_count, 3)
+            prompt = self.cs.instructions(dict(remote="startup-failed", startupDiagnostics=details))
+            self.assertIn("普通 Windows 用户", prompt)
+            self.assertIn("SSH/SFTP", prompt)
+
+    def test_restricted_policy_denial_does_not_attempt_safer(self):
+        st = self.st
+        for failure in (PermissionError("denied"), rt.DriverStartupError(0xC0000022),
+                        rt.DriverStartupError(0xC0000135), rt.DriverStartupError(0xC000007B)):
+            with patch.object(st, "check_limited_driver", side_effect=[PermissionError("no split"), failure]) as probe:
+                with self.assertRaises(OSError):
+                    st.prepare_worker(True, Path("cua-driver.exe"))
+                self.assertEqual(probe.call_count, 2)
+
+    def test_restricted_reconnect_switches_to_safer_and_never_replays_input(self):
+        cs = self.cs
+        target = Mock(pid=48)
+        schema = {"name":"computer", "inputSchema":{"properties":{}}}
+        with patch.object(cs, "account_sid", return_value="sid"), patch.object(rt, "_validate"), \
+                patch.object(cs, "interact_reason", return_value=""), \
+                patch.object(cs.standard, "limited_driver", side_effect=lambda *a,**kw: ExitStack()) as launch, \
+                patch.object(rt, "initialize_app_driver", side_effect=[
+                    rt.DriverStartupError(DLL_FAILED), rt.DriverStartupError(DLL_FAILED), schema, schema]), \
+                patch.object(rt, "_spawn") as elevated, patch.object(rt, "driver_rpc") as commands, ExitStack() as stack:
+            share = cs.Share("demo", lambda _:True)
+            share.exe, share.stack = Path("cua-driver.exe"), stack
+            share.process, share.control, share.worker_mode, share.can_control = target, True, "restricted", True
+            with patch.object(share, "valid", return_value=True):
+                share._connect(target, True)
+                self.assertEqual(share.worker_mode, "safer")
+                self.assertTrue(share.need_view)
+                share._connect(target, True)
+            self.assertEqual([c.args[2] for c in launch.call_args_list], ["restricted","restricted","safer","safer"])
+            self.assertTrue(all(c.args[1] == target.pid for c in launch.call_args_list))
+            commands.assert_not_called()
+            elevated.assert_not_called()
 
     def test_only_dll_initialization_can_switch_after_a_native_failure(self):
         st = self.st

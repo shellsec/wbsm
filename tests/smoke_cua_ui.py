@@ -208,9 +208,20 @@ def run(archive):
             assert failure["desktopEnvironment"]["startupError"] == "0xC0000142"
             assert failure["desktopEnvironment"]["startupDiagnostics"] == diagnostics
             assert not failure["desktopEnvironment"]["controlAllowed"]
+            assert not failure["desktopEnvironment"]["controlAvailable"]
             assert "0xC0000142" in failure["aiInstructions"]
             assert "sensitive diagnostic" not in copies[-1] and "codexCommand" not in copies[-1]
             assert failure["sshCommands"] and failure["sftpCommands"]
+            def failed_no_split():
+                failed_start()
+                share.startup_diagnostics.update(stage="preflight", modes=["linked", "restricted", "safer"],
+                    results={"linked":"no-split-token", "restricted":"0xC0000142", "safer":"0xC0000142"})
+            share.start.side_effect = failed_no_split
+            button("允许本次控制").invoke()
+            until(lambda: any(isinstance(w, ttk.Label) and w.winfo_viewable()
+                              and "没有配对的普通权限令牌" in w.cget("text") for w in widgets(root)))
+            button("复制诊断").invoke()
+            assert json.loads(copies.pop())["results"]["linked"] == "no-split-token"
             share.start.side_effect = restart
             button("允许本次控制").invoke()
             until(lambda: button("停止控制").winfo_viewable() and not startup_failed())

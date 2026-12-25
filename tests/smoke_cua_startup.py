@@ -87,6 +87,22 @@ def run(archive):
                         raise AssertionError("Persistent fault was accepted")
                 assert len(starts) == 2 and directory() == str(frozen) and kernel.GetErrorMode() == original
                 print("Persistent 0xC0000142 reported after exactly two attempts", flush=True)
+                with patch.object(standard, "limited_token", side_effect=standard.NoSplitToken("no split")), \
+                        unavailable_desktop(1, 2) as starts:
+                    mode, schema = standard.prepare_worker(True, exe)
+                    assert mode == "safer" and schema["name"] == "computer" and len(starts) == 3
+                    assert directory() == str(frozen) and kernel.GetErrorMode() == original
+                    print("No split token; restricted startup failed twice; real SAFER worker verified.", flush=True)
+                with patch.object(standard, "limited_token", side_effect=standard.NoSplitToken("no split")), \
+                        unavailable_desktop(1, 2, 3, 4) as starts:
+                    try:
+                        standard.prepare_worker(True, exe)
+                    except runtime.DriverStartupError as exc:
+                        assert exc.results == {"linked": "no-split-token", "restricted": "0xC0000142",
+                                               "safer": "0xC0000142"}
+                    else:
+                        raise AssertionError("Unusable normal-user desktop was accepted")
+                    assert len(starts) == 4
                 if not session.identity()[1]:
                     with patch.object(standard, "limited_token", side_effect=current_standard_token), \
                             unavailable_desktop(1, 2) as starts:
@@ -95,15 +111,15 @@ def run(archive):
                     assert directory() == str(frozen) and kernel.GetErrorMode() == original
                     print("Both linked starts failed. Verified restricted worker recovered.", flush=True)
                     with patch.object(standard, "limited_token", side_effect=current_standard_token), \
-                            unavailable_desktop(1, 2, 3, 4) as starts:
+                            unavailable_desktop(1, 2, 3, 4, 5, 6) as starts:
                         try:
                             standard.prepare_worker(True, exe)
                         except runtime.DriverStartupError as exc:
-                            assert exc.status == runtime.DLL_INIT_FAILED and exc.modes == ("linked", "restricted")
+                            assert exc.status == runtime.DLL_INIT_FAILED and exc.modes == standard.LIMITED_MODES
                         else:
                             raise AssertionError("All desktop candidates failed but the share was allowed")
-                    assert len(starts) == 4 and directory() == str(frozen) and kernel.GetErrorMode() == original
-                    print("Both paths failed. Native status preserved, no elevated launch.", flush=True)
+                    assert len(starts) == 6 and directory() == str(frozen) and kernel.GetErrorMode() == original
+                    print("All paths failed. Native status preserved, no elevated launch.", flush=True)
                 assert standard.check_limited_driver(exe, "restricted")["name"] == "computer"
                 assert "computer" in runtime.verify(exe.parent)
                 assert directory() == str(frozen)
@@ -113,20 +129,24 @@ def run(archive):
             kernel.SetErrorMode(old_mode)
 
 
-def run_loopback(archive, openssh):
+def run_loopback(archive, openssh, *, no_split=True):
     if getattr(sys, "frozen", False) or session.identity()[1]:
         raise RuntimeError("Run the loopback fixture from source as a standard user.")
     import smoke_management
 
     # Simulate only the elevated parent selection. The restricted worker,
     # process identity checks, SSH client and desktop interaction are real.
-    with patch.object(standard, "limited_token", side_effect=current_standard_token), \
+    linked = standard.NoSplitToken("no split") if no_split else current_standard_token
+    with patch.object(standard, "limited_token", side_effect=linked), \
+            patch.object(standard, "safer_token", wraps=standard.safer_token) as fallback, \
             patch.object(session, "identity", return_value=(session.identity()[0], True)), \
             unavailable_desktop(1, 2, 4, 6) as starts:
         smoke_management.check(openssh, archive)
     assert [start[0] for start in starts] == [r"WinSta0\Default", None, r"WinSta0\Default"] + \
         [r"WinSta0\Default", None] * 2, starts
-    print("Recovered over SSH during preflight, application binding and reconnection")
+    assert fallback.call_count == (5 if no_split else 0), fallback.call_count
+    print("Recovered over SSH during preflight, application binding and reconnection",
+          "with SAFER" if no_split else "with restricted token")
 
 
 if __name__ == "__main__":

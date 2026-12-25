@@ -64,6 +64,10 @@ def attach(dialog, connection, service, authorized, copy, handoff, display, endp
         }.get(details.get("stage"), "Cua")
         diagnostic.pack(side="left", padx=(0,5))
         status.set(tr("启动失败 · 0xC0000142", "Start failed · 0xC0000142"))
+        if details.get("results", {}).get("linked") == "no-split-token":
+            hint.set(tr("当前登录没有配对的普通权限令牌，兼容启动也失败。请在普通 Windows 用户桌面打开 WBSM 和目标应用，或点「复制诊断」。",
+                        "No linked standard token. Compatibility launch also failed. Open WBSM and the app in a standard Windows user session or click Copy diagnostics."))
+            return
         hint.set(tr(f"{phase}时 Windows DLL 初始化失败。请点「复制诊断」。SSH/SFTP 不受影响。",
                     f"{phase} failed during Windows DLL initialization. Click Copy diagnostics. SSH/SFTP are unaffected."))
 

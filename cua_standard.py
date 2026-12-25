@@ -11,6 +11,13 @@ import _winapi
 import cua_runtime as runtime
 from windows_launch import child_start
 
+LIMITED_MODES = ("linked", "restricted", "safer")
+
+
+class NoSplitToken(PermissionError):
+    """The current logon does not provide a separate ordinary UAC token."""
+
+
 kernel = c.WinDLL("kernel32", use_last_error=True)
 adv = c.WinDLL("advapi32", use_last_error=True)
 kernel.GetCurrentProcess.restype = w.HANDLE
@@ -75,7 +82,7 @@ def validate_worker(own, token):
 def limited_token():
     with process_token(kernel.GetCurrentProcess()) as own:
         if number(own, 18) != 2:  # TokenElevationTypeFull
-            raise PermissionError("No split UAC token")
+            raise NoSplitToken("No split UAC token")
         limited = info(own, 19, w.HANDLE())
         try:
             if number(limited, 18) != 3:
@@ -84,6 +91,19 @@ def limited_token():
             yield limited
         finally:
             kernel.CloseHandle(limited)
+
+
+def _validate_restricted(own, token):
+    """Only lower a high label on a filtered copy. Never modify the parent."""
+    if not token.value or token.value == own.value or not number(token, 21):  # TokenHasRestrictions
+        raise PermissionError("Expected a filtered token")
+    level = info(token, 25, c.create_string_buffer(128))
+    if adv.EqualSid(c.c_void_p.from_buffer(level), known_sid(68)):  # High -> Medium only
+        medium = known_sid(67)
+        label = SidAttributes(c.addressof(medium), 0x20)
+        check(adv.SetTokenInformation(token, 25, c.byref(label),
+                                     c.sizeof(label) + adv.GetLengthSid(medium)))
+    validate_worker(own, token)
 
 
 @contextmanager
@@ -98,16 +118,30 @@ def restricted_token():
         # DISABLE_MAX_PRIVILEGE | LUA_TOKEN. Keep AppLocker and policy enforcement.
         check(adv.CreateRestrictedToken(own, 0x5, 1, c.byref(deny), 0, None, 0, None, c.byref(restricted)))
         try:
-            level = info(restricted, 25, c.create_string_buffer(128))
-            if adv.EqualSid(c.c_void_p.from_buffer(level), known_sid(68)):  # High -> Medium only
-                medium = known_sid(67)
-                label = SidAttributes(c.addressof(medium), 0x20)
-                check(adv.SetTokenInformation(restricted, 25, c.byref(label),
-                                              c.sizeof(label) + adv.GetLengthSid(medium)))
-            validate_worker(own, restricted)
+            _validate_restricted(own, restricted)
             yield restricted
         finally:
             kernel.CloseHandle(restricted)
+
+
+@contextmanager
+def safer_token():
+    """Have Windows apply its normal-user policy to our own token. No policy changes."""
+    level, filtered = w.HANDLE(), w.HANDLE()
+    with process_token(kernel.GetCurrentProcess(), 0x8B) as own:
+        # SAFER_SCOPEID_MACHINE, SAFER_LEVELID_NORMALUSER, SAFER_LEVEL_OPEN.
+        check(adv.SaferCreateLevel(1, 0x20000, 1, c.byref(level), None))
+        try:
+            # Flags zero preserves software restriction policy enforcement.
+            check(adv.SaferComputeTokenFromLevel(level, own, c.byref(filtered), 0, None))
+        finally:
+            adv.SaferCloseLevel(level)
+        try:
+            _validate_restricted(own, filtered)
+            yield filtered
+        finally:
+            if filtered.value and filtered.value != own.value:
+                kernel.CloseHandle(filtered)
 
 
 def failure_detail(exc):
@@ -116,8 +150,8 @@ def failure_detail(exc):
 
 
 def launch_worker(mode, launch, *, preflight=False, stop=None):
-    """A linked token can lose access to the interactive desktop. Never switch to elevated."""
-    candidates = ("linked", "restricted") if mode == "linked" else (mode,)
+    """Only a native DLL initialization failure can reach SAFER. Never switch to elevated."""
+    candidates = LIMITED_MODES[LIMITED_MODES.index(mode):] if mode in LIMITED_MODES else (mode,)
     failures = []
     results = {}
     native = None
@@ -130,12 +164,14 @@ def launch_worker(mode, launch, *, preflight=False, stop=None):
             results[candidate or "attended-view"] = f"0x{exc.status:08X}"
             exc.results = dict(results)
             exc.modes = candidates[:index + 1]
-            if exc.status != runtime.DLL_INIT_FAILED or candidate != "linked":
+            if exc.status != runtime.DLL_INIT_FAILED or candidate not in ("linked", "restricted"):
                 raise
             native = exc
         except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
             code = getattr(exc, "winerror", None)
             results[candidate or "attended-view"] = f"WinError {code}" if type(code) is int else "unavailable"
+            if isinstance(exc, NoSplitToken):
+                results[candidate] = "no-split-token"
             if native is not None:
                 # A missing restricted token must not hide the original NTSTATUS
                 # or make an attended share fall back to the elevated process.
@@ -145,6 +181,8 @@ def launch_worker(mode, launch, *, preflight=False, stop=None):
             if not preflight:
                 raise
             failures.append(f"{candidate}: {failure_detail(exc)}")
+            if candidate != "linked":
+                break
     raise PermissionError("Cua 普通权限验收失败 / Standard worker unavailable (" +
                           ", ".join(failures) + ")")
 
@@ -231,7 +269,7 @@ class Worker:
 def limited_driver(exe, pid, mode="linked", *, inherit_desktop=False):
     """Only inherit the three stdio handles. Reject an unexpected child before any MCP I/O."""
     with ExitStack() as parent, ExitStack() as child:
-        factory = {"linked": limited_token, "restricted": restricted_token}[mode]
+        factory = {"linked": limited_token, "restricted": restricted_token, "safer": safer_token}[mode]
         token = child.enter_context(factory())
         r, w1 = os.pipe()
         read = child.enter_context(os.fdopen(r, "rb"))
@@ -250,7 +288,7 @@ def limited_driver(exe, pid, mode="linked", *, inherit_desktop=False):
         startup = Startup(size=c.sizeof(Startup), flags=subprocess.STARTF_USESTDHANDLES,
                           desktop=None if inherit_desktop else r"WinSta0\Default",
                           stdin=handles[0], stdout=handles[1], stderr=handles[2], attributes=c.addressof(buf))
-        env = runtime.driver_environment(fresh=inherit_desktop, token=token)
+        env = runtime.driver_environment(fresh=inherit_desktop or mode == "safer", token=token)
         block = c.create_unicode_buffer("".join(f"{key}={env[key]}\0" for key in sorted(env, key=str.upper)))
         command = c.create_unicode_buffer(subprocess.list2cmdline([str(exe), "mcp", "--pid", str(pid)]))
         proc = ProcessInfo()
