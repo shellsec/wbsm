@@ -64,7 +64,14 @@ def attach(dialog, connection, service, authorized, copy, handoff, display, endp
         diagnostic.pack(side="left", padx=(0,5))
         desktop = details.get("results", {}).get("desktop")
         if desktop:
-            status.set(tr("普通桌面启动失败", "Desktop launch failed"))
+            status.set({
+                "shell-launch-timeout": tr("资源管理器启动超时", "Explorer launch timed out"),
+                "shell-launch-failed": tr("资源管理器启动失败", "Explorer launch failed"),
+                "desktop-helper-timeout": tr("普通桌面进程接入超时", "Desktop worker timed out"),
+                "desktop-output-timeout": tr("桌面返回通道超时", "Desktop output timed out"),
+                "desktop-mcp-timeout": tr("Cua 驱动握手超时", "Cua handshake timed out"),
+                "identity-or-policy": tr("桌面身份或权限校验失败", "Desktop identity or policy check failed"),
+            }.get(desktop, tr("普通桌面启动失败", "Desktop launch failed")))
             hint.set(tr(f"{phase}未通过（{desktop}）。请确认同一用户的桌面已解锁、资源管理器正常运行，或点「复制诊断」。",
                         f"{phase} failed ({desktop}). Unlock the same user's desktop and check File Explorer, or copy diagnostics."))
             return
@@ -319,6 +326,11 @@ def attach(dialog, connection, service, authorized, copy, handoff, display, endp
             if phase == "waiting" and current.preapproved is True and not current.has_connected:
                 auto_copied = remote_config(True, automatic=True)
         state = {"starting":tr("准备中", "Starting"),"waiting":tr("待接入", "Waiting"),"connected":tr("已连接", "Connected")}
+        if phase == "starting" and isinstance(getattr(current, "startup_started", None), (int, float)):
+            seconds = max(0, int(time.monotonic() - current.startup_started))
+            if current.startup_attempt == 2:
+                state["starting"] = tr("重试中", "Retrying")
+            state["starting"] += f" · {seconds}s"
         if process is None:
             mode = tr("等待确认", "Approval") if req else (
                 tr("仅查看", "View only") if not current.can_control else
@@ -355,7 +367,8 @@ def attach(dialog, connection, service, authorized, copy, handoff, display, endp
                          if current.preapproved else tr("关闭窗口仅结束桌面控制，SSH/SFTP 继续运行。",
                                                        "Closing this window stops desktop control only."))
             else:
-                hint.set(tr("准备中", "Starting"))
+                hint.set(tr("正在验证桌面和 Cua 驱动，首次启动可能较慢。可随时停止。",
+                            "Checking the desktop and Cua driver. First launch may take longer. Stop at any time."))
         dialog.after(250,lambda:monitor(current,snapshot))
 
     def enable(*, direct_control=False, apps=None, revision=None):

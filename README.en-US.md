@@ -211,7 +211,9 @@ With a session-capable runtime, **Copy AI Connection** includes the built-in WBS
 
 **Running WBSM as administrator.** Open the target app normally and keep the desktop unlocked. Click **Allow & copy Codex command** as usual. If the linked UAC token cannot launch a process (`non-primary-token`), WBSM asks the same user's Explorer to start a standard desktop helper (`desktop`). It verifies the user, session, executable, privileges and single-app MCP handshake. The helper starts no tasks and opens no network port.
 
-On slower PCs, WBSM waits up to 30 seconds for the desktop helper to connect at startup or on reconnect. Locking the screen or clicking **Stop** cancels the wait. Once the status shows **Waiting**, use the newly copied command. The 30-second limit applies only to helper startup.
+On slower PCs, the UI shows **Starting** and elapsed seconds. WBSM accepts the helper while Explorer is still launching it. Each helper launch and handshake shares a 60-second budget. If initial verification times out, WBSM checks the desktop and authorization again before retrying once. Lock the screen or click **Stop control** to cancel. Connected sessions have no fixed time limit. WBSM never replays clicks or input.
+
+Connect with the copied command when the status shows **Waiting**. If startup fails, click **Copy diagnostics** to see the attempt count, elapsed time and `results.desktop`. The codes `shell-launch-timeout`, `desktop-helper-timeout`, `desktop-output-timeout` and `desktop-mcp-timeout` identify a delayed Explorer launch, a missing helper connection, a missing return channel and a stalled driver handshake respectively.
 
 For a verified Cua installation that inherited the private administrator staging permissions, WBSM grants only the signed-in user read access to the installation and version markers and read/execute access to the managed driver directory and its two executables. It does not grant the SSH account additional rights or change business folders. Existing custom permissions are preserved.
 

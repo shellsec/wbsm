@@ -34,6 +34,9 @@ class DesktopStartupError(RuntimeError):
         return runtime.startup_report(stage, driver_version, list(self.results), self.results)
 
 
+_DESKTOP_TIMEOUTS = ("shell-launch-timeout", "desktop-helper-timeout", "desktop-output-timeout")
+
+
 kernel = c.WinDLL("kernel32", use_last_error=True)
 adv = c.WinDLL("advapi32", use_last_error=True)
 kernel.GetCurrentProcess.restype = w.HANDLE
@@ -193,8 +196,14 @@ def launch_worker(mode, launch, *, preflight=False, stop=None):
             code = getattr(exc, "winerror", None)
             results[candidate or "attended-view"] = f"WinError {code}" if type(code) is int else "unavailable"
             if candidate == "desktop":
-                if isinstance(exc, TimeoutError):
+                if isinstance(exc, runtime.HandshakeTimeout):
+                    results[candidate] = "desktop-mcp-timeout"
+                elif isinstance(exc, TimeoutError) and str(exc) in _DESKTOP_TIMEOUTS:
+                    results[candidate] = str(exc)
+                elif isinstance(exc, TimeoutError):
                     results[candidate] = "timeout"
+                elif isinstance(exc, PermissionError) and str(exc) == "shell-launch-failed":
+                    results[candidate] = "shell-launch-failed"
                 elif type(code) is not int:
                     results[candidate] = "identity-or-policy" if isinstance(exc, PermissionError) else "handshake"
                 raise DesktopStartupError(results) from exc
@@ -222,7 +231,7 @@ def launch_worker(mode, launch, *, preflight=False, stop=None):
                           ", ".join(failures) + ")")
 
 
-def prepare_worker(elevated, exe=None, *, stop=None, guard=None):
+def prepare_worker(elevated, exe=None, *, stop=None, guard=None, before_retry=None):
     """Return the mode and, for a limited launch, the verified single-app schema."""
     if not elevated:
         with process_token(kernel.GetCurrentProcess()) as token:
@@ -236,7 +245,15 @@ def prepare_worker(elevated, exe=None, *, stop=None, guard=None):
             factory = limited_token if mode == "linked" else restricted_token
             with factory():
                 return None
-        schema = check_limited_driver(exe, mode, stop=stop, guard=guard)
+        try:
+            schema = check_limited_driver(exe, mode, stop=stop, guard=guard)
+        except TimeoutError as exc:
+            # Only the local catalog probe can be repeated. No client is connected yet.
+            if (mode != "desktop" or before_retry is None
+                    or not (isinstance(exc, runtime.HandshakeTimeout) or str(exc) in _DESKTOP_TIMEOUTS)):
+                raise
+            before_retry()
+            schema = check_limited_driver(exe, mode, stop=stop, guard=guard)
         if not schema:
             raise ValueError("MCP handshake failed")
         return schema

@@ -150,6 +150,8 @@ def session_inventory(account, share):
         data.update(remote="keys-changed")
     elif share.state == "ended" and share.permission_denied is True:
         data.update(remote="permission-denied", controlAvailable=False)
+    elif share.state == "starting" and not share.stop.is_set():
+        data.update(remote="starting", startupAttempt=share.startup_attempt, controlAvailable=False)
     elif share.state in ("waiting", "connected") and not share.stop.is_set():
         try:
             if not share.valid():
@@ -226,6 +228,8 @@ def codex_command(config, name):
 
 def instructions(desktop):
     state = desktop.get("remote")
+    if state == "starting":
+        return "Cua 正在验收普通桌面，请等待状态变为待接入后再连接。无需重复授权，不要重放操作。"
     if state == "keys-changed":
         return "SSH 公钥授权已变化，旧桌面连接已失效。请操作者核对公钥后重新共享，勿复用旧命令。"
     if state == "permission-denied":
@@ -456,6 +460,8 @@ class Share:
         self.state = "starting"
         self.has_connected = False
         self.error = ""
+        self.startup_started = time.monotonic()
+        self.startup_attempt = 1
         self.startup_status = None
         self.startup_stage = "preflight"
         self.startup_diagnostics = None
@@ -501,6 +507,12 @@ class Share:
             raise RuntimeError("桌面或授权已变化 / Desktop or authorization changed")
         runtime._validate(self.exe.parent)
 
+    def _before_probe_retry(self):
+        if self.stop.wait(.4):
+            raise RuntimeError("Cua session stopped")
+        self._guard_probe()
+        self.startup_attempt = 2
+
     def _run(self):
         handle = None
         try:
@@ -511,8 +523,9 @@ class Share:
                     raise PermissionError("请确认当前桌面已解锁且账号仍获授权 / Active desktop and authorized account required")
                 schema = None
                 try:
-                    self.worker_mode, schema = standard.prepare_worker(identity()[1], self.exe,
-                                                                      stop=self.stop, guard=self._guard_probe)
+                    self.worker_mode, schema = standard.prepare_worker(
+                        identity()[1], self.exe, stop=self.stop, guard=self._guard_probe,
+                        before_retry=self._before_probe_retry)
                     self.can_control = not self.view_only
                 except runtime.DriverStartupError:
                     raise
@@ -552,6 +565,9 @@ class Share:
             if isinstance(exc, runtime.DriverStartupError) and self.worker_mode is None and not exc.modes:
                 exc.modes = ("attended-view",)
             self.startup_diagnostics = exc.diagnostics(self.startup_stage, runtime.installed_version(runtime.home()))
+            if self.startup_stage == "preflight" and "desktop" in self.startup_diagnostics["results"]:
+                self.startup_diagnostics.update(attempts=self.startup_attempt,
+                    elapsedMs=round((time.monotonic() - self.startup_started) * 1000))
         self.permission_denied = (isinstance(exc, PermissionError) or getattr(exc, "winerror", None) in (5, 1314)
                                   or self.startup_status == 0xC0000022)
         self.error = str(exc)

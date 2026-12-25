@@ -23,6 +23,40 @@ def _tool(name):
     return str(Path(binary).resolve())
 
 
+def _git_keyscan():
+    """Look only in Git for Windows' system installation, never the current folder."""
+    if os.name == "nt":
+        for variable in ("ProgramW6432", "ProgramFiles"):
+            base = Path(os.environ.get(variable, ""))
+            exe = base / "Git/usr/bin/ssh-keyscan.exe"
+            if exe.is_absolute() and exe.is_file():
+                return str(exe.resolve())
+    return None
+
+
+def _scan_host_keys(host, port):
+    def scan(binary):
+        return subprocess.run([binary, "-T", "10", "-t", "ed25519,ecdsa,rsa", "-p", str(port), host],
+                              timeout=35, capture_output=True, env=_client_env())
+
+    try:
+        primary = _tool("ssh-keyscan")
+    except FileNotFoundError:
+        fallback = _git_keyscan()
+        if not fallback:
+            raise
+        return scan(fallback).stdout
+    result = scan(primary)
+    # Some Windows OpenSSH builds fail before obtaining any host keys.
+    # Never switch tools on a key mismatch, a partial result or a network error.
+    if not result.stdout.strip() and b"unsupported kex method" in result.stderr.lower():
+        fallback = _git_keyscan()
+        if fallback and os.path.normcase(fallback) != os.path.normcase(primary):
+            return scan(fallback).stdout
+        raise ConnectionError("SSH key exchange unsupported. Update your OpenSSH client or Git for Windows.")
+    return result.stdout
+
+
 def _profile_path(target):
     return Path.home() / ".wbsm" / "hosts" / (target.lower() + ".json")
 
@@ -123,10 +157,9 @@ def _enroll(target, source, endpoint, identity):
                     if re.fullmatch(r"SHA256:[a-zA-Z0-9+/]{43}", part)}
     if not fingerprints:
         raise ValueError("Missing trusted SSH host fingerprints.")
-    scan = subprocess.run([_tool("ssh-keyscan"), "-T", "6", "-t", "ed25519,ecdsa,rsa",
-                           "-p", str(profile["port"]), host], timeout=25, capture_output=True, env=_client_env())
+    keys = _scan_host_keys(host, profile["port"])
     lines = []
-    for raw in scan.stdout.decode("ascii").splitlines():
+    for raw in keys.decode("ascii").splitlines():
         if raw.startswith("#") or len(raw.split()) != 3:
             continue
         _, kind, material = raw.split()

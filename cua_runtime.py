@@ -306,15 +306,29 @@ def rpc_deadline(driver, timeout, stop, phase):
             raise TimeoutError(f"Cua MCP · {phase} timed out ({timeout}s)")
 
 
-def initialize_app_driver(driver, *, catalog=False, timeout=10, stop=None, version=None):
+class HandshakeTimeout(TimeoutError):
+    """The local worker was authenticated but the MCP hello/catalog did not complete."""
+
+
+def initialize_app_driver(driver, *, catalog=False, timeout=None, stop=None, version=None):
     """Bound the live MCP handshake even when a driver starts but never replies."""
     code = driver.poll()
     if type(code) is int:
         if code:
             raise DriverStartupError(code)
         raise ValueError("Cua Driver exited before the MCP handshake")
-    with rpc_deadline(driver, timeout, stop, "握手超时 / Handshake"):
-        return _handshake(driver, catalog, version or VERSION)
+    if timeout is None:
+        deadline = getattr(driver, "startup_deadline", None)
+        timeout = 10
+        if type(deadline) in (int, float):
+            timeout = min(30, deadline - time.monotonic())
+            if timeout <= 0:
+                raise HandshakeTimeout("Cua startup budget exhausted")
+    try:
+        with rpc_deadline(driver, timeout, stop, "握手超时 / Handshake"):
+            return _handshake(driver, catalog, version or VERSION)
+    except TimeoutError as exc:
+        raise HandshakeTimeout(str(exc)) from exc
 
 
 def _handshake(driver, catalog, version):

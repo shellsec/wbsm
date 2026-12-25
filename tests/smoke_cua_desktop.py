@@ -60,14 +60,18 @@ def elevated_check(root):
                         "-o", "StrictHostKeyChecking=yes", "-o", "BatchMode=yes", "-o", "ForwardAgent=no",
                         "-o", "ClearAllForwardings=yes", "-T", "-p", str(port), "-l", account, "--",
                         "127.0.0.1", *args(name)]
-            with patch.object(cs, "client_args", connection), \
+            # Force the launcher to outlive the old ten-second wait. The authenticated
+            # child must be able to complete preflight before that process exits.
+            slow_shell = cua_desktop._LAUNCH + "\nStart-Sleep -Seconds 12\n"
+            with patch.object(cua_desktop, "_LAUNCH", slow_shell), \
+                    patch.object(cs, "client_args", connection), \
                     patch.object(cs.standard, "prepare_worker", wraps=cs.standard.prepare_worker) as prepare, \
                     patch.object(cua_desktop, "driver", wraps=cua_desktop.driver) as worker:
                 smoke_cua.check_share(root, account, target, control=True, direct=True)
                 assert prepare.call_args.args[0] is True
                 assert worker.call_count >= 3, worker.call_count
                 assert not cua_access.repair_staged_runtime(), "Duplicate ACL repair"
-                print("Elevated parent, normal desktop helper, SSH and scoped Cua passed.", flush=True)
+                print("Elevated parent, delayed Explorer return, normal desktop helper, SSH and scoped Cua passed.", flush=True)
         except BaseException:
             traceback.print_exc(file=out)
             raise

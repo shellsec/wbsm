@@ -30,9 +30,10 @@ kernel = st.kernel
 user = cs.user
 user.GetShellWindow.restype = w.HWND
 kernel.CreateFileW.restype = kernel.CreateEventW.restype = kernel.OpenEventW.restype = w.HANDLE
-# Cold one-file extraction can itself take 15s on older Windows hosts. Both
-# helper streams share a single budget. The request after authentication is tiny.
-_STARTUP_TIMEOUT = 30
+# Include Explorer dispatch in one cold start budget. ShellExecute may still
+# be waiting on the new process when the worker is ready to authenticate.
+_STARTUP_TIMEOUT = 50
+_TOTAL_STARTUP_TIMEOUT = 60
 _REQUEST_TIMEOUT = 15
 _PREFIX = "wbsm-desktop-worker-"
 
@@ -97,6 +98,7 @@ def _require_active(stop):
         raise PermissionError("desktop-stopped")
 
 
+@contextmanager
 def _launch(ticket, stop):
     _require_active(stop)
     windows = _shell()
@@ -113,18 +115,10 @@ def _launch(ticket, stop):
                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                 creationflags=subprocess.CREATE_NO_WINDOW)
     with proc:
-        deadline = time.monotonic() + 10
         try:
-            while proc.poll() is None:
-                _require_active(stop)
-                if time.monotonic() >= deadline:
-                    raise TimeoutError("shell-launch-timeout")
-                try:
-                    proc.wait(timeout=.1)
-                except subprocess.TimeoutExpired:
-                    continue
-            if proc.returncode:
-                raise PermissionError("shell-launch-failed")
+            # Do not wait for ShellExecute to return before accepting the child.
+            # Only verified local pipe peers may receive the PID below.
+            yield proc
         finally:
             if proc.poll() is None:
                 proc.terminate()
@@ -171,9 +165,11 @@ class _DesktopWorker(st.Worker):
         kernel.SetEvent(self.event)
 
 
-def _accept(pipe, stop, deadline):
+def _accept(pipe, stop, deadline, *, launcher=None, output=False):
     while time.monotonic() < deadline:
         _require_active(stop)
+        if launcher is not None and launcher.poll() not in (None, 0):
+            raise PermissionError("shell-launch-failed")
         if not kernel.ConnectNamedPipe(pipe, None):
             err = c.get_last_error()
             if err == 535:  # ERROR_PIPE_CONNECTED
@@ -185,6 +181,10 @@ def _accept(pipe, stop, deadline):
             time.sleep(.1)
         elif stop.wait(.1):
             raise PermissionError("desktop-stopped")
+    if output:
+        raise TimeoutError("desktop-output-timeout")
+    if launcher is not None and launcher.poll() is None:
+        raise TimeoutError("shell-launch-timeout")
     raise TimeoutError("desktop-helper-timeout")
 
 
@@ -211,10 +211,11 @@ def driver(exe, pid, *, stop=None):
         # concurrent write to the same file object. Keep the two streams distinct.
         reply = cs.create_pipe(_PREFIX + ticket + "-out", sid)
         output = stack.enter_context(_pipe_file(reply))
-        _launch(ticket, stop)
-        deadline = time.monotonic() + _STARTUP_TIMEOUT
-        _accept(pipe, stop, deadline)
-        _accept(reply, stop, deadline)
+        started = time.monotonic()
+        deadline = started + _STARTUP_TIMEOUT
+        launcher = stack.enter_context(_launch(ticket, stop))
+        _accept(pipe, stop, deadline, launcher=launcher)
+        _accept(reply, stop, deadline, launcher=launcher, output=True)
         worker = stack.enter_context(_peer(pipe))
         writer = stack.enter_context(_peer(reply))
         if not kernel.GetProcessId(worker) or kernel.GetProcessId(worker) != kernel.GetProcessId(writer):
@@ -229,6 +230,9 @@ def driver(exe, pid, *, stop=None):
             data = struct.pack("<I", 0 if pid == os.getpid() else pid)
             if stream.write(data) != len(data):
                 raise BrokenPipeError("incomplete-desktop-request")
+            # The ordinary worker still needs to validate the binary, start
+            # Cua and negotiate its tool catalog. This is not a tool-call retry.
+            result.startup_deadline = started + _TOTAL_STARTUP_TIMEOUT
             yield result
         finally:
             result.terminate()

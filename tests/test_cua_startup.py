@@ -140,6 +140,76 @@ class StartupTests(unittest.TestCase):
                 self.assertIn("资源管理器", cs.instructions(data))
                 self.assertNotIn("startupDiagnostics", cs.session_inventory("other", share))
 
+    def test_desktop_preflight_reports_which_timeout_before_opening_share(self):
+        import cua_desktop as helper
+        st, cs = self.st, self.cs
+
+        def cold_start(exe, mode, **kwargs):
+            if mode == "linked":
+                raise st.NonPrimaryToken()
+            self.assertEqual(mode, "desktop")
+            helper._accept(1, None, 0)
+
+        with patch.object(cs, "account_sid", return_value="sid"), \
+                patch.object(cs, "desktop_open", return_value=True), \
+                patch.object(cs, "identity", return_value=("sid", True)), \
+                patch.object(rt, "_runtime_lock", return_value=ExitStack()), patch.object(rt, "_validate"), \
+                patch.object(rt, "check_stdio") as elevated, patch.object(cs, "create_pipe") as external, \
+                patch.object(helper, "available", return_value=True), \
+                patch.object(st, "check_limited_driver", side_effect=cold_start):
+            share = cs.Share("demo", lambda _: True)
+            share._run()
+            self.assertEqual(share.state, "ended")
+            elevated.assert_not_called()
+            external.assert_not_called()
+            self.assertEqual(share.startup_diagnostics["stage"], "preflight")
+            self.assertEqual(share.startup_diagnostics["results"], {
+                "linked": "non-primary-token", "desktop": "desktop-helper-timeout"})
+            self.assertEqual(share.startup_diagnostics["attempts"], 2)
+
+    def test_cold_preflight_retries_only_the_desktop_probe_with_the_same_grant(self):
+        import cua_desktop
+        st, cs = self.st, self.cs
+        for revoke in (False, True):
+            with self.subTest(revoke=revoke), patch.object(cs, "account_sid", return_value="sid"), \
+                    patch.object(cs, "desktop_open", return_value=True), \
+                    patch.object(cs, "identity", return_value=("sid", True)), \
+                    patch.object(cs, "grant_revision", return_value=1) as revision, \
+                    patch.object(rt, "_runtime_lock", return_value=ExitStack()), patch.object(rt, "_validate"), \
+                    patch.object(cs, "inventory", return_value={"installed": True}), \
+                    patch.object(cs, "tools", return_value={}), patch.object(cs, "create_pipe", return_value=None) as external, \
+                    patch.object(cs.Share, "_accept", return_value=False), \
+                    patch.object(cua_desktop, "available", return_value=True):
+                share = cs.Share("demo", lambda _: True, apps={})
+                calls = []
+
+                def cold_start(exe, mode, **kwargs):
+                    calls.append(mode)
+                    if mode == "linked":
+                        raise st.NonPrimaryToken()
+                    if len(calls) == 2:
+                        if revoke:
+                            revision.return_value = 2
+                        raise rt.HandshakeTimeout("cold")
+                    external.assert_not_called()
+                    data = cs.session_inventory("demo", share)
+                    self.assertEqual(data["remote"], "starting")
+                    self.assertEqual(data["startupAttempt"], 2)
+                    self.assertFalse(data["controlAllowed"])
+                    self.assertIn("等待", cs.instructions(data))
+                    return {"name": "computer"}
+
+                with patch.object(st, "check_limited_driver", side_effect=cold_start):
+                    share._run()
+                if revoke:
+                    self.assertTrue(share.enrollment_changed)
+                    self.assertEqual(calls, ["linked", "desktop"])
+                    external.assert_not_called()
+                else:
+                    self.assertEqual(calls, ["linked", "desktop", "desktop"])
+                    self.assertEqual(share.error, "")
+                    external.assert_called_once()
+
     def test_desktop_helper_rejects_wrong_scope_before_opening_io(self):
         import cua_desktop as helper
         ticket = "a" * 32
@@ -175,7 +245,7 @@ class StartupTests(unittest.TestCase):
         # The second stream must not buy another full startup window.
         clock = [0.0]
         def connect(pipe, _):
-            helper.c.set_last_error(535 if pipe == 1 and clock[0] >= 18 else 536)
+            helper.c.set_last_error(535 if pipe == 1 and clock[0] >= 33 else 536)
             return False
         def advance(seconds):
             clock[0] += seconds
@@ -185,10 +255,44 @@ class StartupTests(unittest.TestCase):
                 patch.object(helper.kernel, "SetNamedPipeHandleState", return_value=True), \
                 patch.object(self.cs, "desktop_open", return_value=True):
             helper._accept(1, None, helper._STARTUP_TIMEOUT)
-            self.assertGreaterEqual(clock[0], 18)
+            self.assertGreaterEqual(clock[0], 33)
             with self.assertRaisesRegex(TimeoutError, "desktop-helper-timeout"):
                 helper._accept(2, None, helper._STARTUP_TIMEOUT)
-            self.assertAlmostEqual(clock[0], 30, delta=.15)
+            self.assertAlmostEqual(clock[0], helper._STARTUP_TIMEOUT, delta=.15)
+
+    def test_cold_desktop_can_accept_both_streams_before_shell_returns(self):
+        import cua_desktop as helper
+        import subprocess
+        clock = [0.0]
+        launcher = Mock()
+        launcher.__enter__ = Mock(return_value=launcher)
+        launcher.__exit__ = Mock(return_value=False)
+        launcher.poll.return_value = None
+        def wait(timeout):
+            clock[0] += timeout
+            raise subprocess.TimeoutExpired("launch", timeout)
+        launcher.wait.side_effect = wait
+        def pending(pipe, _):
+            helper.c.set_last_error(535 if clock[0] >= 12 + pipe else 536)
+            return False
+        def advance(seconds):
+            clock[0] += seconds
+        with patch.object(helper.time, "monotonic", side_effect=lambda: clock[0]), \
+                patch.object(helper.time, "sleep", side_effect=advance), \
+                patch.object(helper.kernel, "ConnectNamedPipe", side_effect=pending), \
+                patch.object(helper.kernel, "SetNamedPipeHandleState", return_value=True), \
+                patch.object(helper, "_shell", return_value=Path("Windows")), \
+                patch.object(helper, "child_start", return_value=ExitStack()), \
+                patch.object(self.cs, "desktop_open", return_value=True), \
+                patch.object(rt, "driver_environment", return_value={}), \
+                patch.object(helper.subprocess, "Popen", return_value=launcher) as start:
+            with helper._launch("a"*32, None) as proc:
+                helper._accept(1, None, 50, launcher=proc)
+                helper._accept(2, None, 50, launcher=proc, output=True)
+                self.assertIsNone(proc.poll())
+            self.assertAlmostEqual(clock[0], 14, delta=.15)
+            start.assert_called_once()
+            launcher.terminate.assert_called_once()
 
     def test_desktop_helper_stops_waiting_on_lock_or_cancel(self):
         import cua_desktop as helper
@@ -208,26 +312,54 @@ class StartupTests(unittest.TestCase):
 
     def test_cancel_during_explorer_launch_ends_only_the_pending_launcher(self):
         import cua_desktop as helper
-        import subprocess
         stop = threading.Event()
         launcher = Mock()
         launcher.__enter__ = Mock(return_value=launcher)
         launcher.__exit__ = Mock(return_value=False)
         launcher.poll.return_value = None
-        def cancel(timeout):
+        def pending(*args):
             stop.set()
-            raise subprocess.TimeoutExpired("launcher", timeout)
-        launcher.wait.side_effect = cancel
+            helper.c.set_last_error(536)
+            return False
         with patch.object(helper, "_shell", return_value=Path("Windows")), \
+                patch.object(helper.kernel, "ConnectNamedPipe", side_effect=pending) as connect, \
                 patch.object(helper, "child_start", return_value=ExitStack()), \
                 patch.object(self.cs, "desktop_open", return_value=True), \
                 patch.object(rt, "driver_environment", return_value={}), \
                 patch.object(helper.subprocess, "Popen", return_value=launcher) as start, \
                 self.assertRaisesRegex(PermissionError, "desktop-stopped"):
-            helper._launch("a"*32, stop)
+            with helper._launch("a"*32, stop) as proc:
+                helper._accept(None, stop, helper.time.monotonic()+50, launcher=proc)
         start.assert_called_once()
         launcher.terminate.assert_called_once()
-        launcher.wait.assert_called_once_with(timeout=.1)
+        connect.assert_called_once()
+
+    def test_shell_and_second_stream_failures_are_distinct(self):
+        import cua_desktop as helper
+        launcher = Mock()
+        launcher.poll.return_value = None
+        with self.assertRaisesRegex(TimeoutError, "shell-launch-timeout"):
+            helper._accept(None, None, 0, launcher=launcher)
+        with self.assertRaisesRegex(TimeoutError, "desktop-output-timeout"):
+            helper._accept(None, None, 0, launcher=launcher, output=True)
+        launcher.poll.return_value = 2
+        with patch.object(self.cs, "desktop_open", return_value=True), \
+                self.assertRaisesRegex(PermissionError, "shell-launch-failed"):
+            helper._accept(None, None, helper.time.monotonic()+50, launcher=launcher)
+
+    def test_authenticated_worker_uses_remaining_startup_budget_for_handshake(self):
+        import time
+        driver = Mock()
+        driver.poll.return_value = None
+        driver.startup_deadline = time.monotonic() + 16
+        with patch.object(rt, "_handshake", return_value={}), patch.object(rt, "rpc_deadline") as limit:
+            rt.initialize_app_driver(driver, catalog=True)
+            self.assertGreater(limit.call_args.args[1], 14)
+            self.assertLessEqual(limit.call_args.args[1], 16)
+            driver.startup_deadline = time.monotonic() - 1
+            with self.assertRaises(rt.HandshakeTimeout):
+                rt.initialize_app_driver(driver, catalog=True)
+            limit.assert_called_once()
 
     def test_no_split_token_and_restricted_loader_failure_use_verified_normal_user(self):
         st = self.st
