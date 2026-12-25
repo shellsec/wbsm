@@ -238,7 +238,7 @@ def _manage(args, profile):
     if not isinstance(params, dict):
         raise ValueError("Use a JSON object for --data.")
     ident = args.request_id or secrets.token_hex(16)
-    desktop_info = action == "desktop.info"
+    desktop_info = action in ("desktop.info", "desktop.start")
     command = command_arguments(args.target, management.BRIDGE, profile=profile,
                                 connect_timeout=management.DESKTOP_SSH_TIMEOUT if desktop_info else 10)
     if action == "operation" and args.request_id:
@@ -287,11 +287,19 @@ def _desktop(args, profile):
     args.request_id, args.data, args.no_wait = None, "{}", False
     info = _manage(args, profile)
     result = info.get("result", {})
+    if not info.get("error") and result.get("remote") == "armed":
+        # Only activate the existing application snapshot. The target validates
+        # the live grant, including its account, key revision and view-only flag.
+        args.manage = "desktop.start"
+        info = _manage(args, profile)
+        result = info.get("result", {})
     if result.get("remote") != "waiting" or not result.get("pipe"):
         if info.get("error"):
             raise PermissionError(info["error"])
         if result.get("remote") == "connected":
             raise PermissionError("Desktop already in use. Reuse the connected client.")
+        if result.get("remote") == "starting":
+            raise PermissionError("Cua is starting. Check status before reconnecting. Do not request another grant.")
         if result.get("remote") == "keys-changed":
             raise PermissionError("SSH keys changed. Review the authorized keys and start a new share.")
         if result.get("remote") == "permission-denied":

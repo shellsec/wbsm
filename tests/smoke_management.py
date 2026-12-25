@@ -30,7 +30,7 @@ import browser_runtime
 
 
 @contextmanager
-def loopback(path, ssh):
+def loopback(path, ssh, *, controller=None):
     account = psutil.Process().username().split("\\")[-1].lower()
     for name in ("host", "client"):
         sp.run([ssh / "ssh-keygen.exe", "-q", "-t", "ed25519", "-N", "", "-f", path / name], check=True)
@@ -50,18 +50,35 @@ DisableForwarding yes
 PermitTTY no
 Subsystem sftp "{ssh.as_posix()}/sftp-server.exe"
 """, encoding="utf-8")
-    host = sp.Popen([ssh / "sshd.exe", "-D", "-e", "-f", path / "sshd_config"],
-                    stderr=sp.PIPE, creationflags=sp.CREATE_NO_WINDOW)
+    def start():
+        return sp.Popen([ssh / "sshd.exe", "-D", "-e", "-f", path / "sshd_config"],
+                        stderr=sp.PIPE, creationflags=sp.CREATE_NO_WINDOW)
+
+    def stop():
+        if host.poll() is None:
+            host.terminate()
+        host.wait(timeout=5)
+        host.stderr.close()
+
+    def restart(action):
+        nonlocal host
+        assert action == "service-restart"
+        stop()
+        host = start()
+        return {"serviceStatus":"Running"}
+
+    host = start()
+    if controller is not None:
+        controller.pid = lambda:host.pid
+        controller.status = lambda:"running" if host.poll() is None else "stopped"
+        controller.restart = restart
     try:
         time.sleep(.7)
         assert host.poll() is None, host.stderr.read()[-400:]
         yield dict(account=account, enabled=True, host=os.environ["COMPUTERNAME"], ports=[port],
                    hostKeyFingerprints=[key], sshCommands=[f"ssh -p {port} -l {account} 127.0.0.1"])
     finally:
-        if host.poll() is None:
-            host.terminate()
-        host.wait(timeout=5)
-        host.stderr.close()
+        stop()
 
 
 def test_browser(ssh, path, home, env, package, run):

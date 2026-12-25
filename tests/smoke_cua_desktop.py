@@ -1,7 +1,9 @@
 """Opt-in regression for a real UAC-elevated WBSM, standard Explorer and loopback SSH.
 
-Freeze this file as a separate test exe with PyInstaller --onefile. Run the source
-as a normal desktop user with that exe, an official Cua ZIP and an OpenSSH folder.
+Build the companion first with build_cua_host.py build/cua-host. When freezing
+this file with PyInstaller --onefile, add --paths build/cua-host and
+--hidden-import _wbsm_cua_host and bundle WBSM.CuaHost.exe in cua-host.
+Run the source as a normal desktop user with that exe, an official Cua ZIP and an OpenSSH folder.
 One Windows consent prompt is expected. No real profile or service is changed.
 """
 from pathlib import Path
@@ -62,14 +64,39 @@ def elevated_check(root):
                         "127.0.0.1", *args(name)]
             # Force the launcher to outlive the old ten-second wait. The authenticated
             # child must be able to complete preflight before that process exits.
-            slow_shell = cua_desktop._LAUNCH + "\nStart-Sleep -Seconds 12\n"
+            # Simulate the production failure where ShellExecute returns success
+            # but launching a second full copy of WBSM never supplies a pipe client.
+            slow_shell = ("if ($env:WBSM_CUA_APP -eq $env:WBSM_TEST_EXE) {exit 0}\n" +
+                          cua_desktop._LAUNCH + "\nStart-Sleep -Seconds 12\n")
+            def launch_env(*args, **kwargs):
+                env = original_env(*args, **kwargs)
+                env["WBSM_TEST_EXE"] = sys.executable
+                return env
+            original_env = rt.driver_environment
+            def record_error(session, exc):
+                original_error(session, exc)
+                print("Failed startup", session.startup_diagnostics, flush=True)
+            original_error = cs.Share._record_error
+            original_prepare = cs.standard.prepare_worker
+            def measure(*args, **kwargs):
+                started = time.monotonic()
+                mode, schema = original_prepare(*args, **kwargs)
+                print("Verified desktop preflight", mode, round(time.monotonic() - started, 2), "s", flush=True)
+                assert mode == "desktop"
+                return mode, schema
             with patch.object(cua_desktop, "_LAUNCH", slow_shell), \
+                    patch.object(cua_desktop, "_STARTUP_TIMEOUT", 6), \
+                    patch.object(rt, "driver_environment", launch_env), \
+                    patch.object(cs.Share, "_record_error", record_error), \
                     patch.object(cs, "client_args", connection), \
-                    patch.object(cs.standard, "prepare_worker", wraps=cs.standard.prepare_worker) as prepare, \
+                    patch.object(cs.standard, "prepare_worker", wraps=measure) as prepare, \
                     patch.object(cua_desktop, "driver", wraps=cua_desktop.driver) as worker:
-                smoke_cua.check_share(root, account, target, control=True, direct=True)
+                for control in (False, True):
+                    smoke_cua.check_share(root, account, target, control=control, direct=True)
+                    assert not list(root.glob("wbsm-cua-*")), "Temporary desktop helper left behind"
+                    print("Verified", "interactive" if control else "read-only", "share and cleanup", flush=True)
                 assert prepare.call_args.args[0] is True
-                assert worker.call_count >= 3, worker.call_count
+                assert worker.call_count >= 6, worker.call_count
                 assert not cua_access.repair_staged_runtime(), "Duplicate ACL repair"
                 print("Elevated parent, delayed Explorer return, normal desktop helper, SSH and scoped Cua passed.", flush=True)
         except BaseException:

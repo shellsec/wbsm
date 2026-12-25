@@ -17,6 +17,9 @@ DATAS.append((os.path.join(ROOT, "WindowsBatchScriptManager_api_server.py"), "."
 for filename in ("LICENSE", "NOTICE", "SOURCE.txt", "THIRD_PARTY_NOTICES.md"):
     DATAS.append((os.path.join(ROOT, filename), "."))
 DATAS.append((os.path.join(ROOT, "third_party_licenses"), "third_party_licenses"))
+from build_cua_host import build as build_cua_host
+CUA_HOST = build_cua_host(Path(workpath) / "cua-host")
+DATAS.append((str(CUA_HOST), "cua-host"))
 SSH_INSTALLER = os.environ.get("WBSM_OPENSSH_MSI")
 if SSH_INSTALLER:
     installer = Path(SSH_INSTALLER).resolve()
@@ -51,10 +54,10 @@ EXCLUDES = [
 
 a = Analysis(
     [os.path.join(ROOT, "main.py")],
-    pathex=[ROOT],
+    pathex=[ROOT, str(CUA_HOST.parent)],
     binaries=[],
     datas=DATAS,
-    hiddenimports=["psutil", *LOCALE_MODULES.values()],
+    hiddenimports=["psutil", "_wbsm_cua_host", *LOCALE_MODULES.values()],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],

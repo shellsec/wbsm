@@ -462,7 +462,7 @@ python .\remote_cli.py office --manage history
 | 日志和公钥 | `ssh.logs`、`ssh.audit`、`ssh.keys`、`ssh.key.add`、`ssh.key.revoke` | 审计传 `enabled` 布尔值。添加传 `publicKey` 一行公钥，撤销传 `fingerprint`。先测试替代密钥，禁止远程撤销最后一把公钥 |
 | 目录 | `directories.list`、`directory.grant`、`directory.revoke` | 例如 `{"path":"D:\\Apps","permission":"modify"}`。只读用 `read`，撤销仅传 `path`。只接受已登记的原目录，不能扩大范围、改整盘或移除外部规则 |
 | 浏览器 | `browser.info`、`browser.install`、`browser.verify`、`browser.stop`、`browser.start` | 安装或修复时复用合格组件，用运维账号验收。停止只暂停新截图 |
-| Cua | `desktop.info`、`desktop.install`、`desktop.verify`、`desktop.stop` | 对已授权且等待接入的应用，可把 `python remote_cli.py office --desktop` 用作 MCP stdio 命令。它不能自行授予桌面权限 |
+| Cua | `desktop.info`、`desktop.install`、`desktop.start`、`desktop.verify`、`desktop.stop` | 对已授权且等待接入的应用，可把 `python remote_cli.py office --desktop` 用作 MCP stdio 命令。它不能自行授予桌面权限 |
 | WBSM 升级 | `program.check`、`program.update` | 提交官方最新版请求，升级后重新检查版本。排队成功不代表升级完成 |
 
 公钥、目录、日志列表返回 `nextOffset` 时，用 `{"offset":32}` 这样的参数读取后续内容。可加 `--no-wait` 先返回操作编号。网络中断时查询原编号，避免重复变更。同一编号与相同参数会复用回执。接受新操作时清理已结束 90 天以上的记录，界面和 `history` 读取最近 50 项，详细结果仅在当前进程中保留最近 64 项。重启后若显示 `interrupted`，先检查实际状态。
@@ -482,10 +482,48 @@ python .\remote_cli.py office --manage history
 
 | 调用方式 | 作用 |
 |---|---|
-| `GET /remote-access/status` | 管理范围、可用操作和组件状态 |
+| `GET /remote-access/status` | 管理范围、可用操作、组件状态和快捷 POST 路径 `postPaths` |
 | `POST /remote-access/operations` | 例如 `{"action":"browser.info","args":{}}`，可附小写 32 位十六进制 `id`。HTTP 202 表示处理中 |
-| `GET /remote-access/operations/{id}` | 查询结果 |
+| `GET /remote-access/operations/{id}` | 查询结果，HTTP 202 时按 `Location` 继续查询 |
 | MCP `manage_remote_access` | 参数与 POST 相同。查询用 `{"action":"operation","args":{"id":"操作编号"}}`。密钥放在客户端请求头 |
+
+#### 接口调用示例
+
+以下示例使用控制端已建立的回环隧道。也可以把 `$base` 设为管理员提供的 HTTPS 地址。使用受保护的凭据配置注入环境变量，先核对实例、主机和账号。
+
+```powershell
+$base = 'http://127.0.0.1:8765'
+$headers = @{
+    'X-API-Key' = $env:WBSM_API_KEY
+    'X-WBSM-Management-Key' = $env:WBSM_MANAGEMENT_KEY
+}
+$state = Invoke-RestMethod "$base/remote-access/status" -Headers $headers
+$state | Select-Object instance,host,account,desktop,sshService,ports,postPaths
+```
+
+在目标桌面保持解锁、普通应用已打开时，选「允许 API 启动本次控制」。如果只需截图，先在「更多设置」勾选「仅查看」。`desktop.state` 显示 `armed` 后，可以从控制端执行以下命令。驱动缺失时自动安装并验收。主动连接已登记的 `python remote_cli.py office --desktop` 也能启动本次授权。
+
+```powershell
+$action = 'desktop.start'
+$path = $state.postPaths.$action
+if (!$path) { throw "Unavailable on this instance: $action" }
+$id = [guid]::NewGuid().ToString('N')
+$url = "$base/remote-access/operations/$id"
+Write-Output $url
+$job = Invoke-RestMethod "$base$path" -Method Post -Headers $headers -ContentType 'application/json' -Body (@{ id = $id } | ConvertTo-Json)
+$limit = (Get-Date).AddMinutes(5)
+while ($job.state -eq 'running' -and (Get-Date) -lt $limit) {
+    Start-Sleep -Seconds 2
+    $job = Invoke-RestMethod $url -Headers $headers
+}
+$job | ConvertTo-Json -Depth 8
+```
+
+- 驱动准备可用 `desktop.install`。无桌面授权时只安装和验收，已有待启动授权时自动启用。仅检查用 `desktop.verify`。通过 `desktop.info` 查看就绪状态，`waiting` 表示可以使用 SSH 接入。状态为 `starting` 时继续查询，`startup-failed` 时查看 `startupDiagnostics`。管理接口不直接传输桌面图像。
+- 停止本次共享用 `desktop.stop`。安装或预检期间也可以撤销。已经开始的组件下载可能继续，但不会再启动已撤销的桌面。关闭远程运维窗口、锁屏和撤销或重置管理密钥均会结束本次 API 桌面授权。
+- 浏览器对应 `browser.install`、`browser.verify`、`browser.info`、`browser.start` 和 `browser.stop`。开启截图后由 SSH 账号运行已有的 Playwright 脚本。
+- 确认需要重启 OpenSSH 后，把 `$action` 设为 `ssh.restart`。如服务停止，且有可用的独立管理入口，使用 `ssh.start`。重启前确认有恢复通道。返回的 `verified` 只证明本机 sshd 进程监听了已登记端口，外部登录仍需从控制端验证。
+- 保存命令输出的查询地址。中断或超时后，在恢复连接时执行 `Invoke-RestMethod $url -Headers $headers`。不要为同一次重启生成新编号。状态为 `succeeded` 且业务验收通过后才算完成。
 
 使用 SSH 管理通道停止、重启或同步 API。切换 SSH 端口前先确认新入口的网络路径和公网映射，保留备用连接方式。使用内置别名改端口时请等待完成，避免使用 `--no-wait`。控制端在新端口重新核对主机指纹、SSH 和 SFTP，成功才更新别名。若只收到操作编号或新入口验证失败，原别名保持不变。确认实际端口后，使用可信的最新接入信息重新执行 `--enroll`。SSH 已停止且 API 也不可达时，需要独立恢复入口。
 

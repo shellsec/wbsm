@@ -85,7 +85,7 @@ def test_window(folder, control, long_idle):
     root.mainloop()
 
 
-def check_share(folder, account, target, control, direct=False, long_idle=False):
+def check_share(folder, account, target, control, direct=False, long_idle=False, *, existing=None, stop=None):
     replies = queue.Queue()
     notifications = []
 
@@ -125,8 +125,9 @@ def check_share(folder, account, target, control, direct=False, long_idle=False)
             with patch.object(cs, "windows", return_value=[(target, "WBSM disposable test")]):
                 apps = cs.session_apps()
             assert apps == {target.pid:target}
-        share = cs.Share(account,lambda name:name==account,apps=apps,view_only=direct and not control)
-        share.start()
+        share = existing or cs.Share(account,lambda name:name==account,apps=apps,view_only=direct and not control)
+        if not existing:
+            share.start()
         proxy = None
         try:
             wait_until(lambda: share.state=="waiting" and (folder / "ready").exists())
@@ -242,7 +243,7 @@ def check_share(folder, account, target, control, direct=False, long_idle=False)
                 image = send("tools/call", 24, name="computer", arguments={})["result"]
                 assert any(part["type"] == "image" for part in image["content"])
                 assert share.process == target and share.control == control
-                share.close()
+                (stop or share.close)()
                 print("Reconnected with same command and original app scope, fresh view OK", flush=True)
             wait_until(lambda: share.state=="ended")
             assert not share.valid() and share.stop.is_set()

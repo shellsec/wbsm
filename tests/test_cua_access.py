@@ -1,8 +1,11 @@
 """A normal desktop may read the verified Cua runtime, never arbitrary files."""
 from contextlib import nullcontext
+import hashlib
 import os
 from pathlib import Path
+import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -37,6 +40,26 @@ class CuaAccessTests(unittest.TestCase):
     def fake_handles(self):
         self.start(self.a, "_pin", side_effect=lambda path, **_: nullcontext(path))
         self.start(self.a, "_security", side_effect=lambda h: ADMIN_DIR if h == self.folder else ADMIN_FILE)
+
+    def test_desktop_host_requires_original_bundled_file_and_elevated_parent(self):
+        import cua_session as cs
+        source = self.root / "cua-host" / "WBSM.CuaHost.exe"
+        source.parent.mkdir()
+        source.write_bytes(b"changed companion")
+        pins = SimpleNamespace(SHA256=hashlib.sha256(b"original companion").hexdigest())
+        with patch.object(sys, "_MEIPASS", str(self.root), create=True), \
+                patch.dict(sys.modules, {"_wbsm_cua_host": pins}), \
+                patch.object(self.a.kernel, "CreateDirectoryW") as create:
+            with self.assertRaisesRegex(PermissionError, "desktop-host-corrupt"):
+                with self.a.desktop_host():
+                    self.fail("Unverified companion")
+            source.write_bytes(b"original companion")
+            with patch.object(cs, "identity", return_value=(SID, False)), self.assertRaises(PermissionError):
+                with self.a.desktop_host():
+                    self.fail("Unnecessary helper for standard desktop")
+            create.assert_not_called()
+        self.assertFalse(list(self.root.glob("wbsm-cua-*")))
+        self.change.assert_not_called()
 
     def test_recognizes_only_inherited_admin_private_temp_permissions(self):
         for original in (ADMIN_DIR, ADMIN_FILE):

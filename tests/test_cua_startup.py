@@ -239,6 +239,36 @@ class StartupTests(unittest.TestCase):
             helper._accept(None, stop, 1e12)
         connect.assert_not_called()
 
+    def test_bundled_companion_does_not_relaunch_wbsm_or_receive_an_application_path(self):
+        import cua_desktop as helper
+        host = Path("C:/Test folder/WBSM.CuaHost.exe")
+        launcher = Mock()
+        launcher.__enter__ = Mock(return_value=launcher)
+        launcher.__exit__ = Mock(return_value=False)
+        launcher.poll.return_value = 0
+        with patch.object(helper, "_shell", return_value=Path("C:/Windows")), \
+                patch.object(self.cs, "desktop_open", return_value=True), \
+                patch.object(rt, "driver_environment", return_value={}), \
+                patch.object(helper.subprocess, "Popen", return_value=launcher) as start:
+            with helper._launch("a" * 32, None, host=host):
+                env = start.call_args.kwargs["env"]
+                self.assertEqual(env["WBSM_CUA_APP"], str(host))
+                self.assertRegex(env["WBSM_CUA_ARGS"], "^" + str(os.getpid()) + " a{32} [0-9a-f]{64}$")
+                self.assertNotIn("--internal-cua-desktop", env["WBSM_CUA_ARGS"])
+
+    def test_desktop_host_rejects_unexpected_executable_before_sending_pid(self):
+        import cua_desktop as helper
+        def client(handle, pid):
+            pid._obj.value = 121
+            return True
+        from contextlib import nullcontext
+        with patch.object(helper.kernel, "GetNamedPipeClientProcessId", side_effect=client), \
+                patch.object(helper, "_process", return_value=nullcontext(123)), \
+                patch.object(helper, "_image", return_value="wrong.exe"), \
+                self.assertRaisesRegex(PermissionError, "unexpected-desktop-image"):
+            with helper._peer(2, host="WBSM.CuaHost.exe"):
+                self.fail("Unexpected peer")
+
     def test_cold_desktop_helper_has_one_deadline_for_both_streams(self):
         import cua_desktop as helper
         # On build 18363 even an isolated startup and exit can take over 15 seconds.

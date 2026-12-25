@@ -228,7 +228,9 @@ class Service:
                 if prior[5] != digest:
                     return error(409, "Operation ID already used with different arguments.")
                 return self._receipt(prior, True)
-            if self.active:
+            interrupt = (self.active and action == "desktop.stop" and
+                         self._find(db, self.active)[1] in ("desktop.install","desktop.start"))
+            if self.active and not interrupt:
                 return dict(error(409, "Wait for the current operation."), activeOperation=self.active)
             try:
                 self.ops.validate(action, args)
@@ -236,6 +238,15 @@ class Service:
                 db.execute("INSERT INTO receipts VALUES(?,?,?,?,?,?)",
                            (ident, action, digest, "denied", now, now))
                 return dict(error(403 if isinstance(exc, PermissionError) else 400, str(exc)), operationId=ident)
+            if interrupt:
+                # Revocation must not sit behind a download or a long preflight.
+                # Do not replace the in-flight operation or enqueue a second worker.
+                session = self.ops.share()
+                db.execute("INSERT INTO receipts VALUES(?,?,?,?,?,?)",
+                           (ident, action, digest, "succeeded", now, now))
+                if session and session.account.casefold() == self.ops.account.casefold():
+                    session.close()
+                return self._receipt(self._find(db, ident))
             db.execute("DELETE FROM receipts WHERE finished<?", (now - 90 * 86400,))
             db.execute("INSERT INTO receipts VALUES(?,?,?,?,?,NULL)", (ident, action, digest, "running", now))
         self.active = ident

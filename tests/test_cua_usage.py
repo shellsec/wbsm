@@ -229,6 +229,54 @@ class SessionTests(unittest.TestCase):
             self.assertNotIn("pipe",ops._desktop("desktop.stop",None))
             self.assertFalse(s.valid())
 
+    def test_remote_start_needs_live_local_scope_and_keeps_view_only(self):
+        import management_actions as actions
+        cs = self.cs
+        core = Mock(CONFIG_PATH=Path("build/isolated-cua-ops/tasks.json"))
+        policy = {"account": "wbsm-test"}
+        session = cs.Share(policy["account"], lambda _: True, apps={123: self.proc}, view_only=True)
+        self.addCleanup(session.close)
+        ops = actions.Operations(core, policy, share=lambda: session)
+        with patch.object(rt, "installed", return_value=False) as installed, \
+                patch.object(rt, "installed_version", return_value=rt.VERSION), \
+                patch.object(rt, "install") as install, patch.object(ops, "check_identity"), \
+                patch.object(session, "start", side_effect=lambda: setattr(session, "state", "waiting")) as launch:
+            self.assertNotIn("desktop.start", ops.available())
+            session.arm(lambda: True)
+            self.assertEqual(cs.session_inventory(policy["account"],session)["remote"], "armed")
+            self.assertIn("desktop.start", ops.available())
+            install.side_effect = lambda *_: setattr(installed,"return_value",True)
+            result = ops._desktop("desktop.install", Mock())
+            self.assertEqual(result["remote"], "waiting")
+            self.assertFalse(result["controlAllowed"])
+            self.assertEqual(result["pipe"], session.name)
+            self.assertEqual(ops._desktop("desktop.start", Mock())["pipe"],session.name)
+            launch.assert_called_once()
+            install.assert_called_once()
+            ops._desktop("desktop.stop", None)
+            self.assertNotIn("desktop.start", ops.available())
+            self.assertRaises(PermissionError, ops._desktop, "desktop.start", None)
+
+    def test_arm_cannot_be_granted_by_install_or_restored_after_revocation(self):
+        import management_actions as actions
+        core = Mock(CONFIG_PATH=Path("build/isolated-cua-ops/tasks.json"))
+        account = self.share.account
+        session = self.cs.Share(account, lambda _: True, apps={123:self.proc})
+        self.addCleanup(session.close)
+        ops = actions.Operations(core, {"account":account}, share=lambda:None)
+        with patch.object(rt, "install") as install, patch.object(rt, "installed", return_value=True), \
+                patch.object(ops, "check_identity"), patch.object(session,"start") as launch:
+            self.assertEqual(ops._desktop("desktop.install", Mock())["remote"],"requires-local-share")
+            self.assertRaises(PermissionError, ops._desktop,"desktop.start",None)
+            ops.share = lambda:session
+            session.arm(lambda: self.granted)
+            def revoke(*_):
+                self.granted = False
+            install.side_effect = revoke
+            self.assertRaises(PermissionError, ops._desktop,"desktop.install",Mock())
+            self.assertFalse(session.valid())
+            launch.assert_not_called()
+
     def test_stop_interrupts_live_call_without_replaying_it(self):
         s = self.share
         s._connect(self.proc, True)

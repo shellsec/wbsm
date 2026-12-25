@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import time
 
 import browser_runtime
 import cua_runtime
@@ -138,7 +139,12 @@ class Operations:
         if not cua_runtime.supported():
             actions.difference_update({"desktop.install", "desktop.verify"})
         elif session and session.state != "ended":
-            actions.discard("desktop.install")
+            if ("desktop.install" in actions and session.account.casefold() == self.account.casefold()
+                    and session.preapproved and not session.stop.is_set()
+                    and session.state in {"armed", "waiting", "connected"} and session.valid()):
+                actions.add("desktop.start")
+            if session.state != "armed":
+                actions.discard("desktop.install")
         if not program_update.installed_executable():
             actions.discard("program.update")
         return actions
@@ -159,7 +165,9 @@ class Operations:
                 "browser": ra._browser_handoff(self.account)["status"],
                 "desktop": {"installed": desktop["installed"], "version": desktop["version"],
                             "controlAllowed": desktop["controlAllowed"], "permission": desktop.get("permission"),
-                            "state": desktop["remote"] if desktop["remote"] in ("waiting","connected") else "not-shared"}}
+                            "state": ("not-shared" if desktop["remote"] == "requires-local-share" else desktop["remote"]),
+                            "interactiveDesktop": desktop.get("interactiveDesktop", False),
+                            **{k: desktop[k] for k in ("startupAttempt", "startupDiagnostics") if k in desktop}}}
 
     def validate(self, action, args):
         if action not in self.available():
@@ -238,7 +246,11 @@ class Operations:
         if action == "ssh.startup":
             return self._configure("service-startup", startWithApp=args["enabled"])
         if action in ("ssh.start", "ssh.restart"):
-            return self._configure("service-" + action.split(".")[1])
+            ports = ra._connection_ports(self.check_identity())
+            if not ports:
+                raise ValueError("Check the enrolled SSH ports before starting the service.")
+            result = self._configure("service-" + action.split(".")[1])
+            return self._verified_ssh(result, ports, action == "ssh.restart")
         if action == "ssh.port":
             current = ra._connection_ports(self.check_identity())
             if current != [args["previousPort"]]:
@@ -265,6 +277,30 @@ class Operations:
             applied = self._configure("forwarding", enabled=enabled, **options)["forwarding"]
             return {"forwarding": applied, "changed": True, "reconnect": True}
         raise ValueError("Unknown SSH operation.")
+
+    def _verified_ssh(self, result, ports, restarted, timeout=10):
+        """Check the listener owner, not just SCM state or a free-standing TCP probe."""
+        if result.get("serviceStatus") != "Running":
+            raise RuntimeError("OpenSSH did not report Running. Check ssh.logs before retrying.")
+        ps = self.core.psutil
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                service = ps.win_service_get("sshd")
+                pid = service.pid()
+                if pid and service.status() == "running":
+                    proc = ps.Process(pid)
+                    query = getattr(proc, "net_connections", None) or proc.connections
+                    listeners = {item.laddr.port for item in query(kind="tcp") if item.status == ps.CONN_LISTEN}
+                    if set(ports) <= listeners and service.pid() == pid and proc.is_running():
+                        return dict(serviceStatus="Running", ports=ports, listeningPorts=sorted(listeners),
+                                    verified=True, reconnect=restarted, pid=pid)
+            except (ps.Error, OSError):
+                pass
+            if time.monotonic() >= deadline:
+                raise RuntimeError("OpenSSH reported Running but its listening ports could not be verified. "
+                                   "Check ssh.logs and service status before retrying.")
+            time.sleep(.25)
 
     def _api(self, action):
         core = self.core
@@ -338,10 +374,35 @@ class Operations:
         root, session = cua_runtime.home(), self.share()
         if session and session.account.casefold() != self.account.casefold():
             session = None
-        if action == "desktop.install":
-            if session and session.state != "ended":
-                raise RuntimeError("Stop the Cua share before updating the driver.")
-            cua_runtime.install(root, report)
+        if action in ("desktop.install", "desktop.start"):
+            armed = session is not None and session.state == "armed"
+            if action == "desktop.start" and not (
+                    session and session.preapproved and session.state in ("armed","waiting","connected")
+                    and session.valid()):
+                raise PermissionError("No current application grant. Installation alone cannot grant desktop access.")
+            if action == "desktop.install":
+                if session and session.state not in ("ended", "armed"):
+                    raise RuntimeError("Stop the Cua share before updating the driver.")
+                cua_runtime.install(root, report)
+            elif armed and not cua_runtime.installed(root):
+                cua_runtime.install(root, report)
+            if armed:
+                # Never apply an earlier request to a grant created during a download.
+                self.check_identity()
+                if self.share() is not session or not session.valid() or "desktop.start" not in self.available():
+                    raise PermissionError("Desktop grant expired or changed during setup.")
+                if not cua_runtime.installed(root):
+                    raise RuntimeError("The installed Cua driver could not be verified.")
+                report("desktop.preflight")
+                session.activate()
+                deadline = time.monotonic() + 150
+                while session.state == "starting" and not session.stop.wait(.15):
+                    if time.monotonic() >= deadline:
+                        session.close()
+                        raise RuntimeError("Cua startup timed out. Read desktop.info before retrying.")
+                if (self.share() is not session or session.state not in ("waiting","connected")
+                        or not session.valid()):
+                    raise RuntimeError("Cua did not become ready. Check desktop.info for startup diagnostics.")
         elif action == "desktop.verify":
             cua_runtime.verify(cua_runtime.executable(root).parent)
         elif action == "desktop.stop" and session:

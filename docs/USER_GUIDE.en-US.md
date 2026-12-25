@@ -416,7 +416,7 @@ Check `status.actions` first. Use only operations requested by the user.
 | Logs and public keys | `ssh.logs`, `ssh.audit`, `ssh.keys`, `ssh.key.add`, `ssh.key.revoke` | Audit uses boolean `enabled`. Add one `publicKey` line or revoke by `fingerprint`. Test the replacement first. The last public key cannot be removed remotely |
 | Directory permissions | `directories.list`, `directory.grant`, `directory.revoke` | Use `{"path":"D:\\Apps","permission":"modify"}` or `read`. Revoke by `path`. Only the original registered directory qualifies. Drive roots, arbitrary descendants and external ACLs are excluded |
 | Browser | `browser.info`, `browser.install`, `browser.verify`, `browser.stop`, `browser.start` | Installation and repair reuse verified components and test under the SSH account. Stop pauses new captures |
-| Cua | `desktop.info`, `desktop.install`, `desktop.verify`, `desktop.stop` | For an authorized, waiting app use `python remote_cli.py office --desktop` as the stdio MCP command. This cannot grant new desktop access |
+| Cua | `desktop.info`, `desktop.install`, `desktop.start`, `desktop.verify`, `desktop.stop` | For an authorized, waiting app use `python remote_cli.py office --desktop` as the stdio MCP command. This cannot grant new desktop access |
 | WBSM | `program.check`, `program.update` | Request the latest official build. Verify the new version after restart. A queued update is pending |
 
 For keys, folders and logs, pass the returned `nextOffset` as `{"offset":32}` to read the next page. Pass `--no-wait` to get an immediate operation ID. If disconnected, look up the receipt before retrying. Repeating the same ID and parameters returns its receipt. New operations prune receipts completed more than 90 days ago, with 50 recent entries in the UI and `history`. The last 64 detailed results live only in the current process. Verify the actual state if a receipt says `interrupted`.
@@ -436,10 +436,48 @@ Send both `X-API-Key` (custom primary key) and `X-WBSM-Management-Key` over loop
 
 | Request | Purpose |
 |---|---|
-| `GET /remote-access/status` | Scope, available actions and component status |
+| `GET /remote-access/status` | Scope, components and available POST shortcuts in `postPaths` |
 | `POST /remote-access/operations` | Example body `{"action":"browser.info","args":{}}`. Optional `id` takes 32 lowercase hex characters. HTTP 202 means pending |
 | `GET /remote-access/operations/{id}` | Operation result |
 | MCP `manage_remote_access` | Use the POST arguments. Query with `{"action":"operation","args":{"id":"operation-id"}}`. Set secrets in client headers |
+
+#### HTTP example
+
+The example uses an established loopback tunnel. You can set `$base` to the trusted HTTPS URL instead. Supply credentials through the controller's protected environment. Check the instance, host and account before continuing.
+
+```powershell
+$base = 'http://127.0.0.1:8765'
+$headers = @{
+    'X-API-Key' = $env:WBSM_API_KEY
+    'X-WBSM-Management-Key' = $env:WBSM_MANAGEMENT_KEY
+}
+$state = Invoke-RestMethod "$base/remote-access/status" -Headers $headers
+$state | Select-Object instance,host,account,desktop,sshService,ports,postPaths
+```
+
+With the target unlocked and the app open, choose **Allow API to start control**. For screenshots only select **More → View only** first. When `desktop.state` is `armed`, use the example below. WBSM installs and verifies missing components. Connecting through an enrolled `python remote_cli.py office --desktop` client can also activate this grant.
+
+```powershell
+$action = 'desktop.start'
+$path = $state.postPaths.$action
+if (!$path) { throw "Unavailable on this instance: $action" }
+$id = [guid]::NewGuid().ToString('N')
+$url = "$base/remote-access/operations/$id"
+Write-Output $url
+$job = Invoke-RestMethod "$base$path" -Method Post -Headers $headers -ContentType 'application/json' -Body (@{ id = $id } | ConvertTo-Json)
+$limit = (Get-Date).AddMinutes(5)
+while ($job.state -eq 'running' -and (Get-Date) -lt $limit) {
+    Start-Sleep -Seconds 2
+    $job = Invoke-RestMethod $url -Headers $headers
+}
+$job | ConvertTo-Json -Depth 8
+```
+
+- Use `desktop.install` for setup. An armed grant starts automatically. Installation alone cannot authorize a share. Use `desktop.verify` for checks and `desktop.info` for connection status. Connect through SSH at `waiting`. Poll at `starting` and read `startupDiagnostics` at `startup-failed`. Desktop images travel through SSH.
+- Use `desktop.stop` to revoke the grant, including during installation or startup. A download may finish after cancellation. Closing Remote Access, locking or revoking or rotating the management key ends this delegated grant.
+- Use `browser.install`, `browser.verify`, `browser.info`, `browser.start` and `browser.stop` for the browser. Run Playwright through the enrolled SSH account.
+- For a requested OpenSSH restart set `$action` to `ssh.restart`. For a stopped service use `ssh.start` from an independent management endpoint. Confirm a recovery path first. A `verified` receipt checks local sshd listener ownership. Verify SSH login and SFTP from the controller too.
+- Save the printed receipt URL. After a disconnect or timeout, run `Invoke-RestMethod $url -Headers $headers` when the connection returns. Reuse the same ID for the same restart. Check for `succeeded` and verify the actual service.
 
 Use management over SSH to stop, restart or sync the API. Check access to the new SSH port, external NAT and a fallback route before changing ports. Wait for completion when changing a port on a built-in alias. The controller updates the alias only after verifying the pinned key, SSH and SFTP on the new port. If you used `--no-wait` or verification failed, confirm the active port and repeat `--enroll` with a trusted, current handoff. If both SSH and the API are unreachable, recover through an independent access path.
 

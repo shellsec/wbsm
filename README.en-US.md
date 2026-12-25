@@ -194,9 +194,24 @@ With a session-capable runtime, **Copy AI Connection** includes the built-in WBS
 2. WBSM verifies a headless launch over local SSH as the remote account without asking for its password. **Ready** appears after verification.
 3. Select **Copy AI Connection**, share the screenshot example with the AI client, and retrieve the PNG via SFTP from the remote account's `WBSM-Screenshots` folder.
 
+### Manage Cua, the browser and OpenSSH over HTTP
+
+Enable **Management** on the target once. Use loopback, an approved SSH tunnel or a trusted HTTPS endpoint. Send a custom primary `X-API-Key` and a separate `X-WBSM-Management-Key` in request headers. Keep both out of URLs and prompts.
+
+Start with `GET /remote-access/status`. Its `postPaths` map shows which POST routes the current desktop, enrollment and Windows privileges allow.
+
+| Operation | Endpoint | What to check |
+|---|---|---|
+| Start Cua on demand | `/remote-access/desktop/start` | An armed grant allows automatic installation if needed. Connect through enrolled SSH when the state is `waiting`. Reuse a connected client. |
+| Install, verify, inspect or stop Cua | Append `install`, `verify`, `info` or `stop` to `/remote-access/desktop/` | Installation starts an armed session. It cannot create a grant. Stop revokes the current grant. |
+| Browser runtime | Append `install`, `verify`, `info`, `start` or `stop` to `/remote-access/browser/` | Verify under the SSH account. Stop pauses new captures. |
+| Start or restart SSH | `/remote-access/ssh/start`, `/remote-access/ssh/restart` | WBSM needs administrator privileges. It checks the service process and its listeners. A restart can interrupt SSH, SFTP and tunnels. |
+
+Send a unique `id` of 32 lowercase hexadecimal characters for each new operation. On HTTP 202, follow `Location` to `GET /remote-access/operations/{id}`. After a disconnect, check the original ID before retrying. Verify SSH login and SFTP from the controller after a restart. [Example and limitations](docs/USER_GUIDE.en-US.md#http-and-mcp-access)
+
 ### Built-in Cua desktop tool
 
-1. **Target PC**. Open the application first and leave the desktop unlocked. In **Remote Access**, select a reachable SSH address and port if several are listed, then click **Allow & copy Codex command**. Wait for **Waiting** and keep the window open.
+1. **Target PC**. Open the application first and leave the desktop unlocked. In **Remote Access**, select a reachable SSH address and port if several are listed, then click **Install & allow control** on first use. WBSM verifies the driver, starts sharing and copies the command. On later visits select **Allow & copy Codex command**. Keep the window open.
 2. **Controller**. Paste the command into PowerShell and press Enter. Ask the new Codex CLI session to find the application and perform the task. If the machines do not share a clipboard, transfer the command privately. Do not publish or persist it.
 
 **Multiple network adapters.** Copy SSH, the Codex command and the remote MCP configuration use the selected address and port. That endpoint also comes first in the SSH and SFTP commands in the AI handoff. If you change it while waiting, copy the command again. Selecting Tailscale limits these commands to Tailscale endpoints.
@@ -209,7 +224,11 @@ With a session-capable runtime, **Copy AI Connection** includes the built-in WBS
 
 **Per-app approval**. Select **More → Ask per app**, then copy the Codex command. Review the application and window title on the target PC. You can deny the request, allow viewing or allow interaction. Unanswered requests expire after 45 seconds. Elevated apps cannot be controlled directly.
 
-**Running WBSM as administrator.** Open the target app normally and keep the desktop unlocked. Click **Allow & copy Codex command** as usual. If the linked UAC token cannot launch a process (`non-primary-token`), WBSM asks the same user's Explorer to start a standard desktop helper (`desktop`). It verifies the user, session, executable, privileges and single-app MCP handshake. The helper starts no tasks and opens no network port.
+**Start from the API.** With management enabled, open the standard-user app and click **Allow API to start control** once. For screenshots only, first select **More → View only**. Leave the desktop unlocked and Remote Access open. The controller can call `desktop.start` when the state is `armed`. Only applications already open are eligible. Closing the window, locking, revoking management or rotating its key invalidates the grant.
+
+**Running WBSM as administrator.** Open the target app normally, keep the desktop unlocked and click **Allow & copy Codex command** once. The status changes to **Waiting** when the connection is ready. When the linked UAC token cannot launch a standard process (`non-primary-token`), the single-file edition asks the same user's Explorer to start the bundled `WBSM.CuaHost.exe`. It runs with standard privileges and connects only to the approved app. It does not start another full WBSM instance, install a service or open a port. Existing Cua installations work without reinstalling.
+
+WBSM checks the companion and driver files, user, session and permissions. The companion uses Windows .NET Framework 4.x, exits with the desktop worker and is removed on normal shutdown. If local application policies block startup, use **Copy diagnostics** and review the result with your administrator.
 
 On slower PCs, the UI shows **Starting** and elapsed seconds. WBSM accepts the helper while Explorer is still launching it. Each helper launch and handshake shares a 60-second budget. If initial verification times out, WBSM checks the desktop and authorization again before retrying once. Lock the screen or click **Stop control** to cancel. Connected sessions have no fixed time limit. WBSM never replays clicks or input.
 
@@ -219,7 +238,7 @@ For a verified Cua installation that inherited the private administrator staging
 
 **If startup fails**, click **Copy diagnostics**. The report includes versions, stage and launch results without accounts, addresses or connection commands. `0xC0000142` indicates DLL initialization failed. `no-split-token` means the logon has no paired standard token. If the desktop helper is unavailable, try the same unlocked standard-user session for WBSM and the app. Leave UAC enabled. SSH/SFTP can keep running. SSH login alone does not authorize a desktop session.
 
-**First use** requires a verified SSH host key and noninteractive key login. WBSM prepares and verifies the [Cua Driver 0.86.0 prerelease](https://github.com/trycua/cua/releases/tag/cua-driver-rs-v0.86.0) on demand. Verified 0.85.0 installations still work offline. To update, stop sharing and use **More → Update Cua** or supply the official 0.86.0 ZIP for your architecture. If verification fails, WBSM attempts to restore the previous installation. Preflight requires Windows 10 / Server 2016 or later on x64 or ARM64. No new listening port, task API/MCP, SSH forwarding or controller-side Cua installation is needed. Use Playwright for unattended web checks.
+**First use** requires a verified SSH host key and noninteractive key login. WBSM prepares and verifies the [Cua Driver 0.86.0 prerelease](https://github.com/trycua/cua/releases/tag/cua-driver-rs-v0.86.0) on demand. Verified 0.85.0 installations still work offline. To update, stop sharing and use **More → Update & allow control** or supply the official 0.86.0 ZIP for your architecture. If verification fails, WBSM attempts to restore the previous installation. Preflight requires Windows 10 / Server 2016 or later on x64 or ARM64. No new listening port, task API/MCP, SSH forwarding or controller-side Cua installation is needed. Use Playwright for unattended web checks.
 
 **If an action stalls**, the 45-second timeout applies to one `computer` call. The grant has no fixed time limit. After a timeout or driver exit, use `computer({})` to inspect the same app and verify the outcome. WBSM never replays clicks or typing. After binding, only `computer` remains and the view-only schema excludes input. Check `permission` and `controlAllowed` in `desktop.info` or a fresh AI connection handoff.
 

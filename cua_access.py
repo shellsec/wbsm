@@ -7,8 +7,13 @@ group as its owner. That leaves the regular desktop of the installing user out.
 from contextlib import ExitStack, contextmanager
 import ctypes as c
 from ctypes import wintypes as w
+import hashlib
+from pathlib import Path
 import re
+import secrets
 import stat
+import sys
+import time
 
 import cua_runtime as rt
 import cua_standard as st
@@ -18,6 +23,64 @@ kernel.CreateFileW.restype = w.HANDLE
 kernel.LocalFree.argtypes = [w.HANDLE]
 _READ = 0x120089          # FILE_GENERIC_READ
 _READ_EXECUTE = 0x1200A9  # FILE_GENERIC_READ | FILE_GENERIC_EXECUTE
+
+
+@contextmanager
+def desktop_host():
+    """Stage only the bundled helper in a new, read/execute-only user directory."""
+    import cua_session as cs
+    from _wbsm_cua_host import SHA256
+    sid, elevated = cs.identity()
+    if not elevated or not re.fullmatch(r"S-1-[0-9-]+", sid):
+        raise PermissionError("Unexpected desktop owner")
+    source = Path(sys._MEIPASS) / "cua-host" / "WBSM.CuaHost.exe"
+    if not rt._regular(source, stat.S_ISREG) or not 0 < source.stat().st_size < 1024 * 1024:
+        raise PermissionError("desktop-host-corrupt")
+    payload = source.read_bytes()
+    if hashlib.sha256(payload).hexdigest() != SHA256:
+        raise PermissionError("desktop-host-corrupt")
+    root = rt.home()
+    folder = root / ("wbsm-cua-" + secrets.token_hex(16))
+    app = folder / source.name
+    with _pin(root, directory=True):
+        # The elevated onefile extraction folder can be private. Never grant
+        # access to it or change any permission on an existing profile folder.
+        desc = w.HANDLE()
+        sddl = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200A9;;;" + sid + ")"
+        st.check(adv.ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, 1, c.byref(desc), None))
+        try:
+            sa = cs.Security(c.sizeof(cs.Security), desc, False)
+            st.check(kernel.CreateDirectoryW(str(folder), c.byref(sa)))
+        finally:
+            kernel.LocalFree(desc)
+        try:
+            with _pin(folder, directory=True):
+                out = app.open("xb")
+                try:
+                    with out:
+                        out.write(payload)
+                    with _pin(app):
+                        if hashlib.sha256(app.read_bytes()).hexdigest() != SHA256:
+                            raise PermissionError("desktop-host-corrupt")
+                        yield app
+                finally:
+                    # Keep the parent directory pinned until our one file is gone.
+                    # Windows may keep the image mapped briefly after process exit.
+                    for _ in range(20):
+                        try:
+                            app.unlink(missing_ok=True)
+                            break
+                        except PermissionError:
+                            time.sleep(.05)
+                        except OSError:
+                            break
+        finally:
+            # Never recurse or delete unrelated files.
+            if rt._regular(folder, stat.S_ISDIR):
+                try:
+                    folder.rmdir()
+                except OSError:
+                    pass
 
 
 def _staged_admin_acl(sddl):

@@ -104,6 +104,25 @@ class ProtocolTests(unittest.TestCase):
         self.server.results.clear()
         self.assertEqual(self.run_request("operation", {"id": receipt["operationId"]})["status"], 409)
 
+    def test_revoke_desktop_while_verification_is_running(self):
+        done = threading.Event()
+        self.ops.account = self.ops.share.return_value.account = "wbsm-test"
+        self.ops.share.return_value.close.side_effect = done.set
+        self.ops.run.side_effect = lambda *_: {"revoked": done.wait(5)}
+        try:
+            job = self.run_request("desktop.start")
+            self.assertEqual(job["status"], 202)
+            self.assertEqual(self.run_request("ssh.restart")["status"],409)
+            stop = self.run_request("desktop.stop")
+            self.assertEqual(stop["state"],"succeeded")
+            self.assertTrue(done.is_set())
+            self.assertEqual(self.run_request("desktop.stop",id=stop["operationId"])["state"],"succeeded")
+            self.ops.share.return_value.close.assert_called_once()
+        finally:
+            done.set()
+        self.done()
+        self.assertEqual(len(self.run_request("history")["operations"]),2)
+
     def test_receipts_only_store_metadata(self):
         sensitive = secrets.token_hex(20)
         self.ops.run.return_value = {"data": sensitive}
@@ -206,6 +225,25 @@ class ProtocolTests(unittest.TestCase):
         for bad in (dict(account="-o"), dict(host="example.com"), dict(port=True), dict(pin="../test")):
             with self.assertRaises(ValueError):
                 remote_cli._endpoint("demo", {**profile, **bad})
+
+    def test_desktop_command_activates_only_an_armed_session(self):
+        args = SimpleNamespace(target="office",timeout=30)
+        profile = dict(host="192.0.2.1", port=2222, account="wbsm-demo", pin="a"*32)
+        actions = []
+        def manage(args, _profile):
+            actions.append(args.manage)
+            if args.manage == "desktop.info":
+                return {"result":{"remote":"armed","installed":False}}
+            return {"result":{"remote":"waiting","pipe":"wbsm-cua-"+"a"*32}}
+        with patch.object(remote_cli,"_manage",side_effect=manage), \
+                patch.object(remote_cli,"_tool",return_value="ssh"), \
+                patch.object(remote_cli.subprocess,"call",return_value=0):
+            self.assertEqual(remote_cli._desktop(args,profile),0)
+        self.assertEqual(actions,["desktop.info","desktop.start"])
+        for state in ("requires-local-share","keys-changed","starting","startup-failed"):
+            with patch.object(remote_cli,"_manage",return_value={"result":{"remote":state}}) as submit:
+                self.assertRaises(PermissionError,remote_cli._desktop,args,profile)
+                submit.assert_called_once()
 
     def test_api_does_not_let_weak_or_scoped_keys_manage_access(self):
         with patch.object(api, "API_KEY", "a" * 20), patch.object(api, "DISABLE_AUTH", False):
@@ -319,6 +357,27 @@ class ScopeTests(unittest.TestCase):
             self.ops.validate("api.start", {"args": ["--no-auth"]})
         with patch.object(ctypes.windll.shell32, "IsUserAnAdmin", return_value=False):
             self.assertFalse(self.ops.available() & self.act.REQUIRES_ADMIN)
+
+    def test_ssh_restart_requires_all_enrolled_listeners_owned_by_live_service(self):
+        ps = self.core.psutil = Mock(CONN_LISTEN="LISTEN", Error=OSError)
+        service = ps.win_service_get.return_value
+        service.pid.return_value = 4432
+        service.status.return_value = "running"
+        proc = ps.Process.return_value
+        proc.is_running.return_value = True
+        proc.net_connections.return_value = [
+            SimpleNamespace(status="LISTEN",laddr=SimpleNamespace(port=5020)),
+            SimpleNamespace(status="ESTABLISHED",laddr=SimpleNamespace(port=22))]
+        result = {"serviceStatus":"Running"}
+        check = self.ops._verified_ssh
+        self.assertRaises(RuntimeError, check, result,[22,5020],True,0)
+        self.assertTrue(check(result,[5020],True,0)["verified"])
+        service.pid.side_effect = [4432,4480]
+        self.assertRaises(RuntimeError, check, result,[5020],True,0)
+        service.pid.side_effect = None
+        proc.net_connections.side_effect = OSError()
+        self.assertRaises(RuntimeError, check, result,[5020],True,0)
+        self.assertRaises(RuntimeError, check, {"serviceStatus":"Stopped"},[5020],True,0)
 
     def test_exact_forwarding_targets_and_port_binding(self):
         self.ops.validate("ssh.forwarding", {"enabled": True})

@@ -76,7 +76,7 @@ def run(archive):
         stack.callback(root.destroy)
         ra.show_remote_access(root)
         until(lambda: button("启用桌面操作").instate(["!disabled"]))
-        assert button("允许本次控制").winfo_viewable()
+        assert button("安装并允许本次控制").winfo_viewable()
         assert not button("启用 SSH").winfo_viewable()
         assert not button("停止服务").winfo_viewable()
         assert not any(w.winfo_viewable() for w in widgets(root) if isinstance(w, tk.Text))
@@ -93,6 +93,10 @@ def run(archive):
         button("卸载 Windows-MCP").invoke()
         until(lambda: not button("卸载 Windows-MCP"))
         assert not stub.exists()
+        with patch.object(cs, "session_apps", return_value={42:proc}), \
+                patch.object(ra.filedialog, "askopenfilename", return_value=""):
+            button("离线 ZIP 并允许本次控制").invoke()
+            assert not share.start.called and not download.called
         with patch.object(rt, "install", side_effect=rt.DriverStartupError(rt.DLL_INIT_FAILED)):
             button("启用桌面操作").invoke()
             until(lambda: button("复制诊断").winfo_viewable())
@@ -263,6 +267,19 @@ def run(archive):
         view_only.invoke()
         assert button("允许本次控制").instate(["!disabled"])
         print("View-only grant, disabled toggle while active, handoff and stop OK")
+        count = len(copies)
+        with patch.object(cs, "session_apps", return_value={42:proc}), \
+                patch.object(ra.filedialog, "askopenfilename", return_value=str(archive)):
+            button("离线 ZIP 并允许本次控制").invoke()
+            until(lambda: len(copies) > count)
+            assert copies[-1].startswith("codex -c ")
+            button("停止控制").invoke()
+            until(lambda: share.stop.is_set() and view_only.instate(["!disabled"]))
+        previous = share.start.call_count
+        button("检查 Cua").invoke()
+        until(lambda: button("检查 Cua").instate(["!disabled"]))
+        assert share.start.call_count == previous
+        print("Offline ZIP starts once, cancellation and verify-only do not grant access")
         print("Legacy removal, first-use setup, discovery, approvals, SSH endpoint, all copy modes and stop OK")
 
 

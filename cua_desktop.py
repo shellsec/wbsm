@@ -1,12 +1,13 @@
 """Start the fixed Cua worker via the signed-in user's ordinary Explorer desktop.
 
 The elevated UI still owns consent, the app snapshot and the external MCP pipe.
-Only local, same-image peers talk over fresh, one-use stdio pipes. No commands,
+Only local, verified peers talk over fresh, one-use stdio pipes. No commands,
 paths, credentials or environment blocks are accepted from that pipe.
 """
 from contextlib import contextmanager, ExitStack
 import ctypes as c
 from ctypes import wintypes as w
+import hashlib
 import io
 import msvcrt
 import os
@@ -99,15 +100,17 @@ def _require_active(stop):
 
 
 @contextmanager
-def _launch(ticket, stop):
+def _launch(ticket, stop, *, host=None):
     _require_active(stop)
     windows = _shell()
     args = ["--internal-cua-desktop", str(os.getpid()), ticket]
-    if not getattr(sys, "frozen", False):
+    if host is not None:
+        args = [str(os.getpid()), ticket, hashlib.sha256(Path(sys.executable).read_bytes()).hexdigest()]
+    elif not getattr(sys, "frozen", False):
         args = ["-I", "-S", "-B", str(Path(__file__).resolve()), *args]
     cmd = windows / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
     env = rt.driver_environment(fresh=True)
-    env.update(WBSM_CUA_APP=sys.executable, WBSM_CUA_ARGS=subprocess.list2cmdline(args),
+    env.update(WBSM_CUA_APP=str(host) if host is not None else sys.executable, WBSM_CUA_ARGS=subprocess.list2cmdline(args),
                WBSM_CUA_DIR=str(windows / "System32"))
     with child_start(quiet=True):
         proc = subprocess.Popen([str(cmd), "-NoLogo", "-NoProfile", "-NonInteractive", "-STA",
@@ -134,14 +137,15 @@ def _pipe_file(handle):
 
 
 @contextmanager
-def _peer(pipe, parent_pid=None):
+def _peer(pipe, parent_pid=None, *, host=None):
     pid = w.DWORD()
     get_pid = kernel.GetNamedPipeServerProcessId if parent_pid else kernel.GetNamedPipeClientProcessId
     st.check(get_pid(pipe, c.byref(pid)))
     if not pid.value or (parent_pid and pid.value != parent_pid):
         raise PermissionError("wrong-desktop-peer")
     with _process(pid.value, wait=not parent_pid) as handle:
-        if _image(handle) != _image(w.HANDLE(kernel.GetCurrentProcess())):
+        expected = os.path.normcase(str(host)) if host is not None else _image(w.HANDLE(kernel.GetCurrentProcess()))
+        if _image(handle) != expected:
             raise PermissionError("unexpected-desktop-image")
         with st.process_token(handle.value) as peer, st.process_token(kernel.GetCurrentProcess()) as own:
             elevated, worker = (peer, own) if parent_pid else (own, peer)
@@ -205,6 +209,10 @@ def driver(exe, pid, *, stop=None):
         cua_access.repair_staged_runtime()
     ticket = secrets.token_hex(16)
     with ExitStack() as stack:
+        host = None
+        if getattr(sys, "frozen", False):
+            import cua_access
+            host = stack.enter_context(cua_access.desktop_host())
         pipe = cs.create_pipe(_PREFIX + ticket, sid)
         stream = stack.enter_context(_pipe_file(pipe))
         # A synchronous pending read on a duplex Windows pipe can block a
@@ -213,11 +221,11 @@ def driver(exe, pid, *, stop=None):
         output = stack.enter_context(_pipe_file(reply))
         started = time.monotonic()
         deadline = started + _STARTUP_TIMEOUT
-        launcher = stack.enter_context(_launch(ticket, stop))
+        launcher = stack.enter_context(_launch(ticket, stop, host=host))
         _accept(pipe, stop, deadline, launcher=launcher)
         _accept(reply, stop, deadline, launcher=launcher, output=True)
-        worker = stack.enter_context(_peer(pipe))
-        writer = stack.enter_context(_peer(reply))
+        worker = stack.enter_context(_peer(pipe, host=host))
+        writer = stack.enter_context(_peer(reply, host=host))
         if not kernel.GetProcessId(worker) or kernel.GetProcessId(worker) != kernel.GetProcessId(writer):
             raise PermissionError("mismatched-desktop-streams")
         event = w.HANDLE(kernel.OpenEventW(2, False, _stop_name(ticket)))  # EVENT_MODIFY_STATE

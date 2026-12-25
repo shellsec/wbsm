@@ -140,7 +140,14 @@ def session_inventory(account, share):
     """One permission snapshot for the UI handoff and authenticated management queries."""
     data = inventory(account)
     data.update(controlAllowed=False, remote="requires-local-share")
-    if not share or not account or share.account.casefold() != account.casefold() or not data.get("installed"):
+    if not share or not account or share.account.casefold() != account.casefold():
+        return data
+    if share.state == "armed" and not share.stop.is_set():
+        if share.valid():
+            data.update(remote="armed", permission="view" if share.view_only else "interact",
+                        controlAvailable=False, controlAllowed=False)
+        return data
+    if not data.get("installed"):
         return data
     if failure := startup_failure(share):
         code = f"0x{share.startup_status:08X}" if share.startup_status else "desktop-launch"
@@ -228,6 +235,10 @@ def codex_command(config, name):
 
 def instructions(desktop):
     state = desktop.get("remote")
+    if state == "armed":
+        return ("本次桌面已授权按需启用。用户要求使用桌面时，先查远程管理 status，再提交 desktop.start。"
+                "用同一 operationId 查询结果，desktop.info 返回 waiting 后通过已验证的 SSH 连接。"
+                "无需单独安装，勿重放点击或在聊天中粘贴密钥。")
     if state == "starting":
         return "Cua 正在验收普通桌面，请等待状态变为待接入后再连接。无需重复授权，不要重放操作。"
     if state == "keys-changed":
@@ -473,6 +484,38 @@ class Share:
         self.matches = {}
         self.initialized = False
         self.attempts = 0
+        self._management_grant = None
+
+    @property
+    def delegated(self):
+        return self._management_grant is not None
+
+    def arm(self, current):
+        """Defer this local, in-memory app grant. It cannot survive a desktop change."""
+        if not psutil or not self.apps or not callable(current) or self.state != "starting" or self.stop.is_set():
+            raise PermissionError("A fresh local application grant is required.")
+        self._management_grant = current
+        self.state = "armed"
+        if not self.valid():
+            self.close()
+            self.state = "ended"
+            raise PermissionError("The delegated desktop is no longer available.")
+        threading.Thread(target=self._watch_grant, name="cua-grant", daemon=True).start()
+
+    def _watch_grant(self):
+        while self.state == "armed" and not self.stop.wait(.5):
+            if not self.valid():
+                self.close()
+                break
+        if self.state == "armed":
+            self.state = "ended"
+
+    def activate(self):
+        if self.state != "armed" or not self._management_grant or not self.valid():
+            raise PermissionError("No active desktop grant for this management session.")
+        self.state = "starting"
+        self.startup_started = time.monotonic()
+        self.start()
 
     def valid(self):
         # Only an unanswered approval has a deadline. The grant follows this desktop and app.
@@ -486,6 +529,15 @@ class Share:
             self.enrollment_changed = True
             self.close()
             return False
+        if self._management_grant is not None:
+            try:
+                if (not self._management_grant() or not desktop_open()
+                        or (self.state == "armed" and not any(p.is_running() for p in self.apps.values()))):
+                    self.close()
+                    return False
+            except (OSError, ValueError, RuntimeError, psutil.Error):
+                self.close()
+                return False
         return (not self.stop.is_set()
                 and (self.process is None or self.process.is_running())
                 and (not self.preapproved or self.process is None or in_session(self.apps, self.process))

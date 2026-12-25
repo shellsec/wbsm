@@ -94,12 +94,24 @@ def check(snapshot=lambda name, dialog: None):
         until(lambda: len(copies) == 1)
         payload = copies.pop()
         assert key not in payload and api_key not in payload and json.loads(payload)["remoteManagement"]["keyIncluded"] is False
+        app = SimpleNamespace(pid=235, is_running=lambda:True)
+        with patch.object(ra.cua_session,"session_apps",return_value={app.pid:app}):
+            click("允许 API 启动本次控制")
+            until(lambda: manager.share() and manager.share().state == "armed")
+            session = manager.share()
+            summary = call(key,"status")
+            assert not summary["desktop"]["controlAllowed"]
+            assert "desktop.start" in summary["actions"] and summary["desktop"]["state"] == "armed"
+            assert "desktop.start" in ra.cua_session.instructions({"remote":"armed"})
+            assert not copies
         # Tcl keeps 'after' timers even after the underlying widget is gone.
         # Check the actual Tcl queue, not just Tk's Python callback registry.
         dialog = root._wbsm_remote_window
         pending = set(dialog._pending)
         assert pending
         dialog.destroy()
+        assert session.stop.is_set()
+        assert "desktop.start" not in call(key,"status")["actions"]
         assert pending.isdisjoint(root.tk.call("after", "info"))
         assert call(key, "status")["host"] == info["host"]
         ra.show_remote_access(root, tr=lambda zh, en: en)

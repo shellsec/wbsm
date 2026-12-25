@@ -105,7 +105,7 @@ from pathlib import Path
 try:
     from version import __version__
 except ImportError:
-    __version__ = "1.3.88"
+    __version__ = "1.3.89"
 
 ROOT = Path(__file__).resolve().parent
 # 主程序：有 main.py 时用当前 Python 跑 CLI，避免拉起需 UAC 的 GUI exe（WinError 740）
@@ -752,6 +752,20 @@ def task_approval_required():
 _principal = ContextVar("wbsm_principal", default=None)
 _management_key = ContextVar("wbsm_management_key", default=None)
 _management_slots = threading.BoundedSemaphore(2)
+MANAGEMENT_POSTS = {
+    "desktop.install": "Install and verify Cua. Start only an existing local grant in armed state.",
+    "desktop.verify": "Verify the managed Cua driver without granting desktop access.",
+    "desktop.start": "Start an armed Cua session. Install if missing. Existing sessions are reused.",
+    "desktop.stop": "Revoke the current desktop grant and stop sharing. Leave SSH running.",
+    "desktop.info": "Read Cua setup, diagnostics and the current desktop connection state.",
+    "browser.install": "Install and test the browser under the enrolled SSH account.",
+    "browser.verify": "Verify the managed browser under the enrolled SSH account.",
+    "browser.start": "Enable browser captures.",
+    "browser.stop": "Stop new browser captures.",
+    "browser.info": "Read browser runtime status.",
+    "ssh.start": "Start the OpenSSH service and verify its local TCP listeners.",
+    "ssh.restart": "Restart OpenSSH and verify its local TCP listeners. SSH sessions may disconnect.",
+}
 
 
 def management_available():
@@ -768,6 +782,8 @@ def management_request(body):
             not isinstance(body.get("action"), str) or not isinstance(body.get("args", {}), dict)):
         raise HTTPException(status_code=400, detail="Expected action, optional args object and optional operation id.")
     action = body["action"]
+    if "id" in body and (not isinstance(body["id"], str) or not re.fullmatch("[0-9a-f]{32}",body["id"])):
+        raise HTTPException(status_code=400, detail="Use 32 lowercase hexadecimal characters for the operation ID.")
     if action in {"api.stop", "api.restart", "api.sync"}:
         raise HTTPException(status_code=409, detail="Use management over SSH to change the API process itself.")
     if task_approval_required() and action not in {
@@ -787,6 +803,9 @@ def management_request(body):
         result = json.loads(process.stdout)
         if process.returncode or not isinstance(result, dict):
             raise ValueError()
+        if action == "status" and isinstance(result.get("actions"),list):
+            result["postPaths"] = {name: "/remote-access/" + name.replace(".", "/")
+                                   for name in MANAGEMENT_POSTS if name in result["actions"]}
         return result
     except (ValueError, OSError, subprocess.SubprocessError):
         raise HTTPException(status_code=503, detail="Management bridge unavailable. Verify the running WBSM instance.")
@@ -798,6 +817,9 @@ MANAGEMENT_TOOL = {
     "name": "manage_remote_access",
     "description": ("Read status first for available management actions and allowed paths, ports and destinations. "
                     "Only submit changes explicitly requested by the user. Poll operation with args.id. "
+                    "Use desktop.start for an armed app grant, desktop.install for setup, desktop.info for readiness. "
+                    "Use browser.install or browser.verify for Playwright. ssh.restart may disconnect SSH. "
+                    "Reuse the same operation id on a lost response. Never repeat a restart to check it. "
                     "Use SSH for API recovery. Never pass credentials in arguments."),
     "inputSchema": {"type": "object", "required": ["action"], "additionalProperties": False, "properties": {
         "action": {"type": "string", "description": "status, history, operation, or an action returned by status"},
@@ -1478,6 +1500,11 @@ DOCS_HTML = r"""<!DOCTYPE html>
   <tr><td><span class="method get">GET</span></td><td><code>/host/diagnostics</code></td><td>Read-only host diagnostics (authentication required)</td></tr>
   <tr><td>GET</td><td><code>/capabilities</code></td><td>Execution inventory</td></tr>
   <tr><td>GET</td><td><code>/task-runs</code></td><td>Run history and approvals</td></tr>
+  <tr><td>GET</td><td><code>/remote-access/status</code></td><td>可用操作和地址 · custom X-API-Key + X-WBSM-Management-Key via loopback or HTTPS</td></tr>
+  <tr><td>POST</td><td><code>/remote-access/desktop/{install,verify,start,info,stop}</code></td><td>Cua 安装、验收、按本次授权启用、查询、停止</td></tr>
+  <tr><td>POST</td><td><code>/remote-access/browser/{install,verify,start,info,stop}</code></td><td>Browser runtime and capture controls</td></tr>
+  <tr><td>POST</td><td><code>/remote-access/ssh/{start,restart}</code></td><td>启动或重启 OpenSSH 并核验监听，可能断开 SSH</td></tr>
+  <tr><td>GET</td><td><code>/remote-access/operations/{id}</code></td><td>查询结果 · Track a 202 using its operationId</td></tr>
   <tr><td><span class="method get">GET</span> <span class="method post">POST</span></td><td><code>/program/update</code></td><td>Check or request a WBSM program update</td></tr>
   <tr><td><span class="method get">GET</span></td><td><code>/program/update/status?id=…</code></td><td>Track an update across restart. Omit id to see the latest request.</td></tr>
   <tr><td><span class="method get">GET</span></td><td><code>/list</code></td><td>列出脚本</td></tr>
@@ -1879,7 +1906,22 @@ def create_app():
     def management_response(body, api_key):
         require_api_key(api_key)
         result = management_request(body)
-        return JSONResponse(result, status_code=result.get("status", 200), headers={"Cache-Control": "no-store"})
+        headers = {"Cache-Control": "no-store"}
+        if result.get("status") == 202 and result.get("operationId"):
+            headers.update({"Location": "/remote-access/operations/" + result["operationId"], "Retry-After": "2"})
+        return JSONResponse(result, status_code=result.get("status", 200), headers=headers)
+
+    def register_management_post(action, description):
+        path = "/remote-access/" + action.replace(".", "/")
+        @app.post(path, name=action, summary=description, responses={202: {"description":"Poll Location for result"}})
+        def submit(body: dict = Body(None), x_api_key: str = Header(None, alias="X-API-Key")):
+            require_api_key(x_api_key)
+            if body is not None and set(body) - {"id"}:
+                raise HTTPException(status_code=400, detail="Only an optional operation id is accepted.")
+            return management_response({"action":action, **(body or {})}, x_api_key)
+
+    for action, description in MANAGEMENT_POSTS.items():
+        register_management_post(action, description)
 
     @app.get("/remote-access/status")
     def access_status(x_api_key: str = Header(None, alias="X-API-Key")):

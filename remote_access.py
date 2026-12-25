@@ -1999,7 +1999,7 @@ def show_remote_access(parent, get_public_ip=lambda: None, *, get_task_api=None,
     refresh_cua, stop_cua, get_share, get_desktop_endpoint = cua_ui.attach(
         dialog, connection, lambda:current_service_status, can_share, copy_text,
         lambda:current_handoff(connection) if connection else None,
-        refresh_preview, desktop_endpoints, extras=details, endpoint_row=endpoint_row, tr=tr)
+        refresh_preview, desktop_endpoints, extras=details, endpoint_row=endpoint_row, tr=tr, manager=manager)
     if manager:
         manager.share = get_share
         last_management = None
@@ -2010,6 +2010,7 @@ def show_remote_access(parent, get_public_ip=lambda: None, *, get_task_api=None,
             event = (service, service.last_event, service.active) if service else None
             if event != last_management and refresh_service.instate(["!disabled"]) and not browser_busy:
                 last_management = event
+                refresh_cua()
                 if service and not service.active and service.last_event:
                     start("status")
             refresh_management()
