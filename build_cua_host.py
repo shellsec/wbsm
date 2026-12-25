@@ -6,6 +6,7 @@ import subprocess
 import sys
 
 from cua_runtime import BUILDS, PREVIOUS_BUILDS
+from version import __version__
 
 
 def build(destination):
@@ -21,9 +22,11 @@ def build(destination):
     if not all(len(bytes.fromhex(pair)) == 64 for pair in pairs):
         raise ValueError("Invalid Cua checksums")
     pins = dest / "CuaPins.cs"
-    pins.write_text("internal static class CuaPins { internal static readonly string[] Pairs = {"
+    pins.write_text('internal static class CuaPins { internal const string Version = "' + __version__ +
+                    '"; internal static readonly string[] Pairs = {'
                     + ",".join('"' + pair + '"' for pair in pairs) + "}; }\n", encoding="ascii")
     subprocess.run([str(compiler), "/nologo", "/target:winexe", "/platform:anycpu", "/optimize+",
+                    "/reference:System.Windows.Forms.dll", "/reference:System.Drawing.dll",
                     "/debug-", "/warnaserror+", "/out:" + str(host), str(source), str(pins)],
                    cwd=dest, check=True)
     digest = hashlib.sha256(host.read_bytes()).hexdigest()

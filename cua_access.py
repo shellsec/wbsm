@@ -26,19 +26,33 @@ _READ_EXECUTE = 0x1200A9  # FILE_GENERIC_READ | FILE_GENERIC_EXECUTE
 
 
 @contextmanager
-def desktop_host():
+def desktop_host(*, sample=False):
     """Stage only the bundled helper in a new, read/execute-only user directory."""
     import cua_session as cs
-    from _wbsm_cua_host import SHA256
     sid, elevated = cs.identity()
-    if not elevated or not re.fullmatch(r"S-1-[0-9-]+", sid):
+    if (not elevated and not sample) or not re.fullmatch(r"S-1-[0-9-]+", sid):
         raise PermissionError("Unexpected desktop owner")
-    source = Path(sys._MEIPASS) / "cua-host" / "WBSM.CuaHost.exe"
-    if not rt._regular(source, stat.S_ISREG) or not 0 < source.stat().st_size < 1024 * 1024:
-        raise PermissionError("desktop-host-corrupt")
-    payload = source.read_bytes()
-    if hashlib.sha256(payload).hexdigest() != SHA256:
-        raise PermissionError("desktop-host-corrupt")
+    with ExitStack() as sources:
+        if sample and not getattr(sys, "frozen", False) and not hasattr(sys, "_MEIPASS"):
+            # Source checkout only. Release builds always use the embedded pin.
+            import tempfile
+            import build_cua_host
+            folder = sources.enter_context(tempfile.TemporaryDirectory(prefix="wbsm-cua-build-"))
+            source = build_cua_host.build(folder)
+            digest = hashlib.sha256(source.read_bytes()).hexdigest()
+        else:
+            from _wbsm_cua_host import SHA256
+            source = Path(sys._MEIPASS) / "cua-host" / "WBSM.CuaHost.exe"
+            digest = SHA256
+        if not rt._regular(source, stat.S_ISREG) or not 0 < source.stat().st_size < 1024 * 1024:
+            raise PermissionError("desktop-host-corrupt")
+        with _pin(source):
+            payload = source.read_bytes()
+            if hashlib.sha256(payload).hexdigest() != digest:
+                raise PermissionError("desktop-host-corrupt")
+            if not elevated:
+                yield source
+                return
     root = rt.home()
     folder = root / ("wbsm-cua-" + secrets.token_hex(16))
     app = folder / source.name
@@ -60,7 +74,7 @@ def desktop_host():
                     with out:
                         out.write(payload)
                     with _pin(app):
-                        if hashlib.sha256(app.read_bytes()).hexdigest() != SHA256:
+                        if hashlib.sha256(app.read_bytes()).hexdigest() != digest:
                             raise PermissionError("desktop-host-corrupt")
                         yield app
                 finally:

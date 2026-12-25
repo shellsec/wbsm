@@ -1,6 +1,7 @@
 """Exercise a disposable packaged instance, including actual SSH-independent API recovery."""
 from contextlib import ExitStack
 import ctypes
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -11,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from types import SimpleNamespace
 import urllib.request
 from urllib.error import HTTPError
 from unittest.mock import Mock, patch
@@ -58,6 +60,15 @@ def live_desktop(folder, archive, mgr, info, http, submit):
             assert session.stop.is_set() and session.state=="ended"
             assert "desktop.start" not in http("/remote-access/status")["actions"]
             print("HTTP -> pinned Cua install -> authorized read-only application -> screenshot -> reconnect -> HTTP stop OK",flush=True)
+            session = cua_session.Share(info["account"], lambda name:name==info["account"], apps={},test_window=True)
+            session.arm(mgr.active)
+            assert http("/remote-access/status")["desktop"]["testWindow"]
+            started = submit("desktop/start")
+            assert started["testWindow"] and started["captureVerified"] and started["permission"] == "view"
+            assert not started["controlAllowed"] and http("/remote-access/status")["desktop"]["captureVerified"]
+            smoke_cua.check_sample(session, stop=lambda:submit("desktop/stop"))
+            assert "desktop.start" not in http("/remote-access/status")["actions"]
+            download.assert_called_once()
     finally:
         if session:
             session.close()
@@ -72,7 +83,6 @@ def live_desktop(folder, archive, mgr, info, http, submit):
 
 def restart_loopback(folder, ssh, mgr, info, submit):
     from smoke_management import loopback
-    from types import SimpleNamespace
     path = folder / "loopback"
     path.mkdir()
     service = SimpleNamespace()
@@ -107,7 +117,8 @@ def check(binary, archive=None, ssh=None):
             sock.bind(("127.0.0.1", 0))
             port = sock.getsockname()[1]
         script = core.API_SERVER_SCRIPT_NAME
-        data = CArchiveReader(str(binary)).extract(script)
+        package = CArchiveReader(str(binary))
+        data = package.extract(script)
         assert data == (ROOT / script).read_bytes()
         # The fixture changes only the default port to avoid a live WBSM instance.
         text = data.replace(b'default=8765, help="Port"', f'default={port}, help="Port"'.encode())
@@ -116,6 +127,15 @@ def check(binary, archive=None, ssh=None):
         bundle = folder / "bundled"
         bundle.mkdir()
         (bundle / script).write_bytes(text)
+        # Recreate the packaged companion and verify its independently embedded pin.
+        # The test process emulates the GUI's _MEIPASS while running the real API.
+        if archive:
+            helper = package.extract("cua-host\\WBSM.CuaHost.exe")
+            pin = hashlib.sha256(helper).hexdigest()
+            assert pin in package.open_embedded_archive("PYZ.pyz").extract("_wbsm_cua_host").co_consts
+            (bundle / "cua-host").mkdir()
+            (bundle / "cua-host" / "WBSM.CuaHost.exe").write_bytes(helper)
+            stack.enter_context(patch.dict(sys.modules, {"_wbsm_cua_host": SimpleNamespace(SHA256=pin)}))
         api = secrets.token_urlsafe(32)
         config = folder / "api_config.json"
         config.write_text(json.dumps(dict(auth=dict(key=api, enabled=True))))

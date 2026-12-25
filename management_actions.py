@@ -167,7 +167,8 @@ class Operations:
                             "controlAllowed": desktop["controlAllowed"], "permission": desktop.get("permission"),
                             "state": ("not-shared" if desktop["remote"] == "requires-local-share" else desktop["remote"]),
                             "interactiveDesktop": desktop.get("interactiveDesktop", False),
-                            **{k: desktop[k] for k in ("startupAttempt", "startupDiagnostics") if k in desktop}}}
+                            **{k: desktop[k] for k in ("startupAttempt", "startupDiagnostics", "testWindow",
+                                                        "captureVerified", "captureDiagnostics") if k in desktop}}}
 
     def validate(self, action, args):
         if action not in self.available():

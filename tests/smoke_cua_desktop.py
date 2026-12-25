@@ -98,6 +98,10 @@ def elevated_check(root):
                 assert prepare.call_args.args[0] is True
                 assert worker.call_count >= 6, worker.call_count
                 assert not cua_access.repair_staged_runtime(), "Duplicate ACL repair"
+                sample = cs.Share(account, lambda name:name==account, apps={}, test_window=True)
+                sample.start()
+                smoke_cua.check_sample(sample)
+                assert not list(root.glob("wbsm-cua-*")), "Temporary sample helper left behind"
                 print("Elevated parent, delayed Explorer return, normal desktop helper, SSH and scoped Cua passed.", flush=True)
         except BaseException:
             traceback.print_exc(file=out)

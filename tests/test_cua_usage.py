@@ -1,5 +1,6 @@
 """Live Cua session boundaries. Only mocks or a dedicated test application are used."""
 from contextlib import ExitStack, nullcontext
+import io
 import json
 import os
 from pathlib import Path
@@ -70,6 +71,75 @@ class SessionTests(unittest.TestCase):
         with patch.object(rt, "driver_rpc") as rpc:
             self.assertTrue(self.call(view=1,actions=[{"click":{"row":0}}])["isError"])
             rpc.assert_not_called()
+
+    def test_input_toolbar_and_preview_are_never_normal_direct_targets(self):
+        windows = []
+        for i, name in enumerate(("wind_input.exe", "TextInputHost.exe", "WBSM.CuaHost.exe", "notepad.exe")):
+            p = Mock(pid=i + 4)
+            p.name.return_value = name
+            p.is_running.return_value = True
+            windows.append((p, name))
+        with patch.object(self.cs, "windows", return_value=windows):
+            self.assertEqual(self.cs.session_apps(), {7: windows[-1][0]})
+
+    def test_preview_requires_a_separate_empty_grant_and_cannot_accept_input(self):
+        for scope in (None, {123:self.proc}):
+            with self.assertRaises(ValueError):
+                self.cs.Share("wbsm-test",lambda _: True, apps=scope, test_window=True)
+        check = self.cs.Share("wbsm-test", lambda _:True, apps={}, test_window=True)
+        self.assertTrue(check.view_only)
+        self.assertTrue(check.preapproved)
+        self.assertFalse(self.cs.Share("wbsm-test",lambda _:True, apps={}).test_window)
+        check.apps = {123:self.proc}
+        check.process = self.proc
+        check.initialized = True
+        self.share = check
+        self.assertTrue(self.call(actions=[{"type":"hello"}])["isError"])
+        self.spawn.assert_not_called()
+
+    def test_capture_disconnect_reports_only_fixed_labels_and_code(self):
+        s = self.share
+        s._connect(self.proc,False)
+        s.driver.stdout = io.BytesIO(b'not-json PRIVATE-DATA\n')
+        with patch.object(rt,"exit_status",return_value=0xC0000005):
+            error = self.call()
+        self.assertTrue(error["isError"])
+        self.assertTrue(s.need_view)
+        self.assertNotIn("PRIVATE-DATA",json.dumps(error))
+        with patch.object(self.cs, "inventory", return_value=dict(installed=True)):
+            details = self.cs.session_inventory(s.account,s)["captureDiagnostics"]
+        self.assertEqual(details["stage"],"capture")
+        self.assertEqual(details["reason"],"invalid-json")
+        self.assertEqual(details["workerExit"], "0xC0000005")
+        self.assertNotIn("PRIVATE-DATA",json.dumps(details))
+        self.assertIs(s.process,self.proc)
+        with patch.object(rt, "driver_rpc", return_value={"id":5,"result":self.cs.result("Observed")}):
+            self.assertFalse(self.call()["isError"])
+        self.assertIsNone(s.capture_diagnostics)
+
+    def test_tool_error_keeps_binding_without_copying_screen_text_to_status(self):
+        s = self.share
+        s._connect(self.proc, False)
+        worker = s.driver
+        with patch.object(rt, "driver_rpc", return_value=dict(result=self.cs.result("sensitive text", True))):
+            self.assertTrue(self.call()["isError"])
+        self.assertEqual(s.capture_diagnostics["reason"], "tool-error")
+        self.assertNotIn("sensitive text", json.dumps(s.capture_diagnostics))
+        self.assertIs(s.driver, worker)
+        self.assertIs(s.process, self.proc)
+        self.assertTrue(s.need_view)
+
+    def test_no_pixels_or_corrupt_image_cannot_pass_the_preview(self):
+        s = self.share
+        s._connect(self.proc, False)
+        for reply in ({"content":[]}, {"isError":True, "content":[{"type":"text","text":"secret"}]},
+                      {"content":[{"type":"image","data":"bad"}]}):
+            with patch.object(rt, "driver_rpc", return_value=dict(result=reply)):
+                with self.assertRaisesRegex(RuntimeError,"capture"):
+                    s._check_frame()
+                self.assertFalse(s.capture_verified)
+                self.assertNotIn("secret",json.dumps(s.capture_diagnostics))
+                self.assertEqual(s.capture_diagnostics["stage"], "capture")
 
     def test_hung_action_is_never_replayed_and_new_observation_recovers(self):
         s = self.share

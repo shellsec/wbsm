@@ -85,6 +85,56 @@ def test_window(folder, control, long_idle):
     root.mainloop()
 
 
+def check_sample(share, *, stop=None):
+    """Exercise the externally visible contract without reading any other window."""
+    deadline = time.monotonic() + 100
+    def wait_for(state):
+        while share.state != state:
+            assert not share.error and time.monotonic() < deadline, (share.state, share.startup_diagnostics, share.error)
+            time.sleep(.06)
+
+    try:
+        wait_for("waiting")
+        target = share.process
+        assert share.test_window and share.capture_verified and share.view_only
+        assert not share.can_control and share.apps == {target.pid:target} and target.is_running()
+        requests = [
+            ("initialize", dict(protocolVersion="2025-06-18", capabilities={}, clientInfo=dict(name="test", version="1"))),
+            ("notifications/initialized", {}),
+            ("tools/list", {}),
+            ("tools/call",dict(name="computer",arguments={"actions":[]})),
+            ("tools/call",dict(name="find_app",arguments={"query":"other"})),
+            ("tools/call",dict(name="computer",arguments={"image_only":True,"format":"png","max_width":880})),
+        ]
+        lines = []
+        for n, (method, params) in enumerate(requests, 1):
+            message = dict(jsonrpc="2.0",method=method,params=params)
+            if n != 2:
+                message["id"] = n
+            lines.append(json.dumps(message)+"\n")
+        command = cs.client_args(share.name)
+        for _ in range(2):
+            result = subprocess.run(command,input="".join(lines).encode(),capture_output=True,timeout=48,
+                                    creationflags=subprocess.CREATE_NO_WINDOW)
+            assert result.returncode == 0, result.returncode
+            replies = [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
+            assert [r["id"] for r in replies] == [1,3,4,5,6]
+            assert "test window already bound" in replies[0]["result"]["instructions"]
+            tools = replies[1]["result"]["tools"]
+            assert [t["name"] for t in tools] == ["computer"]
+            assert "actions" not in tools[0]["inputSchema"]["properties"]
+            assert all(r["result"]["isError"] for r in replies[2:4])
+            rt.check_test_frame(replies[4]["result"])
+            wait_for("waiting")
+            assert share.process == target and not share.control
+        (stop or share.close)()
+        wait_for("ended")
+        assert not target.is_running()
+        print("Read-only diagnostic window, verified PNG twice, input/switch denied, reconnect and cleanup OK",flush=True)
+    finally:
+        share.close()
+
+
 def check_share(folder, account, target, control, direct=False, long_idle=False, *, existing=None, stop=None):
     replies = queue.Queue()
     notifications = []

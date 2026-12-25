@@ -90,7 +90,8 @@ $windows=[Activator]::CreateInstance([Type]::GetTypeFromCLSID([guid]'9BA05972-F6
 $hwnd=0
 $desktop=$windows.FindWindowSW(0,$null,8,[ref]$hwnd,1)
 if (-not $desktop.Document.Application) {exit 2}
-$desktop.Document.Application.ShellExecute($env:WBSM_CUA_APP,$env:WBSM_CUA_ARGS,$env:WBSM_CUA_DIR,'open',0)
+$show = if ($env:WBSM_CUA_SAMPLE -eq '1') {4} else {0}
+$desktop.Document.Application.ShellExecute($env:WBSM_CUA_APP,$env:WBSM_CUA_ARGS,$env:WBSM_CUA_DIR,'open',$show)
 """
 
 
@@ -100,21 +101,29 @@ def _require_active(stop):
 
 
 @contextmanager
-def _launch(ticket, stop, *, host=None):
+def _launch(ticket, stop, *, host=None, sample=False):
     _require_active(stop)
-    windows = _shell()
+    direct = sample and not cs.identity()[1]
+    windows = Path(os.environ["SystemRoot"]) if direct else _shell()
+    if sample and host is None:
+        raise PermissionError("missing-sample-host")
     args = ["--internal-cua-desktop", str(os.getpid()), ticket]
     if host is not None:
-        args = [str(os.getpid()), ticket, hashlib.sha256(Path(sys.executable).read_bytes()).hexdigest()]
+        # A venv's sys.executable may be a redirector, not the image that owns this pipe.
+        owner = (_image(w.HANDLE(kernel.GetCurrentProcess())) if sample else sys.executable)
+        args = [str(os.getpid()), ticket, hashlib.sha256(Path(owner).read_bytes()).hexdigest()]
+        if sample:
+            args.append("sample")
     elif not getattr(sys, "frozen", False):
         args = ["-I", "-S", "-B", str(Path(__file__).resolve()), *args]
     cmd = windows / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
     env = rt.driver_environment(fresh=True)
     env.update(WBSM_CUA_APP=str(host) if host is not None else sys.executable, WBSM_CUA_ARGS=subprocess.list2cmdline(args),
-               WBSM_CUA_DIR=str(windows / "System32"))
-    with child_start(quiet=True):
-        proc = subprocess.Popen([str(cmd), "-NoLogo", "-NoProfile", "-NonInteractive", "-STA",
-                                 "-Command", _LAUNCH], cwd=cmd.parent, env=env, stdin=subprocess.DEVNULL,
+               WBSM_CUA_DIR=str(windows / "System32"), WBSM_CUA_SAMPLE="1" if sample else "0")
+    command = [str(host), *args] if direct else [str(cmd), "-NoLogo", "-NoProfile", "-NonInteractive",
+                                                 "-STA", "-Command", _LAUNCH]
+    with child_start(quiet=not direct):
+        proc = subprocess.Popen(command, cwd=cmd.parent, env=env, stdin=subprocess.DEVNULL,
                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                 creationflags=subprocess.CREATE_NO_WINDOW)
     with proc:
@@ -137,7 +146,7 @@ def _pipe_file(handle):
 
 
 @contextmanager
-def _peer(pipe, parent_pid=None, *, host=None):
+def _peer(pipe, parent_pid=None, *, host=None, sample=False):
     pid = w.DWORD()
     get_pid = kernel.GetNamedPipeServerProcessId if parent_pid else kernel.GetNamedPipeClientProcessId
     st.check(get_pid(pipe, c.byref(pid)))
@@ -149,7 +158,7 @@ def _peer(pipe, parent_pid=None, *, host=None):
             raise PermissionError("unexpected-desktop-image")
         with st.process_token(handle.value) as peer, st.process_token(kernel.GetCurrentProcess()) as own:
             elevated, worker = (peer, own) if parent_pid else (own, peer)
-            if not st.number(elevated, 20):
+            if not st.number(elevated, 20) and not (sample and host and not parent_pid and st.standard(own)):
                 raise PermissionError("invalid-desktop-owner")
             st.validate_worker(elevated, worker)
         yield handle
@@ -190,6 +199,47 @@ def _accept(pipe, stop, deadline, *, launcher=None, output=False):
     if launcher is not None and launcher.poll() is None:
         raise TimeoutError("shell-launch-timeout")
     raise TimeoutError("desktop-helper-timeout")
+
+
+@contextmanager
+def sample_window(stop):
+    """Only a locally selected empty scope may create this private, view-only window."""
+    import cua_access
+    ticket = secrets.token_hex(16)
+    sid, elevated = cs.identity()
+    with ExitStack() as stack:
+        host = stack.enter_context(cua_access.desktop_host(sample=True))
+        pipe = cs.create_pipe(_PREFIX + ticket, sid)
+        stream = stack.enter_context(_pipe_file(pipe))
+        deadline = time.monotonic() + _STARTUP_TIMEOUT
+        launcher = stack.enter_context(_launch(ticket, stop, host=host, sample=True))
+        _accept(pipe, stop, deadline, launcher=launcher)
+        peer = stack.enter_context(_peer(pipe, host=host, sample=True))
+        pid = kernel.GetProcessId(peer)
+        if not pid or (not elevated and pid != launcher.pid):
+            raise PermissionError("unexpected-sample-process")
+        cancel = w.HANDLE(kernel.OpenEventW(2, False, _stop_name(ticket)))
+        st.check(cancel)
+        stack.callback(kernel.CloseHandle, cancel)
+        try:
+            while time.monotonic() < deadline:
+                _require_active(stop)
+                count = w.DWORD()
+                st.check(kernel.PeekNamedPipe(pipe, None, 0, None, c.byref(count), None))
+                if count.value:
+                    if stream.read(1) != b"\x01":
+                        raise PermissionError("invalid-sample-ready")
+                    process = cs.psutil.Process(pid)
+                    if (kernel.WaitForSingleObject(peer, 0) != 258 or not st.standard_target(pid)
+                            or not process.is_running()):
+                        raise PermissionError("invalid-sample-process")
+                    yield process
+                    return
+                stop.wait(.06)
+            raise TimeoutError("sample-window-timeout")
+        finally:
+            kernel.SetEvent(cancel)
+            kernel.WaitForSingleObject(peer, 3000)
 
 
 @contextmanager

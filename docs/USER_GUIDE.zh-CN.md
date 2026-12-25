@@ -469,6 +469,10 @@ python .\remote_cli.py office --manage history
 
 ### 用 Cua 远程查看或操作一个应用
 
+**验证截图通道**。若授权时没有普通应用可用，WBSM 会在已登录、未锁定的桌面打开只读测试窗口。输入法工具栏不算业务应用。已预授权的会话可以远程调用 `desktop.start`。WBSM 先验证 Cua 生成的 PNG，再进入「待接入」。当 `desktop.info` 同时返回 `testWindow: true` 和 `captureVerified: true`，直接调用 `computer({})` 即可取得该窗口截图。
+
+测试窗口只显示主机名、版本和时间，禁止点击、输入和切换应用。关闭它即可停止测试。若要操作业务应用，先打开对应窗口并重新授权。取图失败时可查看「复制诊断」或 `captureDiagnostics`，记录失败阶段、分类和可取得的退出码。连接中断后只对原应用重新观察，不要重复提交上次输入。
+
 1. 在已解锁的目标桌面上打开普通权限的应用。只做巡检时，勾选「远程运维 → 更多设置 → 仅查看」，然后点「允许本次查看并复制 Codex 命令」。要点击和输入时，用默认的「允许本次控制并复制 Codex 命令」。
 2. 在开发机运行复制的命令，或在已登记的别名下调用 `python remote_cli.py office --manage desktop.info`。只有 `remote=waiting` 时才能用 `--desktop` 接入。看到 `connected` 时继续使用已有客户端。
 3. `permission=discover` 时用 `find_app` 按名称查找并用 `request_app` 绑定一个应用。查看用 `view`。确需操作且 `controlAllowed=true` 时才申请 `interact`。以批准结果为准，绑定后仅剩 `computer` 工具。

@@ -423,6 +423,10 @@ For keys, folders and logs, pass the returned `nextOffset` as `{"offset":32}` to
 
 ### Inspect or control one app with Cua
 
+**Test the capture path.** When no eligible app is open at authorization time, WBSM opens its own read-only test window on the signed-in, unlocked desktop. Input method toolbars are excluded. An armed grant can be started remotely with `desktop.start`. WBSM validates a real PNG from Cua before it reports that the test window is ready. When `desktop.info` returns both `testWindow: true` and `captureVerified: true`, call `computer({})` directly to capture that window.
+
+The test window shows only the host name, version and time. It rejects clicks, typing and application changes. Close it to end the test. To work in another app, open it and grant a new session. If a capture fails, check Copy Diagnostics or `captureDiagnostics` for the failure stage, category and any available exit code. After a disconnect, inspect the same app again before proceeding. Never replay uncertain input.
+
 1. Open a standard-user app on the unlocked target desktop. For inspection, select **Remote Access → More → View only**, then **Allow viewing & copy Codex command**. For clicks or typing, use the default **Allow & copy Codex command**.
 2. Run the copied command on the controller or check the enrolled alias with `python remote_cli.py office --manage desktop.info`. Use `--desktop` only when `remote=waiting`. For `connected`, use the existing client.
 3. With `permission=discover`, search by name with `find_app` and bind one app with `request_app`. Ask for `view` to inspect it. Request `interact` only for authorized changes when `controlAllowed=true`. Respect the returned permission. Only `computer` remains after binding.

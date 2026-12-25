@@ -280,6 +280,32 @@ def run(archive):
         until(lambda: button("检查 Cua").instate(["!disabled"]))
         assert share.start.call_count == previous
         print("Offline ZIP starts once, cancellation and verify-only do not grant access")
+        count = len(copies)
+        def sample_ready():
+            restart()
+            share.process, share.test_window, share.capture_verified = proc, True, True
+            share.view_only, share.can_control, share.capture_diagnostics = True, False, None
+        share.start.side_effect = sample_ready
+        with patch.object(cs, "session_apps", return_value={}):
+            button("允许本次控制").invoke()
+            until(lambda: len(copies) > count)
+        assert cs.Share.call_args.kwargs["test_window"] and cs.Share.call_args.kwargs["apps"] == {}
+        button("复制 AI 接入信息").invoke()
+        until(lambda: len(copies) > count+1)
+        sample = json.loads(copies[-1])
+        details = sample["desktopEnvironment"]
+        assert details["testWindow"] and details["captureVerified"] and details["permission"] == "view"
+        assert not details["controlAllowed"] and "只读测试窗口" in sample["aiInstructions"]
+        assert "computer({})" in sample["aiInstructions"]
+        share.capture_diagnostics = {"stage":"capture", "reason":"driver-eof"}
+        until(lambda: button("复制诊断").winfo_viewable())
+        button("复制诊断").invoke()
+        assert json.loads(copies.pop()) == share.capture_diagnostics
+        share.capture_diagnostics = None
+        until(lambda: not button("复制诊断").winfo_viewable())
+        button("停止控制").invoke()
+        until(lambda: share.stop.is_set() and view_only.instate(["!disabled"]))
+        print("No eligible app: only the read-only diagnostic window, AI handoff and error recovery OK")
         print("Legacy removal, first-use setup, discovery, approvals, SSH endpoint, all copy modes and stop OK")
 
 

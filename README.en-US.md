@@ -211,6 +211,10 @@ Send a unique `id` of 32 lowercase hexadecimal characters for each new operation
 
 ### Built-in Cua desktop tool
 
+**Testing a screenshot.** Keep the desktop signed in and unlocked. Choose **Allow viewing** or use `desktop.start` with an armed grant. If no eligible standard app was open at authorization, WBSM opens a read-only test window showing the host, WBSM version and time. Input toolbars are excluded from automatic discovery. WBSM checks a real PNG from Cua before reporting **Waiting**. When `desktop.info` returns `testWindow: true` and `captureVerified: true`, call `computer({})` directly.
+
+The test window accepts no input or app switching. Close it or stop sharing to end the session. To control a real app, open it first and grant a new session. For capture failures, **Copy diagnostics** and `captureDiagnostics` report the stage, error category and available exit code without window contents.
+
 1. **Target PC**. Open the application first and leave the desktop unlocked. In **Remote Access**, select a reachable SSH address and port if several are listed, then click **Install & allow control** on first use. WBSM verifies the driver, starts sharing and copies the command. On later visits select **Allow & copy Codex command**. Keep the window open.
 2. **Controller**. Paste the command into PowerShell and press Enter. Ask the new Codex CLI session to find the application and perform the task. If the machines do not share a clipboard, transfer the command privately. Do not publish or persist it.
 

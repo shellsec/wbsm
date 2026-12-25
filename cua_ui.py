@@ -42,6 +42,8 @@ def attach(dialog, connection, service, authorized, copy, handoff, display, endp
         if setup_failure:
             return setup_failure
         if share and share.account == connection.get("account"):
+            if isinstance(getattr(share, "capture_diagnostics", None), dict):
+                return share.capture_diagnostics
             return cs.startup_failure(share)
 
     def copy_diagnostic():
@@ -64,6 +66,13 @@ def attach(dialog, connection, service, authorized, copy, handoff, display, endp
             "recover": tr("恢复连接", "Recovery"),
         }.get(details.get("stage"), "Cua")
         diagnostic.pack(side="left", padx=(0,5))
+        if details.get("stage") in ("capture", "input", "sample-window"):
+            code = details.get("reason", "capture")
+            status.set(tr("取图未通过", "Capture failed") if details.get("stage") != "input" else
+                       tr("操作结果未知", "Action outcome unknown"))
+            hint.set(tr(f"请保持普通窗口可见并点「复制诊断」（{code}）。不要重复点击或输入。",
+                        f"Keep the window visible and copy diagnostics ({code}). Do not replay input."))
+            return
         desktop = details.get("results", {}).get("desktop")
         if desktop:
             status.set({
@@ -192,8 +201,8 @@ def attach(dialog, connection, service, authorized, copy, handoff, display, endp
             hint.set(tr("本次远程共享仅允许查看和截图，禁止点击和输入。用完点「停止控制」。",
                         "This remote share allows viewing and screenshots only. Click Stop control when done."))
         else:
-            hint.set(tr("先打开应用。通过 SSH 控制一个普通应用，不限时，可重连。用完点「停止控制」。",
-                        "Open the app first. Control one app over SSH and reconnect without a time limit. Click Stop control when finished."))
+            hint.set(tr("先打开目标应用。没有可用普通应用时，只共享 WBSM 测试窗口。用完点「停止控制」。",
+                        "Open the target first. With no eligible app, only a read-only WBSM test window is shared."))
 
     def operate(action, apps=None, revision=None):
         nonlocal busy
@@ -360,19 +369,27 @@ def attach(dialog, connection, service, authorized, copy, handoff, display, endp
             prompt(current, req)
         sync_remote_buttons()
         if phase == "armed":
-            mode = tr("仅查看", "View only") if current.view_only else tr("可操作", "Control")
+            mode = (tr("测试窗口 · 仅查看", "Test window · View only") if current.test_window is True
+                    else tr("仅查看", "View only") if current.view_only else tr("可操作", "Control"))
             status.set(tr(f"已授权 · 等待 API 启动 · {mode}", f"Authorized · Waiting for API · {mode}"))
             hint.set(tr("可用 desktop.start 自动安装并启用。本窗口关闭、锁屏或停止控制即撤销。",
                         "Use desktop.start to install and start. Close this window, lock or stop to revoke."))
             dialog.after(250, lambda:monitor(current))
             return
-        snapshot = (phase, process, current.control, current.recovering is True)
+        sample = current.test_window is True
+        details = failure_details()
+        snapshot = (phase, process, current.control, current.recovering is True, bool(details))
+        if details:
+            diagnostic.pack(side="left", padx=(0,5))
+        else:
+            diagnostic.pack_forget()
         if snapshot != previous and phase in ("waiting", "connected"):
             display()
             if (phase == "waiting" and current.preapproved is True and not current.has_connected
                     and current.delegated is not True):
                 auto_copied = remote_config(True, automatic=True)
         state = {"starting":tr("准备中", "Starting"),"waiting":tr("待接入", "Waiting"),"connected":tr("已连接", "Connected")}
+        seconds = 0
         if phase == "starting" and isinstance(getattr(current, "startup_started", None), (int, float)):
             seconds = max(0, int(time.monotonic() - current.startup_started))
             if current.startup_attempt == 2:
@@ -387,9 +404,18 @@ def attach(dialog, connection, service, authorized, copy, handoff, display, endp
             mode = tr("可操作", "Control") if current.control else tr("只读", "View only")
         if phase == "waiting" and current.has_connected:
             state["waiting"] = tr("待重连", "Reconnect")
+        if sample:
+            mode = tr("测试窗口 · 仅查看", "Test window · View only")
+            if phase == "starting":
+                state["starting"] = tr("正在验证截图", "Testing capture") + f" · {seconds}s"
         status.set(f"{state[phase]} · {mode}" if phase != "starting" else state[phase])
         if time.monotonic() >= copied_until or (snapshot != previous and (phase != "waiting" or current.has_connected)):
-            if phase == "waiting":
+            if details:
+                startup_notice(details)
+            elif sample and phase in ("waiting", "connected"):
+                hint.set(tr("测试截图已验证。当前只共享测试窗口，可用 computer({}) 取图。要换应用请停止后重新授权。",
+                            "Test capture verified. Only the test window is shared. Use computer({}) or stop and grant an open app."))
+            elif phase == "waiting":
                 if not endpoint():
                     hint.set(tr("请核对 SSH 地址和端口", "Check SSH endpoint"))
                 elif current.has_connected:
@@ -434,9 +460,6 @@ def attach(dialog, connection, service, authorized, copy, handoff, display, endp
                 raise ValueError("请解锁此桌面，确认远程账号和 SSH 服务已启用。\nUnlock this desktop and check SSH access.")
             if direct_control:
                 apps = cs.session_apps()
-                if not apps:
-                    raise ValueError("请先打开要控制的普通权限应用。管理员应用请在更多设置中逐次确认查看。\n"
-                                     "Open a standard-user application first.")
             if not defer and (setup_action or not rt.installed(root)):
                 operate(setup_action or "share", apps, revision)
                 return
@@ -444,7 +467,8 @@ def attach(dialog, connection, service, authorized, copy, handoff, display, endp
                 raise ValueError("缺少 psutil / Install psutil")
             auto_copied = False
             copied_until = 0
-            current = cs.Share(account, authorized, apps=apps, view_only=view_only.get(), revision=revision)
+            current = cs.Share(account, authorized, apps=apps, view_only=view_only.get(),
+                               revision=revision, test_window=apps == {})
             if defer:
                 service_at_grant = manager.service
                 def still_current():

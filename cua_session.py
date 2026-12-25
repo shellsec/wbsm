@@ -131,7 +131,8 @@ def inventory(account):
 def startup_failure(share):
     if share and share.state == "ended" and isinstance(share.startup_diagnostics, dict):
         details = share.startup_diagnostics
-        if share.startup_status == runtime.DLL_INIT_FAILED or "desktop" in details.get("results", {}):
+        if (share.startup_status == runtime.DLL_INIT_FAILED or "desktop" in details.get("results", {})
+                or details.get("stage") in ("capture", "sample-window")):
             return details
     return None
 
@@ -142,6 +143,10 @@ def session_inventory(account, share):
     data.update(controlAllowed=False, remote="requires-local-share")
     if not share or not account or share.account.casefold() != account.casefold():
         return data
+    if getattr(share, "test_window", False) is True:
+        data.update(testWindow=True, captureVerified=share.capture_verified is True, controlAvailable=False)
+    if isinstance(getattr(share, "capture_diagnostics", None), dict):
+        data["captureDiagnostics"] = share.capture_diagnostics.copy()
     if share.state == "armed" and not share.stop.is_set():
         if share.valid():
             data.update(remote="armed", permission="view" if share.view_only else "interact",
@@ -150,7 +155,7 @@ def session_inventory(account, share):
     if not data.get("installed"):
         return data
     if failure := startup_failure(share):
-        code = f"0x{share.startup_status:08X}" if share.startup_status else "desktop-launch"
+        code = f"0x{share.startup_status:08X}" if share.startup_status else failure.get("reason", "desktop-launch")
         data.update(remote="startup-failed", startupError=code, startupDiagnostics=failure.copy(),
                     controlAllowed=False, controlAvailable=False)
     elif share.enrollment_changed is True:
@@ -235,6 +240,17 @@ def codex_command(config, name):
 
 def instructions(desktop):
     state = desktop.get("remote")
+    if desktop.get("testWindow"):
+        if state == "armed":
+            return "本次只授权 WBSM 测试窗口。用 desktop.start 启动，等待 desktop.info 确认截图验收结果。"
+        if state in ("waiting", "connected"):
+            return ("本次仅共享 WBSM 只读测试窗口。核对主机指纹后使用本次 SSH MCP 配置，已连接时复用原连接。"
+                    "直接调用 computer({}) 返回测试截图。不得切换应用、点击或输入。"
+                    "仅证明该窗口可取图，不代表已获其他应用权限。")
+        if state == "startup-failed":
+            return "只读测试窗口未通过验收。请查看 startupDiagnostics，勿改截整个桌面或修改系统权限。"
+        if state == "starting":
+            return "正在启动只读测试窗口并核验 Cua 截图，请等待 desktop.info 更新。"
     if state == "armed":
         return ("本次桌面已授权按需启用。用户要求使用桌面时，先查远程管理 status，再提交 desktop.start。"
                 "用同一 operationId 查询结果，desktop.info 返回 waiting 后通过已验证的 SSH 连接。"
@@ -409,6 +425,7 @@ def session_apps():
                 "wbsm.exe", "cmd.exe", "powershell.exe", "powershell_ise.exe", "pwsh.exe",
                 "windowsterminal.exe", "conhost.exe", "openconsole.exe", "explorer.exe",
                 "consent.exe", "credentialuibroker.exe", "taskmgr.exe", "mmc.exe",
+                "wind_input.exe", "textinputhost.exe", "ctfmon.exe", "wbsm.cuahost.exe",
             }:
                 continue
             if standard.standard_target(process.pid) and process.is_running():
@@ -454,7 +471,9 @@ def interact_reason(process, mode=None):
 
 
 class Share:
-    def __init__(self, account, authorized, *, apps=None, view_only=False, revision=None):
+    def __init__(self, account, authorized, *, apps=None, view_only=False, revision=None, test_window=False):
+        if test_window and apps != {}:
+            raise ValueError("A capture test requires a separate empty application scope")
         self.account, self.authorized = account, authorized
         self.sid = account_sid(account)
         self.revision = grant_revision() if revision is None else revision
@@ -462,7 +481,10 @@ class Share:
         self.permission_denied = False
         self.apps = None if apps is None else dict(apps)
         self.preapproved = self.apps is not None
-        self.view_only = bool(view_only)
+        self.test_window = bool(test_window)
+        self.view_only = self.test_window or bool(view_only)
+        self.capture_diagnostics = None
+        self.capture_verified = False
         self.need_view = True
         self.recovering = False
         self.list_changes = False
@@ -492,7 +514,8 @@ class Share:
 
     def arm(self, current):
         """Defer this local, in-memory app grant. It cannot survive a desktop change."""
-        if not psutil or not self.apps or not callable(current) or self.state != "starting" or self.stop.is_set():
+        if (not psutil or not self.preapproved or (not self.apps and not self.test_window)
+                or not callable(current) or self.state != "starting" or self.stop.is_set()):
             raise PermissionError("A fresh local application grant is required.")
         self._management_grant = current
         self.state = "armed"
@@ -532,7 +555,8 @@ class Share:
         if self._management_grant is not None:
             try:
                 if (not self._management_grant() or not desktop_open()
-                        or (self.state == "armed" and not any(p.is_running() for p in self.apps.values()))):
+                        or (self.state == "armed" and not self.test_window
+                            and not any(p.is_running() for p in self.apps.values()))):
                     self.close()
                     return False
             except (OSError, ValueError, RuntimeError, psutil.Error):
@@ -567,6 +591,7 @@ class Share:
 
     def _run(self):
         handle = None
+        lifetime = ExitStack()
         try:
             root = runtime.home()
             self.exe = runtime.executable(root)
@@ -592,6 +617,8 @@ class Share:
                     schema = runtime.check_stdio(self.exe, os.getpid(), return_schema=True,
                                                  stop=self.stop, guard=self._guard_probe)
                 self.catalog = tools(schema, self.can_control, self.preapproved)
+                if self.test_window:
+                    self._prepare_sample(lifetime)
                 if not self.valid():
                     raise ValueError("请检查账号、桌面及权限 / Check account, desktop and privileges")
                 handle = create_pipe(self.name, self.sid)
@@ -609,9 +636,48 @@ class Share:
             if handle:
                 kernel.DisconnectNamedPipe(handle)
                 kernel.CloseHandle(handle)
-            self.state = "ended"
+            try:
+                lifetime.close()
+            finally:
+                self.state = "ended"
+
+    def _prepare_sample(self, lifetime):
+        """Bind just the authenticated WBSM sample, never an app opened after consent."""
+        import cua_desktop
+        self.startup_stage = "sample-window"
+        self._guard_probe()
+        proc = lifetime.enter_context(cua_desktop.sample_window(self.stop))
+        self._guard_probe()
+        self.apps = {proc.pid: proc}
+        # The sample process, unlike the short-lived driver, survives a reconnect.
+        with ExitStack() as probe:
+            self.stack = probe
+            self._connect(proc, False)
+            self.startup_stage = "capture"
+            try:
+                self._check_frame()
+            finally:
+                self.driver = None
+
+    def _check_frame(self):
+        """Preflight only the fixed test app. Never inspect a real app before binding."""
+        response = self._computer(3, {"image_only": True, "format": "png", "max_width": 880})
+        if not self.capture_diagnostics:
+            try:
+                runtime.check_test_frame(response.get("result"))
+            except runtime.DriverFrameError as exc:
+                self._capture_error(exc, True)
+        if self.capture_diagnostics:
+            self.startup_diagnostics = self.capture_diagnostics.copy()
+            raise RuntimeError("Cua capture failed: " + self.capture_diagnostics["reason"])
+        self.capture_verified = True
 
     def _record_error(self, exc):
+        if self.startup_stage == "sample-window" and self.test_window:
+            reason = "sample-timeout" if isinstance(exc, TimeoutError) else "sample-unavailable"
+            self.startup_diagnostics = runtime.startup_report("sample-window", runtime.installed_version(runtime.home()),
+                                                             ["sample"], {"sample":reason})
+            self.startup_diagnostics["reason"] = reason
         if isinstance(exc, (runtime.DriverStartupError, standard.DesktopStartupError)):
             self.startup_status = getattr(exc, "status", None)
             if isinstance(exc, runtime.DriverStartupError) and self.worker_mode is None and not exc.modes:
@@ -664,6 +730,8 @@ class Share:
                 self.driver = None
 
     def _connect(self, process, control):
+        if self.test_window and (control or self.apps.get(process.pid) != process):
+            raise PermissionError("Read-only WBSM test window only")
         self.startup_stage = "bind" if self.process is None else "recover" if self.recovering else "reconnect"
         def check_target():
             if (not self.valid() or not process.is_running()
@@ -746,6 +814,29 @@ class Share:
         self.need_view = self.recovering = True
         self.stack.close()
 
+    def _capture_error(self, exc, observing):
+        if isinstance(exc, runtime.DriverFrameError):
+            reason = exc.reason
+        elif isinstance(exc, TimeoutError):
+            reason = "timeout"
+        elif isinstance(exc, OSError):
+            reason = "pipe-error"
+        else:
+            reason = "invalid-reply"
+        mode = self.worker_mode or "attended-view"
+        info = runtime.startup_report("capture" if observing else "input",
+                                      runtime.installed_version(runtime.home()), [mode], {mode:reason})
+        info.update(reason=reason, testWindow=self.test_window)
+        code = getattr(exc, "winerror", None)
+        if type(code) is int:
+            info["winError"] = code
+        if self.driver is not None and reason in ("driver-eof", "invalid-json", "pipe-error", "invalid-reply"):
+            code = runtime.exit_status(self.driver)
+            if type(code) is int:
+                info["workerExit"] = f"0x{code & 0xFFFFFFFF:08X}"
+        self.capture_diagnostics = info
+        return reason
+
     def _computer(self, ident, args):
         def error(text):
             return dict(jsonrpc="2.0", id=ident, result=result(text, True))
@@ -765,14 +856,22 @@ class Share:
                 response = runtime.driver_rpc(self.driver, dict(jsonrpc="2.0", id=ident, method="tools/call",
                                                 params=dict(name="computer", arguments=args)))
         except (OSError, ValueError) as exc:
+            detail = self._capture_error(exc, observing)
             self._drop_driver()
             reason = "timed out" if isinstance(exc, TimeoutError) else "disconnected"
-            return error(f"Cua {reason}. Outcome unknown. Do not repeat. "
+            if observing:
+                return error(f"Cua {reason} during capture ({detail}). No image received. "
+                             "Check desktop.info. Use computer({}) only on this same app. Do not replay input.")
+            return error(f"Cua {reason} ({detail}). Outcome unknown. Do not repeat. "
                          "Call computer({}) to reconnect and inspect the same app.")
         outcome = response.get("result")
         self.need_view = bool(response.get("error") or not isinstance(outcome, dict) or outcome.get("isError"))
-        if not self.need_view:
+        if self.need_view:
+            # Keep driver-provided messages, paths and screen text out of diagnostics.
+            self._capture_error(runtime.DriverFrameError("tool-error"), observing)
+        else:
             self.recovering = False
+            self.capture_diagnostics = None
         return response
 
     def _dispatch(self, handle, message):
@@ -792,6 +891,9 @@ class Share:
                             if self.process is None else
                             "The same app is already bound. Call computer({}) to observe a fresh view first. "
                             "Do not replay previous actions.")
+            if self.test_window:
+                instructions = ("WBSM test window already bound. Use computer({}) to verify capture. "
+                                "This is a diagnostic window, not another application or the full desktop.")
             if not (self.can_control if self.process is None else self.control):
                 instructions += " View only. No input."
             capabilities = {"tools": {"listChanged": True} if self.list_changes else {}}

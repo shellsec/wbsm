@@ -1,5 +1,6 @@
 """Private, opt-in Cua Driver. No system installer, service, or global MCP edits."""
 from contextlib import contextmanager
+import base64
 import hashlib
 import json
 import os
@@ -7,12 +8,14 @@ from pathlib import Path
 import platform
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 import zipfile
+import zlib
 
 from browser_runtime import _download, _regular, _runtime_lock
 from program_update import UPDATE_MIRRORS
@@ -257,6 +260,66 @@ def _retry_busy(operation, *args, **kwargs):
     return operation(*args, **kwargs)
 
 
+class DriverFrameError(ValueError):
+    """A fixed diagnostic code. Do not forward driver output or JSON fragments."""
+    def __init__(self, reason):
+        self.reason = reason
+        super().__init__("Cua Driver disconnected" if reason == "driver-eof" else reason)
+
+
+def check_test_frame(result):
+    """Bounded validation for the driver's 8-bit RGB/RGBA test-window PNG only."""
+    if not isinstance(result, dict) or result.get("isError"):
+        raise DriverFrameError("tool-error")
+    items = result.get("content")
+    frames = [v for v in items if isinstance(v, dict) and v.get("type") == "image"] if isinstance(items, list) else []
+    if len(frames) != 1:
+        raise DriverFrameError("no-image")
+    data = frames[0].get("data")
+    if not isinstance(data, str) or len(data) > 5_000_000:
+        raise DriverFrameError("invalid-image")
+    try:
+        png = base64.b64decode(data, validate=True)
+        if not png.startswith(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"):
+            raise ValueError
+        width, height, bits, mode, comp, filt, interlace = struct.unpack(">IIBBBBB", png[16:29])
+        if not (200 <= width <= 880 and 100 <= height <= 960 and bits == 8
+                and mode in (2,6) and comp == filt == interlace == 0):
+            raise ValueError
+        offset, blocks = 8, []
+        while offset + 12 <= len(png):
+            size, kind = struct.unpack_from(">I4s", png, offset)
+            end = offset + 8 + size
+            if end + 4 > len(png) or zlib.crc32(png[offset+4:end]) != struct.unpack_from(">I", png, end)[0]:
+                raise ValueError
+            if kind == b"IDAT":
+                blocks.append(png[offset+8:end])
+            offset = end + 4
+            if kind == b"IEND":
+                if size or offset != len(png):
+                    raise ValueError
+                break
+        else:
+            raise ValueError
+        channels = 4 if mode == 6 else 3
+        stride = 1 + width * channels
+        decoder = zlib.decompressobj()
+        rows = decoder.decompress(b"".join(blocks), stride * height + 1)
+        if (len(rows) != stride * height or not decoder.eof or decoder.unused_data
+                or any(f > 4 for f in rows[::stride])):
+            raise ValueError
+        # A uniform frame has identical filtered pixels after the left edge,
+        # including with Sub, Average and Paeth. The test contains several text rows.
+        pixels = range(1 + channels, stride, channels)
+        if not any(len(set(rows[i+p:i+p+channels] for p in pixels)) > 1
+                   for i in range(0, len(rows), stride)):
+            raise DriverFrameError("blank-image")
+    except DriverFrameError:
+        raise
+    except (ValueError, struct.error, zlib.error) as exc:
+        raise DriverFrameError("invalid-image") from exc
+
+
 def driver_rpc(driver, message):
     data = (json.dumps(message, allow_nan=False) + "\n").encode()
     written = driver.stdin.write(data)
@@ -266,12 +329,18 @@ def driver_rpc(driver, message):
     if "id" not in message:
         return
     while True:
-        response = driver.stdout.readline(32 * 1024 * 1024)
+        limit = 32 * 1024 * 1024
+        response = driver.stdout.readline(limit)
         if not response:
-            raise ValueError("Cua Driver disconnected")
-        reply = json.loads(response)
+            raise DriverFrameError("driver-eof")
+        if len(response) == limit and not response.endswith(b"\n"):
+            raise DriverFrameError("frame-too-large")
+        try:
+            reply = json.loads(response)
+        except (ValueError, RecursionError) as exc:
+            raise DriverFrameError("invalid-json") from exc
         if not isinstance(reply, dict):
-            raise ValueError("Invalid Cua Driver response")
+            raise DriverFrameError("invalid-reply")
         if reply.get("id") == message["id"]:
             return reply
 
