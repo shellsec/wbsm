@@ -31,14 +31,41 @@ def attach(dialog, connection, service, authorized, copy, handoff, display, endp
     choices = {}
     copied_until = 0
     auto_copied = False
+    setup_failure = None
 
     def endpoint():
         return choices.get(picker.get())
 
-    def startup_notice():
+    def failure_details():
+        if setup_failure:
+            return setup_failure
+        if (share and share.state == "ended" and share.account == connection.get("account")
+                and share.startup_status == rt.DLL_INIT_FAILED):
+            return share.startup_diagnostics
+
+    def copy_diagnostic():
+        details = failure_details()
+        if not details:
+            return
+        try:
+            copy(json.dumps(details, ensure_ascii=False, indent=2))
+        except tk.TclError:
+            hint.set(tr("剪贴板正忙，请重试。", "Clipboard busy. Please retry."))
+            return
+        hint.set(tr("已复制 Cua 诊断，不含账号、地址或连接命令。", "Copied Cua diagnostics without account, address or connection commands."))
+
+    def startup_notice(details):
+        phase = {
+            "verify": tr("驱动校验", "Driver verification"),
+            "preflight": tr("启动验收", "Startup check"),
+            "bind": tr("绑定应用", "App binding"),
+            "reconnect": tr("重新连接", "Reconnection"),
+            "recover": tr("恢复连接", "Recovery"),
+        }.get(details.get("stage"), "Cua")
+        diagnostic.pack(side="left", padx=(0,5))
         status.set(tr("启动失败 · 0xC0000142", "Start failed · 0xC0000142"))
-        hint.set(tr("Windows DLL 初始化失败。请解锁当前桌面，用同一用户以普通权限打开 WBSM 和目标应用后重试。SSH/SFTP 不受影响。",
-                    "Windows DLL initialization failed. Unlock the desktop and retry with WBSM and the app running as the same standard user. SSH/SFTP are unaffected."))
+        hint.set(tr(f"{phase}时 Windows DLL 初始化失败。请点「复制诊断」。SSH/SFTP 不受影响。",
+                    f"{phase} failed during Windows DLL initialization. Click Copy diagnostics. SSH/SFTP are unaffected."))
 
     def sync_remote_buttons():
         waiting = (share and share.state == "waiting" and not share.stop.is_set()
@@ -58,6 +85,7 @@ def attach(dialog, connection, service, authorized, copy, handoff, display, endp
         nonlocal auto_copied, copied_until
         if busy:
             return
+        diagnostic.pack_forget()
         ready = rt.installed(root)
         active = share and share.state != "ended"
         previous_endpoint = endpoint()
@@ -111,9 +139,8 @@ def attach(dialog, connection, service, authorized, copy, handoff, display, endp
             hint.set(tr("请先解锁目标机桌面，再点刷新。", "Unlock the target desktop and refresh."))
         elif not online:
             hint.set(tr("请检查 SSH 地址和端口。", "Check the SSH address and port."))
-        elif (ready and share and share.account == connection.get("account")
-              and share.startup_status == rt.DLL_INIT_FAILED):
-            startup_notice()
+        elif details := failure_details():
+            startup_notice(details)
         elif view_only.get():
             hint.set(tr("本次远程共享仅允许查看和截图，禁止点击和输入。用完点「停止控制」。",
                         "This remote share allows viewing and screenshots only. Click Stop control when done."))
@@ -136,6 +163,7 @@ def attach(dialog, connection, service, authorized, copy, handoff, display, endp
                 return
             archive = Path(name)
         busy = True
+        diagnostic.pack_forget()
         for button in buttons:
             button.state(["disabled"])
         status.set(tr("正在准备…", "Preparing…"))
@@ -152,24 +180,33 @@ def attach(dialog, connection, service, authorized, copy, handoff, display, endp
                     rt.install(root, lambda phase, detail: reports.put(("progress",f"{phase} · {detail}")),archive)
                 reports.put(("done", None))
             except rt.DriverStartupError as exc:
-                reports.put(("startup" if exc.status == rt.DLL_INIT_FAILED else "error", str(exc)))
+                if exc.status == rt.DLL_INIT_FAILED:
+                    reports.put(("startup", exc.diagnostics("verify", rt.VERSION)))
+                else:
+                    reports.put(("error", str(exc)))
             except Exception as exc:
                 reports.put(("error",str(exc)))
 
         def poll():
-            nonlocal busy
+            nonlocal busy, share, setup_failure
             while not reports.empty():
                 kind, value = reports.get_nowait()
                 if kind == "progress":
                     status.set(value[-39:])
                     continue
                 busy = False
+                if kind == "startup":
+                    setup_failure = value
+                elif kind == "done":
+                    setup_failure = None
+                    if share and share.state == "ended":
+                        share = None
                 update()
                 if kind == "config":
                     copy(value)
                     status.set("已复制本机配置 / Copied local MCP")
                 elif kind == "startup":
-                    startup_notice()
+                    return
                 elif kind == "error":
                     messagebox.showerror(title,value,parent=dialog)
                 elif action == "share":
@@ -309,7 +346,7 @@ def attach(dialog, connection, service, authorized, copy, handoff, display, endp
         dialog.after(250,lambda:monitor(current,snapshot))
 
     def enable(*, direct_control=False, apps=None, revision=None):
-        nonlocal share, auto_copied, copied_until
+        nonlocal share, auto_copied, copied_until, setup_failure
         if busy or (share and share.state != "ended"):
             return
         account = connection.get("account")
@@ -333,6 +370,7 @@ def attach(dialog, connection, service, authorized, copy, handoff, display, endp
             auto_copied = False
             copied_until = 0
             share = cs.Share(account, authorized, apps=apps, view_only=view_only.get(), revision=revision)
+            setup_failure = None
             share.start()
         except Exception as exc:
             messagebox.showerror(title,str(exc),parent=dialog)
@@ -387,6 +425,7 @@ def attach(dialog, connection, service, authorized, copy, handoff, display, endp
     direct = button(actions,tr("允许本次控制并复制 Codex 命令", "Allow & copy Codex command"),lambda:enable(direct_control=True))
     codex = button(actions,tr("复制 Codex 命令", "Copy Codex command"),lambda:remote_config(True))
     end = button(actions,tr("停止控制", "Stop control"),end_share)
+    diagnostic = ttk.Button(actions, text=tr("复制诊断", "Copy diagnostics"), command=copy_diagnostic)
     buttons = (install,offline,local,select,direct,remote,codex,end,remove,read_only)
     ttk.Label(sharing,textvariable=status).pack(side="left")
     ttk.Label(bar,textvariable=hint,wraplength=530).pack(anchor="w", pady=(4,0))

@@ -17,6 +17,7 @@ import zipfile
 from browser_runtime import _download, _regular, _runtime_lock
 from program_update import UPDATE_MIRRORS
 from windows_launch import child_start
+from version import __version__ as APP_VERSION
 
 VERSION = "0.86.0"
 PREVIOUS_VERSION = "0.85.0"
@@ -46,13 +47,22 @@ class DriverStartupError(OSError):
     """Preserve the NTSTATUS instead of reporting a subsequent broken stdio pipe."""
     def __init__(self, status):
         self.status = status & 0xFFFFFFFF
+        self.modes = ()
+        self.results = {}
         meaning = {
-            DLL_INIT_FAILED: "Windows DLL 初始化失败，请确认已解锁当前桌面 / DLL initialization failed. Check the active desktop.",
+            DLL_INIT_FAILED: "Windows DLL 初始化失败 / Windows DLL initialization failed.",
             0xC0000135: "缺少依赖的 DLL / Required DLL missing.",
             0xC000007B: "程序或依赖与系统不兼容 / Invalid executable or DLL format.",
             0xC0000022: "Windows 拒绝访问 / Windows denied access.",
         }.get(self.status, "驱动启动失败 / Driver startup failed.")
         super().__init__(f"Cua 0x{self.status:08X} · {meaning}")
+
+    def diagnostics(self, stage, driver_version):
+        # Send only fixed labels, numeric errors and version numbers. No command, SID, path or environment.
+        modes = [mode or "attended-view" for mode in self.modes] or ["standard"]
+        return dict(stage=stage, wbsm=APP_VERSION, driver=driver_version, architecture=architecture(),
+                    windowsBuild=sys.getwindowsversion().build, modes=modes,
+                    results=dict(self.results) or {modes[-1]: f"0x{self.status:08X}"})
 
 
 def exit_status(driver, timeout=.35):
@@ -79,8 +89,55 @@ def start_with_retry(start, *, stop=None):
     return start(True)
 
 
-def driver_environment():
-    env = dict(os.environ, **ENV)
+def _profile_environment(token=None):
+    """Build a fresh block for this logged-in user, without inheriting WBSM's process environment."""
+    import ctypes as c
+    from ctypes import wintypes as w
+    kernel = c.WinDLL("kernel32", use_last_error=True)
+    userenv = c.WinDLL("userenv", use_last_error=True)
+    userenv.CreateEnvironmentBlock.argtypes = [c.POINTER(c.c_void_p), w.HANDLE, w.BOOL]
+    userenv.DestroyEnvironmentBlock.argtypes = [c.c_void_p]
+    kernel.CloseHandle.argtypes = [w.HANDLE]
+    own = w.HANDLE()
+    block = c.c_void_p()
+    if token is None:
+        adv = c.WinDLL("advapi32", use_last_error=True)
+        adv.OpenProcessToken.argtypes = [w.HANDLE, w.DWORD, c.POINTER(w.HANDLE)]
+        kernel.GetCurrentProcess.restype = w.HANDLE
+        # TOKEN_QUERY | TOKEN_DUPLICATE. We only need the process's own user environment.
+        if not adv.OpenProcessToken(kernel.GetCurrentProcess(), 0xA, c.byref(own)):
+            raise c.WinError(c.get_last_error())
+        token = own
+    try:
+        if not userenv.CreateEnvironmentBlock(c.byref(block), token, False) or not block.value:
+            raise c.WinError(c.get_last_error())
+        env = {}
+        address = block.value
+        while entry := c.wstring_at(address):
+            key, sep, value = entry.partition("=")
+            if sep and key:  # Ignore per-drive current-directory entries such as =C:=...
+                env[key.upper()] = value
+            address += len(entry.encode("utf-16-le", errors="surrogatepass")) + 2
+        return env
+    finally:
+        if block.value:
+            userenv.DestroyEnvironmentBlock(block)
+        if own.value:
+            kernel.CloseHandle(own)
+
+
+def driver_environment(*, fresh=False, token=None):
+    env = dict(os.environ)
+    if fresh:
+        try:
+            profile = _profile_environment(token)
+            if profile.get("SYSTEMROOT"):
+                env = profile
+        except OSError:
+            # Some policies disallow reading a token's profile. Keep the same token
+            # and still allow the existing desktop retry.
+            pass
+    env.update(ENV)
     frozen = getattr(sys, "_MEIPASS", None)
     if frozen:
         base = os.path.normcase(os.path.abspath(frozen))
@@ -95,9 +152,9 @@ def driver_environment():
     return env
 
 
-def _spawn(exe, pid):
+def _spawn(exe, pid, fresh=False):
     command = [str(exe), "mcp", *(["--pid", str(pid)] if pid else [])]
-    env = driver_environment()
+    env = driver_environment(fresh=fresh)
     with child_start(quiet=True):
         driver = subprocess.Popen(command, cwd=exe.parent, env=env, stdin=subprocess.PIPE,
                                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
@@ -279,7 +336,7 @@ def _handshake(driver, catalog, version):
         raise
 
 
-def check_stdio(exe, pid=None, *, return_schema=False):
+def check_stdio(exe, pid=None, *, return_schema=False, stop=None, guard=None):
     """Negotiate real MCP without reading a user's windows or performing actions."""
     def rpc(method, **data):
         return json.dumps(dict(jsonrpc="2.0", method=method, **data)) + "\n"
@@ -287,8 +344,10 @@ def check_stdio(exe, pid=None, *, return_schema=False):
                    clientInfo={"name": "WBSM", "version": "1"}))
     requests += rpc("notifications/initialized") + rpc("tools/list", id=2)
     mode = "单应用 / App" if pid else "本机 / Local"
-    def run_probe(_retry):
-        with _retry_busy(_spawn, exe, pid) as process:
+    def run_probe(retry):
+        if guard:
+            guard()
+        with _retry_busy(_spawn, exe, pid, retry) as process:
             try:
                 output, _ = process.communicate(input=requests.encode(), timeout=15)
             except subprocess.TimeoutExpired:
@@ -306,7 +365,7 @@ def check_stdio(exe, pid=None, *, return_schema=False):
                 raise DriverStartupError(process.returncode)
             return output
     try:
-        output = start_with_retry(run_probe)
+        output = start_with_retry(run_probe, stop=stop)
     except DriverStartupError:
         raise
     except subprocess.TimeoutExpired as exc:

@@ -261,7 +261,7 @@ def _desktop(args, profile):
         if result.get("remote") == "permission-denied":
             raise PermissionError("Desktop access denied. Run WBSM and the target app as the same standard user on the unlocked desktop.")
         if result.get("remote") == "startup-failed":
-            raise PermissionError("Cua startup failed (0xC0000142). Check the unlocked desktop and standard-user permissions.")
+            raise PermissionError("Cua DLL initialization failed (0xC0000142). Check startupDiagnostics in desktop.info. Do not replay input.")
         if result.get("status") == "unsupported":
             raise PermissionError("This Windows version or architecture does not support Cua.")
         if result.get("interactiveDesktop") is False:

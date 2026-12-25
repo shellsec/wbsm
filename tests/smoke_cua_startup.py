@@ -26,6 +26,15 @@ def directory():
 
 
 @contextmanager
+def current_standard_token():
+    # Only model the split-token selection. Use our own genuine standard user,
+    # never the access token of another process or an elevated test driver.
+    with standard.process_token(standard.kernel.GetCurrentProcess(), 0x0B) as own:
+        standard.validate_worker(own, own)
+        yield own
+
+
+@contextmanager
 def unavailable_desktop(*fail_on):
     # Override only these test child startups. Neither a desktop nor an ACL is created.
     original = standard.adv.CreateProcessAsUserW
@@ -78,6 +87,23 @@ def run(archive):
                         raise AssertionError("Persistent fault was accepted")
                 assert len(starts) == 2 and directory() == str(frozen) and kernel.GetErrorMode() == original
                 print("Persistent 0xC0000142 reported after exactly two attempts", flush=True)
+                if not session.identity()[1]:
+                    with patch.object(standard, "limited_token", side_effect=current_standard_token), \
+                            unavailable_desktop(1, 2) as starts:
+                        mode, schema = standard.prepare_worker(True, exe)
+                    assert mode == "restricted" and schema["name"] == "computer" and len(starts) == 3
+                    assert directory() == str(frozen) and kernel.GetErrorMode() == original
+                    print("Both linked starts failed. Verified restricted worker recovered.", flush=True)
+                    with patch.object(standard, "limited_token", side_effect=current_standard_token), \
+                            unavailable_desktop(1, 2, 3, 4) as starts:
+                        try:
+                            standard.prepare_worker(True, exe)
+                        except runtime.DriverStartupError as exc:
+                            assert exc.status == runtime.DLL_INIT_FAILED and exc.modes == ("linked", "restricted")
+                        else:
+                            raise AssertionError("All desktop candidates failed but the share was allowed")
+                    assert len(starts) == 4 and directory() == str(frozen) and kernel.GetErrorMode() == original
+                    print("Both paths failed. Native status preserved, no elevated launch.", flush=True)
                 assert standard.check_limited_driver(exe, "restricted")["name"] == "computer"
                 assert "computer" in runtime.verify(exe.parent)
                 assert directory() == str(frozen)
@@ -94,11 +120,12 @@ def run_loopback(archive, openssh):
 
     # Simulate only the elevated parent selection. The restricted worker,
     # process identity checks, SSH client and desktop interaction are real.
-    with patch.object(standard, "limited_token", side_effect=PermissionError("No split UAC token")), \
+    with patch.object(standard, "limited_token", side_effect=current_standard_token), \
             patch.object(session, "identity", return_value=(session.identity()[0], True)), \
-            unavailable_desktop(1, 3, 5) as starts:
+            unavailable_desktop(1, 2, 4, 6) as starts:
         smoke_management.check(openssh, archive)
-    assert [start[0] for start in starts] == [r"WinSta0\Default", None] * 3, starts
+    assert [start[0] for start in starts] == [r"WinSta0\Default", None, r"WinSta0\Default"] + \
+        [r"WinSta0\Default", None] * 2, starts
     print("Recovered over SSH during preflight, application binding and reconnection")
 
 

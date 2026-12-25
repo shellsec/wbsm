@@ -115,31 +115,57 @@ def failure_detail(exc):
     return f"WinError {code}" if code else str(exc)[:120] or type(exc).__name__
 
 
-def prepare_worker(elevated, exe=None):
+def launch_worker(mode, launch, *, preflight=False, stop=None):
+    """A linked token can lose access to the interactive desktop. Never switch to elevated."""
+    candidates = ("linked", "restricted") if mode == "linked" else (mode,)
+    failures = []
+    results = {}
+    native = None
+    for index, candidate in enumerate(candidates):
+        if stop is not None and stop.is_set():
+            raise PermissionError("Cua session stopped")
+        try:
+            return candidate, launch(candidate)
+        except runtime.DriverStartupError as exc:
+            results[candidate or "attended-view"] = f"0x{exc.status:08X}"
+            exc.results = dict(results)
+            exc.modes = candidates[:index + 1]
+            if exc.status != runtime.DLL_INIT_FAILED or candidate != "linked":
+                raise
+            native = exc
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            code = getattr(exc, "winerror", None)
+            results[candidate or "attended-view"] = f"WinError {code}" if type(code) is int else "unavailable"
+            if native is not None:
+                # A missing restricted token must not hide the original NTSTATUS
+                # or make an attended share fall back to the elevated process.
+                native.modes = candidates[:index + 1]
+                native.results = dict(results)
+                raise native from exc
+            if not preflight:
+                raise
+            failures.append(f"{candidate}: {failure_detail(exc)}")
+    raise PermissionError("Cua 普通权限验收失败 / Standard worker unavailable (" +
+                          ", ".join(failures) + ")")
+
+
+def prepare_worker(elevated, exe=None, *, stop=None, guard=None):
     """Return the mode and, for a limited launch, the verified single-app schema."""
     if not elevated:
         with process_token(kernel.GetCurrentProcess()) as token:
             if standard(token):
                 return "standard", None
         raise PermissionError("WBSM 权限不符合要求，请以普通用户运行 / Standard desktop required")
-    failures = []
-    for mode, factory in (("linked", limited_token), ("restricted", restricted_token)):
-        try:
-            if exe is None:
-                with factory():
-                    return mode, None
-            schema = check_limited_driver(exe, mode)
-            if schema:
-                return mode, schema
-            failures.append(f"{mode}: MCP handshake failed")
-        except runtime.DriverStartupError:
-            # A validated worker actually started and failed during initialization.
-            # It already had its bounded retry. Don't switch privileges on that failure.
-            raise
-        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
-            failures.append(f"{mode}: {failure_detail(exc)}")
-    raise PermissionError("Cua 普通权限验收失败 / Standard worker unavailable (" +
-                          ", ".join(failures) + ")")
+    def probe(mode):
+        if exe is None:
+            factory = limited_token if mode == "linked" else restricted_token
+            with factory():
+                return None
+        schema = check_limited_driver(exe, mode, stop=stop, guard=guard)
+        if not schema:
+            raise ValueError("MCP handshake failed")
+        return schema
+    return launch_worker("linked", probe, preflight=True, stop=stop)
 
 
 def can_interact(elevated):
@@ -224,7 +250,7 @@ def limited_driver(exe, pid, mode="linked", *, inherit_desktop=False):
         startup = Startup(size=c.sizeof(Startup), flags=subprocess.STARTF_USESTDHANDLES,
                           desktop=None if inherit_desktop else r"WinSta0\Default",
                           stdin=handles[0], stdout=handles[1], stderr=handles[2], attributes=c.addressof(buf))
-        env = runtime.driver_environment()
+        env = runtime.driver_environment(fresh=inherit_desktop, token=token)
         block = c.create_unicode_buffer("".join(f"{key}={env[key]}\0" for key in sorted(env, key=str.upper)))
         command = c.create_unicode_buffer(subprocess.list2cmdline([str(exe), "mcp", "--pid", str(pid)]))
         proc = ProcessInfo()
@@ -257,10 +283,13 @@ def limited_driver(exe, pid, mode="linked", *, inherit_desktop=False):
             _winapi.WaitForSingleObject(proc.process, 3000)
 
 
-def check_limited_driver(exe, mode="linked"):
+def check_limited_driver(exe, mode="linked", *, stop=None, guard=None):
     """Query the catalog with the actual restricted worker, before opening the pipe."""
     def probe(retry):
+        if guard:
+            guard()
         with limited_driver(exe, os.getpid(), mode, inherit_desktop=retry) as driver:
-            return runtime.initialize_app_driver(driver, catalog=True, version=runtime.expected_version(exe))
+            return runtime.initialize_app_driver(driver, catalog=True, stop=stop,
+                                                 version=runtime.expected_version(exe))
 
-    return runtime.start_with_retry(probe)
+    return runtime.start_with_retry(probe, stop=stop)

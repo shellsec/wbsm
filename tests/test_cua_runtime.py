@@ -355,7 +355,7 @@ class DesktopTests(unittest.TestCase):
         schema = {"name": "computer"}
         with patch.object(std, "check_limited_driver", return_value=schema) as probe:
             self.assertEqual(std.prepare_worker(True, exe), ("linked", schema))
-            probe.assert_called_once_with(exe, "linked")
+            probe.assert_called_once_with(exe, "linked", stop=None, guard=None)
         with patch.object(std, "check_limited_driver", side_effect=[PermissionError("No split UAC token"), schema]) as probe:
             self.assertEqual(std.prepare_worker(True, exe), ("restricted", schema))
             self.assertEqual([call.args[1] for call in probe.call_args_list], ["linked", "restricted"])

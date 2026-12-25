@@ -72,7 +72,7 @@ class StartupTests(unittest.TestCase):
                 rt.install(Path(folder), Mock())
             fetch.assert_not_called()
 
-    def test_failed_restricted_start_is_not_retried_in_elevated_view_mode(self):
+    def test_failed_limited_starts_never_retry_in_elevated_view_mode(self):
         cs = self.cs
         with patch.object(cs, "account_sid", return_value="sid"), \
                 patch.object(cs, "desktop_open", return_value=True), \
@@ -82,7 +82,7 @@ class StartupTests(unittest.TestCase):
                 patch.object(cs.standard, "check_limited_driver", side_effect=rt.DriverStartupError(DLL_FAILED)) as start:
             share = cs.Share("demo", lambda _: True)
             share._run()
-            start.assert_called_once()
+            self.assertEqual([call.args[1] for call in start.call_args_list], ["linked","restricted"])
             fallback.assert_not_called()
             pipe.assert_not_called()
             self.assertEqual(share.state, "ended")
@@ -92,8 +92,94 @@ class StartupTests(unittest.TestCase):
                 self.assertNotIn("startupError", cs.session_inventory("other", share))
                 data = cs.session_inventory("demo", share)
                 self.assertEqual(data["startupError"], "0xC0000142")
+                self.assertEqual(data["startupDiagnostics"]["stage"], "preflight")
+                self.assertEqual(data["startupDiagnostics"]["modes"], ["linked","restricted"])
                 self.assertFalse(data["controlAllowed"])
                 self.assertIn("0xC0000142", cs.instructions(data))
+
+    def test_only_dll_initialization_can_switch_after_a_native_failure(self):
+        st = self.st
+        exe = Path("cua-driver.exe")
+        schema = {"name":"computer"}
+        with patch.object(st, "check_limited_driver", side_effect=[rt.DriverStartupError(DLL_FAILED),schema]) as start:
+            self.assertEqual(st.prepare_worker(True,exe), ("restricted",schema))
+            self.assertEqual([call.args[1] for call in start.call_args_list], ["linked","restricted"])
+        for code in (0xC0000022,0xC000007B,0xC0000135):
+            with patch.object(st,"check_limited_driver",side_effect=rt.DriverStartupError(code)) as start:
+                with self.assertRaises(rt.DriverStartupError) as ctx:
+                    st.prepare_worker(True,exe)
+                self.assertEqual(ctx.exception.status,code)
+                start.assert_called_once()
+
+    def test_failed_second_token_preserves_original_loader_error_and_keeps_pipe_closed(self):
+        cs = self.cs
+        with patch.object(cs, "account_sid", return_value="sid"), patch.object(rt,"_validate"), \
+                patch.object(cs, "desktop_open", return_value=True), \
+                patch.object(cs, "identity", return_value=("sid", True)), \
+                patch.object(rt, "_runtime_lock", return_value=ExitStack()), \
+                patch.object(rt, "check_stdio") as elevated, patch.object(cs, "create_pipe") as pipe, \
+                patch.object(self.st, "check_limited_driver", side_effect=[
+                    rt.DriverStartupError(DLL_FAILED),PermissionError("private profile path")]) as start:
+            share = cs.Share("demo", lambda _: True)
+            share._run()
+            self.assertEqual(share.startup_status,DLL_FAILED)
+            self.assertEqual(start.call_count,2)
+            elevated.assert_not_called()
+            pipe.assert_not_called()
+            with patch.object(cs, "inventory", return_value={"installed":True}):
+                details = cs.session_inventory("demo",share)
+                self.assertNotIn("private profile path",str(details))
+                self.assertNotIn("pipe",details)
+                self.assertFalse(details["controlAllowed"])
+
+    def test_retry_uses_fresh_user_environment_without_changing_parent(self):
+        marker = "WBSM_CUA_PARENT_PROCESS_FIXTURE"
+        with patch.dict(os.environ,{marker:"test"}):
+            fresh = rt.driver_environment(fresh=True)
+            self.assertNotIn(marker,fresh)
+            self.assertEqual(fresh["DO_NOT_TRACK"],"1")
+            self.assertTrue(any(k.casefold() == "systemroot" for k in fresh))
+            self.assertTrue(any(k.casefold() == "userprofile" for k in fresh))
+            self.assertEqual(os.environ[marker],"test")
+
+    def test_revoked_during_preflight_stops_before_second_launch(self):
+        cs, st = self.cs, self.st
+        allowed = True
+        def fail(*args, **kwargs):
+            nonlocal allowed
+            allowed = False
+            raise rt.DriverStartupError(DLL_FAILED)
+        with patch.object(cs, "account_sid", return_value="sid"), patch.object(rt, "_validate"), \
+                patch.object(cs, "desktop_open", return_value=True), \
+                patch.object(cs, "identity", return_value=("sid", True)), \
+                patch.object(rt, "_runtime_lock", return_value=ExitStack()), \
+                patch.object(st, "limited_driver", return_value=ExitStack()) as spawn, \
+                patch.object(rt, "initialize_app_driver", side_effect=fail), \
+                patch.object(rt, "check_stdio") as elevated, patch.object(cs, "create_pipe") as pipe:
+            share = cs.Share("demo", lambda _: allowed)
+            share._run()
+            spawn.assert_called_once()
+            self.assertEqual(share.state, "ended")
+            self.assertIn("authorization changed", share.error)
+            pipe.assert_not_called()
+            elevated.assert_not_called()
+
+    def test_stopping_before_switch_does_not_spawn_another_worker(self):
+        stop = threading.Event()
+        def stop_session(mode):
+            stop.set()
+            raise rt.DriverStartupError(DLL_FAILED)
+        launch = Mock(side_effect=stop_session)
+        with self.assertRaises(PermissionError):
+            self.st.launch_worker("linked", launch, stop=stop)
+        launch.assert_called_once_with("linked")
+
+    def test_profile_unavailable_keeps_the_original_process_environment(self):
+        with patch.dict(os.environ, {"WBSM_ENV_FIXTURE": "unchanged"}), \
+                patch.object(rt, "_profile_environment", side_effect=PermissionError("profile denied")):
+            env = rt.driver_environment(fresh=True)
+            self.assertEqual(env["WBSM_ENV_FIXTURE"], "unchanged")
+            self.assertEqual(env["DO_NOT_TRACK"], "1")
 
     def test_stop_interrupts_pending_handshake(self):
         stop, terminated = threading.Event(), threading.Event()
@@ -182,6 +268,36 @@ class StartupTests(unittest.TestCase):
                     share._connect(Mock(pid=11), True)
             self.assertEqual(launch.call_count, 1)
             self.assertIsNone(share.process)
+
+    def test_bound_application_rolls_forward_only_to_the_restricted_worker(self):
+        cs = self.cs
+        target = Mock(pid=48)
+        launches = []
+        @contextmanager
+        def child(exe,pid,mode,**kwargs):
+            launches.append((pid,mode,kwargs["inherit_desktop"]))
+            yield Mock()
+        schema = {"name":"computer","inputSchema":{"properties":{}}}
+        for phase in ("bind","reconnect"):
+            launches.clear()
+            with patch.object(cs,"account_sid",return_value="sid"),patch.object(rt,"_validate"), \
+                    patch.object(cs,"interact_reason",return_value=""), \
+                    patch.object(cs.standard, "limited_driver", side_effect=child), \
+                    patch.object(rt,"initialize_app_driver",side_effect=[
+                        rt.DriverStartupError(DLL_FAILED),rt.DriverStartupError(DLL_FAILED),schema]), \
+                    patch.object(rt,"_spawn") as elevated,patch.object(rt,"driver_rpc") as action, ExitStack() as stack:
+                share = cs.Share("demo",lambda _:True)
+                share.exe,share.stack,share.worker_mode,share.can_control=Path("cua-driver.exe"),stack,"linked",True
+                if phase=="reconnect":
+                    share.process,share.control=target,True
+                with patch.object(share,"valid",return_value=True):
+                    share._connect(target,True)
+                self.assertEqual(launches,[(48,"linked",False),(48,"linked",True),(48,"restricted",False)])
+                self.assertEqual(share.worker_mode,"restricted")
+                self.assertTrue(share.need_view and share.control)
+                self.assertIs(share.process,target)
+                elevated.assert_not_called()
+                action.assert_not_called()
 
     def test_frozen_launch_restores_process_globals_on_failure(self):
         import windows_launch as launch

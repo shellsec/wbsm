@@ -136,6 +136,8 @@ def session_inventory(account, share):
         return data
     if share.state == "ended" and share.startup_status == runtime.DLL_INIT_FAILED:
         data.update(remote="startup-failed", startupError=f"0x{share.startup_status:08X}", controlAllowed=False)
+        if isinstance(share.startup_diagnostics, dict):
+            data["startupDiagnostics"] = share.startup_diagnostics.copy()
     elif share.enrollment_changed is True:
         data.update(remote="keys-changed")
     elif share.state == "ended" and share.permission_denied is True:
@@ -222,8 +224,9 @@ def instructions(desktop):
     if desktop.get("status") == "desktop-unavailable":
         return "当前没有可用的交互桌面。请操作者登录并解锁目标桌面后重新共享，SSH/SFTP 可单独使用。"
     if state == "startup-failed":
-        return ("本次 Cua 桌面控制启动失败（0xC0000142，Windows DLL 初始化失败）。"
-                "请检查桌面是否已解锁和应用权限，勿重放操作或反复重装。SSH/SFTP 可单独使用。")
+        return ("Cua 启动失败（0xC0000142，Windows DLL 初始化失败）。请查看 startupDiagnostics 中的失败阶段、"
+                "启动方式和系统版本。错误码不能单独确定是哪一个 DLL 或权限问题。勿重放操作、反复重装或修改 UAC。"
+                "SSH/SFTP 可单独使用。")
     if state == "waiting":
         use = ("桌面共享待连接。仅当用户要求操作桌面时，先验证 endpoint 对应的主机指纹和非交互 SSH 密钥登录。"
                "当前客户端支持临时 stdio 时用 desktopEnvironment.mcpConfig；也可让操作者在控制端终端用 "
@@ -436,6 +439,8 @@ class Share:
         self.has_connected = False
         self.error = ""
         self.startup_status = None
+        self.startup_stage = "preflight"
+        self.startup_diagnostics = None
         self.driver = self.process = self.request = None
         self.control = False
         self.worker_mode = None
@@ -473,6 +478,11 @@ class Share:
         if request:
             request.done.set()
 
+    def _guard_probe(self):
+        if not self.valid():
+            raise RuntimeError("桌面或授权已变化 / Desktop or authorization changed")
+        runtime._validate(self.exe.parent)
+
     def _run(self):
         handle = None
         try:
@@ -481,10 +491,10 @@ class Share:
             with runtime._runtime_lock(root):
                 if not self.valid():
                     raise PermissionError("请确认当前桌面已解锁且账号仍获授权 / Active desktop and authorized account required")
-                runtime._validate(self.exe.parent)
                 schema = None
                 try:
-                    self.worker_mode, schema = standard.prepare_worker(identity()[1], self.exe)
+                    self.worker_mode, schema = standard.prepare_worker(identity()[1], self.exe,
+                                                                      stop=self.stop, guard=self._guard_probe)
                     self.can_control = not self.view_only
                 except runtime.DriverStartupError:
                     raise
@@ -496,7 +506,8 @@ class Share:
                     return
                 # Only standard launches and attended view-only fallback need a separate probe.
                 if schema is None:
-                    schema = runtime.check_stdio(self.exe, os.getpid(), return_schema=True)
+                    schema = runtime.check_stdio(self.exe, os.getpid(), return_schema=True,
+                                                 stop=self.stop, guard=self._guard_probe)
                 self.catalog = tools(schema, self.can_control, self.preapproved)
                 if not self.valid():
                     raise ValueError("请检查账号、桌面及权限 / Check account, desktop and privileges")
@@ -520,6 +531,9 @@ class Share:
     def _record_error(self, exc):
         if isinstance(exc, runtime.DriverStartupError):
             self.startup_status = exc.status
+            if self.worker_mode is None and not exc.modes:
+                exc.modes = ("attended-view",)
+            self.startup_diagnostics = exc.diagnostics(self.startup_stage, runtime.installed_version(runtime.home()))
         self.permission_denied = (isinstance(exc, PermissionError) or getattr(exc, "winerror", None) in (5, 1314)
                                   or self.startup_status == 0xC0000022)
         self.error = str(exc)
@@ -564,6 +578,7 @@ class Share:
                 self.driver = None
 
     def _connect(self, process, control):
+        self.startup_stage = "bind" if self.process is None else "recover" if self.recovering else "reconnect"
         def check_target():
             if (not self.valid() or not process.is_running()
                     or (self.process is not None and (self.process != process or self.control != control))
@@ -572,30 +587,33 @@ class Share:
                                      or interact_reason(process, self.worker_mode)))):
                 raise ValueError("应用或权限已变化，请重新启用 / App or permissions changed")
 
-        def connect(retry):
+        def connect(mode, retry):
             runtime._validate(self.exe.parent)
             check_target()
-            limited = self.worker_mode in ("linked", "restricted")
+            limited = mode in ("linked", "restricted")
             if not limited and control and identity()[1]:
                 raise PermissionError("Elevated interaction is disabled")
             # Keep a failed attempt out of the relay and close it before retrying.
             with ExitStack() as pending:
                 if limited:
                     driver = pending.enter_context(standard.limited_driver(
-                        self.exe, process.pid, self.worker_mode, inherit_desktop=retry))
+                        self.exe, process.pid, mode, inherit_desktop=retry))
                 else:
-                    driver = pending.enter_context(runtime._spawn(self.exe, process.pid))
+                    driver = pending.enter_context(runtime._spawn(self.exe, process.pid, retry))
                     pending.callback(driver.terminate)
                 schema = runtime.initialize_app_driver(driver, catalog=True, stop=self.stop,
                                                        version=runtime.expected_version(self.exe))
                 check_target()
                 self.catalog = scoped_tools({"tools": [schema]}, control)
                 self.stack.enter_context(pending.pop_all())
+                self.worker_mode = mode
                 self.driver = driver
                 self.need_view = True
                 self.control, self.process = control, process
 
-        runtime.start_with_retry(connect, stop=self.stop)
+        def launch(mode):
+            runtime.start_with_retry(lambda retry: connect(mode, retry), stop=self.stop)
+        standard.launch_worker(self.worker_mode, launch, stop=self.stop)
 
     def _approve(self, handle, args):
         if self.attempts >= 3:

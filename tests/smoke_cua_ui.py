@@ -93,9 +93,17 @@ def run(archive):
         button("卸载 Windows-MCP").invoke()
         until(lambda: not button("卸载 Windows-MCP"))
         assert not stub.exists()
+        with patch.object(rt, "install", side_effect=rt.DriverStartupError(rt.DLL_INIT_FAILED)):
+            button("启用桌面操作").invoke()
+            until(lambda: button("复制诊断").winfo_viewable())
+            button("复制诊断").invoke()
+            setup = json.loads(copies.pop())
+            assert setup["stage"] == "verify" and setup["results"] == {"standard": "0xC0000142"}
+            assert not download.called and not share.start.called
         button("启用桌面操作").invoke()
         assert not button("开始共享")
         until(lambda: button("复制 Codex").instate(["!disabled"]))
+        assert not button("复制诊断").winfo_viewable()
         download.assert_called_once()
         picker = next(w for w in widgets(root) if isinstance(w, ttk.Combobox)
                       and "192.0.2.2:2222" in w.cget("values"))
@@ -175,6 +183,7 @@ def run(archive):
         def failed_start():
             share.error = "sensitive diagnostic detail"
             share.startup_status = rt.DLL_INIT_FAILED
+            share.startup_diagnostics = rt.DriverStartupError(rt.DLL_INIT_FAILED).diagnostics("bind",rt.VERSION)
             end()
 
         def startup_failed():
@@ -188,10 +197,16 @@ def run(archive):
             assert button("允许本次控制").instate(["!disabled"])
             assert not button("停止控制").winfo_viewable()
             assert len(copies) == count
+            assert button("复制诊断").winfo_viewable()
+            button("复制诊断").invoke()
+            diagnostics = json.loads(copies.pop())
+            assert diagnostics == share.startup_diagnostics
+            assert diagnostics["stage"] == "bind" and diagnostics["results"] == {"standard":"0xC0000142"}
             button("复制 AI 接入信息").invoke()
             until(lambda: len(copies) > count)
             failure = json.loads(copies[-1])
             assert failure["desktopEnvironment"]["startupError"] == "0xC0000142"
+            assert failure["desktopEnvironment"]["startupDiagnostics"] == diagnostics
             assert not failure["desktopEnvironment"]["controlAllowed"]
             assert "0xC0000142" in failure["aiInstructions"]
             assert "sensitive diagnostic" not in copies[-1] and "codexCommand" not in copies[-1]
@@ -199,6 +214,7 @@ def run(archive):
             share.start.side_effect = restart
             button("允许本次控制").invoke()
             until(lambda: button("停止控制").winfo_viewable() and not startup_failed())
+            assert not button("复制诊断").winfo_viewable()
             assert copies[-1].startswith("codex -c ")
             button("停止控制").invoke()
             until(lambda: share.stop.is_set() and button("允许本次控制").winfo_viewable())
