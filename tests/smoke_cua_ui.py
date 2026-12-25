@@ -222,6 +222,17 @@ def run(archive):
                               and "没有配对的普通权限令牌" in w.cget("text") for w in widgets(root)))
             button("复制诊断").invoke()
             assert json.loads(copies.pop())["results"]["linked"] == "no-split-token"
+            def failed_desktop():
+                share.startup_status = None
+                share.startup_diagnostics = rt.startup_report("preflight", rt.VERSION, ["linked", "desktop"],
+                    {"linked": "non-primary-token", "desktop": "timeout"})
+                end()
+            share.start.side_effect = failed_desktop
+            button("允许本次控制").invoke()
+            until(lambda: any(isinstance(w, ttk.Label) and w.winfo_viewable()
+                              and "普通桌面启动失败" in w.cget("text") for w in widgets(root)))
+            button("复制诊断").invoke()
+            assert json.loads(copies.pop())["results"]["desktop"] == "timeout"
             share.start.side_effect = restart
             button("允许本次控制").invoke()
             until(lambda: button("停止控制").winfo_viewable() and not startup_failed())

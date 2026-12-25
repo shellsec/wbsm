@@ -115,7 +115,7 @@ def run(archive):
                         try:
                             standard.prepare_worker(True, exe)
                         except runtime.DriverStartupError as exc:
-                            assert exc.status == runtime.DLL_INIT_FAILED and exc.modes == standard.LIMITED_MODES
+                            assert exc.status == runtime.DLL_INIT_FAILED and exc.modes == standard.TOKEN_MODES
                         else:
                             raise AssertionError("All desktop candidates failed but the share was allowed")
                     assert len(starts) == 6 and directory() == str(frozen) and kernel.GetErrorMode() == original

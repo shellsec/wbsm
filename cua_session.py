@@ -128,17 +128,24 @@ def inventory(account):
     return result
 
 
+def startup_failure(share):
+    if share and share.state == "ended" and isinstance(share.startup_diagnostics, dict):
+        details = share.startup_diagnostics
+        if share.startup_status == runtime.DLL_INIT_FAILED or "desktop" in details.get("results", {}):
+            return details
+    return None
+
+
 def session_inventory(account, share):
     """One permission snapshot for the UI handoff and authenticated management queries."""
     data = inventory(account)
     data.update(controlAllowed=False, remote="requires-local-share")
     if not share or not account or share.account.casefold() != account.casefold() or not data.get("installed"):
         return data
-    if share.state == "ended" and share.startup_status == runtime.DLL_INIT_FAILED:
-        data.update(remote="startup-failed", startupError=f"0x{share.startup_status:08X}",
+    if failure := startup_failure(share):
+        code = f"0x{share.startup_status:08X}" if share.startup_status else "desktop-launch"
+        data.update(remote="startup-failed", startupError=code, startupDiagnostics=failure.copy(),
                     controlAllowed=False, controlAvailable=False)
-        if isinstance(share.startup_diagnostics, dict):
-            data["startupDiagnostics"] = share.startup_diagnostics.copy()
     elif share.enrollment_changed is True:
         data.update(remote="keys-changed")
     elif share.state == "ended" and share.permission_denied is True:
@@ -226,6 +233,9 @@ def instructions(desktop):
         return "当前没有可用的交互桌面。请操作者登录并解锁目标桌面后重新共享，SSH/SFTP 可单独使用。"
     if state == "startup-failed":
         details = desktop.get("startupDiagnostics") or {}
+        if "desktop" in details.get("results", {}):
+            return ("Cua 普通桌面进程启动未通过。请查看 startupDiagnostics 的 desktop 结果，确认资源管理器、"
+                    "WBSM 和目标应用在同一用户的已解锁桌面。请勿提权或重放输入。SSH/SFTP 可单独使用。")
         if details.get("results", {}).get("linked") == "no-split-token":
             return ("Cua 启动失败（0xC0000142）。此登录会话没有配对的普通权限令牌，兼容启动也未通过。"
                     "请操作者在已解锁的普通 Windows 用户桌面运行 WBSM 和目标应用，再重新共享。"
@@ -535,9 +545,9 @@ class Share:
             self.state = "ended"
 
     def _record_error(self, exc):
-        if isinstance(exc, runtime.DriverStartupError):
-            self.startup_status = exc.status
-            if self.worker_mode is None and not exc.modes:
+        if isinstance(exc, (runtime.DriverStartupError, standard.DesktopStartupError)):
+            self.startup_status = getattr(exc, "status", None)
+            if isinstance(exc, runtime.DriverStartupError) and self.worker_mode is None and not exc.modes:
                 exc.modes = ("attended-view",)
             self.startup_diagnostics = exc.diagnostics(self.startup_stage, runtime.installed_version(runtime.home()))
         self.permission_denied = (isinstance(exc, PermissionError) or getattr(exc, "winerror", None) in (5, 1314)
@@ -603,7 +613,7 @@ class Share:
             with ExitStack() as pending:
                 if limited:
                     driver = pending.enter_context(standard.limited_driver(
-                        self.exe, process.pid, mode, inherit_desktop=retry))
+                        self.exe, process.pid, mode, inherit_desktop=retry, stop=self.stop))
                 else:
                     driver = pending.enter_context(runtime._spawn(self.exe, process.pid, retry))
                     pending.callback(driver.terminate)

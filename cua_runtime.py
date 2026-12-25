@@ -43,6 +43,12 @@ ENV = {"DO_NOT_TRACK": "1"}
 DLL_INIT_FAILED = 0xC0000142
 
 
+def startup_report(stage, driver_version, modes, results):
+    """Only fixed labels, numeric errors and version numbers may leave the desktop."""
+    return dict(stage=stage, wbsm=APP_VERSION, driver=driver_version, architecture=architecture(),
+                windowsBuild=sys.getwindowsversion().build, modes=list(modes), results=dict(results))
+
+
 class DriverStartupError(OSError):
     """Preserve the NTSTATUS instead of reporting a subsequent broken stdio pipe."""
     def __init__(self, status):
@@ -60,9 +66,8 @@ class DriverStartupError(OSError):
     def diagnostics(self, stage, driver_version):
         # Send only fixed labels, numeric errors and version numbers. No command, SID, path or environment.
         modes = [mode or "attended-view" for mode in self.modes] or ["standard"]
-        return dict(stage=stage, wbsm=APP_VERSION, driver=driver_version, architecture=architecture(),
-                    windowsBuild=sys.getwindowsversion().build, modes=modes,
-                    results=dict(self.results) or {modes[-1]: f"0x{self.status:08X}"})
+        return startup_report(stage, driver_version, modes,
+                              self.results or {modes[-1]: f"0x{self.status:08X}"})
 
 
 def exit_status(driver, timeout=.35):

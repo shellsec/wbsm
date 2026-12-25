@@ -11,11 +11,27 @@ import _winapi
 import cua_runtime as runtime
 from windows_launch import child_start
 
-LIMITED_MODES = ("linked", "restricted", "safer")
+TOKEN_MODES = ("linked", "restricted", "safer")
+LIMITED_MODES = TOKEN_MODES + ("desktop",)
 
 
 class NoSplitToken(PermissionError):
     """The current logon does not provide a separate ordinary UAC token."""
+
+
+class NonPrimaryToken(PermissionError):
+    """The matching limited identity can be inspected but cannot launch a process."""
+
+
+class DesktopStartupError(RuntimeError):
+    """Keep a failed Explorer handshake out of the legacy attended-view fallback."""
+
+    def __init__(self, results):
+        self.results = dict(results)
+        super().__init__("普通桌面进程启动失败 / Standard desktop worker unavailable")
+
+    def diagnostics(self, stage, driver_version):
+        return runtime.startup_report(stage, driver_version, list(self.results), self.results)
 
 
 kernel = c.WinDLL("kernel32", use_last_error=True)
@@ -69,12 +85,16 @@ def process_token(handle, access=8):
         kernel.CloseHandle(token)
 
 
-def validate_worker(own, token):
+def _same_standard_user(own, token):
     user = info(own, 1, c.create_string_buffer(512))
     other = info(token, 1, c.create_string_buffer(512))
-    if not (number(token, 8) == 1 and standard(token)
+    return (standard(token)
             and number(own, 12) == number(token, 12)
-            and adv.EqualSid(c.c_void_p.from_buffer(user), c.c_void_p.from_buffer(other))):
+            and adv.EqualSid(c.c_void_p.from_buffer(user), c.c_void_p.from_buffer(other)))
+
+
+def validate_worker(own, token):
+    if number(token, 8) != 1 or not _same_standard_user(own, token):
         raise PermissionError("无法验证同账号、同会话的普通权限 / Invalid worker identity")
 
 
@@ -87,6 +107,8 @@ def limited_token():
         try:
             if number(limited, 18) != 3:
                 raise PermissionError("No limited UAC token")
+            if number(limited, 8) == 2 and _same_standard_user(own, limited):
+                raise NonPrimaryToken("Linked token is not primary")
             validate_worker(own, limited)
             yield limited
         finally:
@@ -151,7 +173,7 @@ def failure_detail(exc):
 
 def launch_worker(mode, launch, *, preflight=False, stop=None):
     """Only a native DLL initialization failure can reach SAFER. Never switch to elevated."""
-    candidates = LIMITED_MODES[LIMITED_MODES.index(mode):] if mode in LIMITED_MODES else (mode,)
+    candidates = list(TOKEN_MODES[TOKEN_MODES.index(mode):]) if mode in TOKEN_MODES else [mode]
     failures = []
     results = {}
     native = None
@@ -163,19 +185,32 @@ def launch_worker(mode, launch, *, preflight=False, stop=None):
         except runtime.DriverStartupError as exc:
             results[candidate or "attended-view"] = f"0x{exc.status:08X}"
             exc.results = dict(results)
-            exc.modes = candidates[:index + 1]
+            exc.modes = tuple(candidates[:index + 1])
             if exc.status != runtime.DLL_INIT_FAILED or candidate not in ("linked", "restricted"):
                 raise
             native = exc
         except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
             code = getattr(exc, "winerror", None)
             results[candidate or "attended-view"] = f"WinError {code}" if type(code) is int else "unavailable"
+            if candidate == "desktop":
+                if isinstance(exc, TimeoutError):
+                    results[candidate] = "timeout"
+                elif type(code) is not int:
+                    results[candidate] = "identity-or-policy" if isinstance(exc, PermissionError) else "handshake"
+                raise DesktopStartupError(results) from exc
             if isinstance(exc, NoSplitToken):
                 results[candidate] = "no-split-token"
+            if candidate == "linked" and isinstance(exc, NonPrimaryToken) and preflight:
+                import cua_desktop
+                results[candidate] = "non-primary-token"
+                if cua_desktop.available():
+                    # A real standard desktop takes precedence over synthesizing a token.
+                    # Do not switch identities or retry policy refusals.
+                    candidates[index + 1:] = ["desktop"]
             if native is not None:
                 # A missing restricted token must not hide the original NTSTATUS
                 # or make an attended share fall back to the elevated process.
-                native.modes = candidates[:index + 1]
+                native.modes = tuple(candidates[:index + 1])
                 native.results = dict(results)
                 raise native from exc
             if not preflight:
@@ -196,6 +231,8 @@ def prepare_worker(elevated, exe=None, *, stop=None, guard=None):
         raise PermissionError("WBSM 权限不符合要求，请以普通用户运行 / Standard desktop required")
     def probe(mode):
         if exe is None:
+            if mode == "desktop":
+                return None
             factory = limited_token if mode == "linked" else restricted_token
             with factory():
                 return None
@@ -266,8 +303,13 @@ class Worker:
 
 
 @contextmanager
-def limited_driver(exe, pid, mode="linked", *, inherit_desktop=False):
+def limited_driver(exe, pid, mode="linked", *, inherit_desktop=False, stop=None):
     """Only inherit the three stdio handles. Reject an unexpected child before any MCP I/O."""
+    if mode == "desktop":
+        import cua_desktop
+        with cua_desktop.driver(exe, pid, stop=stop) as worker:
+            yield worker
+        return
     with ExitStack() as parent, ExitStack() as child:
         factory = {"linked": limited_token, "restricted": restricted_token, "safer": safer_token}[mode]
         token = child.enter_context(factory())
@@ -326,7 +368,7 @@ def check_limited_driver(exe, mode="linked", *, stop=None, guard=None):
     def probe(retry):
         if guard:
             guard()
-        with limited_driver(exe, os.getpid(), mode, inherit_desktop=retry) as driver:
+        with limited_driver(exe, os.getpid(), mode, inherit_desktop=retry, stop=stop) as driver:
             return runtime.initialize_app_driver(driver, catalog=True, stop=stop,
                                                  version=runtime.expected_version(exe))
 

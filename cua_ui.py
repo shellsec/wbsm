@@ -39,9 +39,8 @@ def attach(dialog, connection, service, authorized, copy, handoff, display, endp
     def failure_details():
         if setup_failure:
             return setup_failure
-        if (share and share.state == "ended" and share.account == connection.get("account")
-                and share.startup_status == rt.DLL_INIT_FAILED):
-            return share.startup_diagnostics
+        if share and share.account == connection.get("account"):
+            return cs.startup_failure(share)
 
     def copy_diagnostic():
         details = failure_details()
@@ -63,7 +62,17 @@ def attach(dialog, connection, service, authorized, copy, handoff, display, endp
             "recover": tr("恢复连接", "Recovery"),
         }.get(details.get("stage"), "Cua")
         diagnostic.pack(side="left", padx=(0,5))
+        desktop = details.get("results", {}).get("desktop")
+        if desktop:
+            status.set(tr("普通桌面启动失败", "Desktop launch failed"))
+            hint.set(tr(f"{phase}未通过（{desktop}）。请确认同一用户的桌面已解锁、资源管理器正常运行，或点「复制诊断」。",
+                        f"{phase} failed ({desktop}). Unlock the same user's desktop and check File Explorer, or copy diagnostics."))
+            return
         status.set(tr("启动失败 · 0xC0000142", "Start failed · 0xC0000142"))
+        if details.get("results", {}).get("linked") == "non-primary-token":
+            hint.set(tr("当前登录的关联令牌不能启动程序，未找到同一用户的普通权限资源管理器。请用普通用户打开 WBSM。",
+                        "No eligible Explorer desktop for this user. Open WBSM as a standard user."))
+            return
         if details.get("results", {}).get("linked") == "no-split-token":
             hint.set(tr("当前登录没有配对的普通权限令牌，兼容启动也失败。请在普通 Windows 用户桌面打开 WBSM 和目标应用，或点「复制诊断」。",
                         "No linked standard token. Compatibility launch also failed. Open WBSM and the app in a standard Windows user session or click Copy diagnostics."))
@@ -284,7 +293,7 @@ def attach(dialog, connection, service, authorized, copy, handoff, display, endp
         if phase == "ended":
             update()
             display()
-            if current.startup_status == rt.DLL_INIT_FAILED:
+            if cs.startup_failure(current):
                 return
             if current.enrollment_changed is True:
                 status.set(tr("公钥授权已变化", "Key enrollment changed"))

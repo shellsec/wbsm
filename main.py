@@ -6,6 +6,13 @@ Windows Batch Script Manager - Windows 批处理脚本管理器
 统一管理 Windows 下的批处理脚本（.bat/.cmd）及 Python、Node.js、PowerShell 等脚本，支持启动、关闭、重启、端口与进程查看、定时任务等。
 """
 
+import sys
+
+# A desktop-only child must not initialize task storage, startup jobs or the GUI.
+if __name__ == "__main__" and sys.platform == "win32" and sys.argv[1:2] == ["--internal-cua-desktop"]:
+    import cua_desktop
+    sys.exit(cua_desktop.main(sys.argv[1:]))
+
 import json
 import os
 import tempfile
@@ -14,7 +21,6 @@ import re
 import socket
 import stat
 import subprocess
-import sys
 import threading
 import time
 import webbrowser

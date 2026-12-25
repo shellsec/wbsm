@@ -98,6 +98,77 @@ class StartupTests(unittest.TestCase):
                 self.assertFalse(data["controlAvailable"])
                 self.assertIn("0xC0000142", cs.instructions(data))
 
+    def test_non_primary_linked_token_selects_same_desktop_not_a_filtered_clone(self):
+        import cua_desktop
+        st = self.st
+        exe = Path("cua-driver.exe")
+        schema = {"name": "computer"}
+        with patch.object(cua_desktop, "available", return_value=True), \
+                patch.object(st, "check_limited_driver", side_effect=[st.NonPrimaryToken(), schema]) as start:
+            self.assertEqual(st.prepare_worker(True, exe), ("desktop", schema))
+            self.assertEqual([call.args[1] for call in start.call_args_list], ["linked", "desktop"])
+        with patch.object(cua_desktop, "available", return_value=False), \
+                patch.object(st, "check_limited_driver", side_effect=[st.NonPrimaryToken(), schema]) as start:
+            self.assertEqual(st.prepare_worker(True, exe), ("restricted", schema))
+            self.assertEqual([call.args[1] for call in start.call_args_list], ["linked", "restricted"])
+
+    def test_desktop_failure_disables_control_and_keeps_private_details_local(self):
+        import cua_desktop
+        cs, st = self.cs, self.st
+        for error, result in [(TimeoutError("private"), "timeout"), (PermissionError("private"), "identity-or-policy"),
+                              (ValueError("private"), "handshake"), (rt.DriverStartupError(DLL_FAILED), "0xC0000142")]:
+            with self.subTest(result=result), patch.object(cs, "account_sid", return_value="sid"), \
+                    patch.object(cs, "desktop_open", return_value=True), \
+                    patch.object(cs, "identity", return_value=("sid", True)), \
+                    patch.object(rt, "_runtime_lock", return_value=ExitStack()), patch.object(rt, "_validate"), \
+                    patch.object(rt, "check_stdio") as elevated, patch.object(cs, "create_pipe") as external, \
+                    patch.object(cs, "inventory", side_effect=lambda _: {"installed": True}), \
+                    patch.object(cua_desktop, "available", return_value=True), \
+                    patch.object(st, "check_limited_driver", side_effect=[st.NonPrimaryToken(), error]) as start:
+                share = cs.Share("demo", lambda _: True)
+                share._run()
+                self.assertEqual(share.state, "ended")
+                self.assertEqual(start.call_count, 2)
+                elevated.assert_not_called()
+                external.assert_not_called()
+                data = cs.session_inventory("demo", share)
+                self.assertEqual(data["remote"], "startup-failed")
+                self.assertFalse(data["controlAvailable"])
+                self.assertEqual(data["startupDiagnostics"]["results"],
+                                 {"linked": "non-primary-token", "desktop": result})
+                self.assertNotIn("private", str(data))
+                self.assertIn("资源管理器", cs.instructions(data))
+                self.assertNotIn("startupDiagnostics", cs.session_inventory("other", share))
+
+    def test_desktop_helper_rejects_wrong_scope_before_opening_io(self):
+        import cua_desktop as helper
+        ticket = "a" * 32
+        option = "--internal-cua-desktop"
+        with patch.object(helper, "_run") as run:
+            for args in ([], [option], [option, "0", ticket], [option, "4294967296", ticket],
+                         [option, "1", ticket + " foo"], [option, "1", ticket, "other.exe"]):
+                self.assertEqual(helper.main(args), 2)
+            run.assert_not_called()
+        with patch.object(self.cs, "desktop_open", return_value=True), \
+                patch.object(self.cs, "identity", return_value=("same", True)), \
+                patch.object(helper, "_connect") as connect:
+            self.assertEqual(helper.main([option, "1", ticket]), 3)
+            connect.assert_not_called()
+        with patch.object(self.cs, "desktop_open", return_value=False), \
+                patch.object(helper, "_launch") as launch:
+            with self.assertRaises(PermissionError):
+                with helper.driver(rt.executable(rt.home()), 1):
+                    self.fail("No interactive desktop")
+            launch.assert_not_called()
+
+    def test_desktop_lost_approval_during_launch_cannot_send_target(self):
+        import cua_desktop as helper
+        stop = threading.Event()
+        stop.set()
+        with self.assertRaises(PermissionError), patch.object(helper.kernel, "ConnectNamedPipe") as connect:
+            helper._accept(None, stop)
+        connect.assert_not_called()
+
     def test_no_split_token_and_restricted_loader_failure_use_verified_normal_user(self):
         st = self.st
         schema = {"name": "computer"}
