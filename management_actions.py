@@ -144,6 +144,23 @@ class Operations:
             raise PermissionError("SSH enrollment changed or was disabled. Management suspended.")
         return info
 
+    def window_readiness(self):
+        """Snapshot for an already-authorized account. Never start Cua or bind an app."""
+        state = "ready"
+        try:
+            if not cua_runtime.installed(cua_runtime.home()):
+                state = "cua-not-installed"
+            else:
+                cua_session._main_window(self.main_widget)
+        except (OSError, RuntimeError, ValueError) as exc:
+            state = str(exc)
+        session = self.share()
+        shared = "off"
+        if (session and session.account.casefold() == self.account.casefold()
+                and not session.stop.is_set() and session.state in {"armed", "starting", "waiting", "connected"}):
+            shared = session.state
+        return state, shared
+
     def available(self):
         actions = set(READ)
         if not self.maintenance() and not approvals_required(self.root):
@@ -191,6 +208,8 @@ class Operations:
                             "wbsmWindowGranted": self.policy.get("wbsmWindow") is True,
                             "sshWindowGranted": SSH_WINDOW_CAPTURE in self.available(),
                             "controlAllowed": desktop["controlAllowed"], "permission": desktop.get("permission"),
+                            "canReconnect": desktop.get("canReconnect", False),
+                            "needsObservation": desktop.get("needsObservation", False),
                             "state": ("not-shared" if desktop["remote"] == "requires-local-share" else desktop["remote"]),
                             "interactiveDesktop": desktop.get("interactiveDesktop", False),
                             **{k: desktop[k] for k in ("startupAttempt", "startupDiagnostics", "testWindow",

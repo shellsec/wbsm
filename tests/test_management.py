@@ -55,6 +55,23 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(wire.WINDOW_TICKET.fullmatch(ticket)[1], wire.instance_id(self.root))
         return ticket
 
+    def test_cua_readiness_requires_same_grant_and_never_issues_or_replaces_a_ticket(self):
+        self.assertEqual(self.server.handle(wire.WINDOW_CHECK), b"denied")
+        with patch.object(service, "_account_peer", return_value=True):
+            self.ops.validate.side_effect = PermissionError("scope changed")
+            self.assertEqual(self.server.handle(wire.WINDOW_CHECK, pipe=17), b"scope-denied")
+            self.ops.window_readiness.assert_not_called()
+            self.ops.validate.side_effect = None
+            self.ops.window_readiness.return_value = ("wbsm-dialog-open", "waiting")
+            self.assertEqual(self.server.handle(wire.WINDOW_CHECK, pipe=17), b"wbsm-dialog-open waiting")
+            self.ops.validate.assert_called_with(wire.SSH_WINDOW_CAPTURE, {})
+            self.assertIsNone(self.server._ticket)
+            ticket = self.ssh_ticket()
+            self.assertEqual(self.server.handle(wire.WINDOW_CHECK, pipe=17), b"busy waiting")
+            self.assertEqual(self.server._ticket[0], ticket)
+            self.ops.window_readiness.return_value = ("private-path", "connected")
+            self.assertEqual(self.server.handle(wire.WINDOW_CHECK, pipe=17), b"unavailable off")
+
     def test_ssh_ticket_requires_enrolled_pipe_peer_and_current_scope(self):
         self.assertEqual(self.server.handle(wire.WINDOW_ISSUE), b"denied")
         with patch.object(service, "_account_peer", return_value=False):
@@ -410,6 +427,26 @@ class ProtocolTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 remote_cli._endpoint("demo", {**profile, **bad})
 
+    def test_cua_status_is_pinned_and_accepts_no_credentials_or_arbitrary_output(self):
+        args = SimpleNamespace(target="office", timeout=30)
+        profile = dict(host="192.0.2.1", machine="OFFICE", port=2222, account="demo", pin="a"*32,
+                       instance="b"*20)
+        with patch.object(remote_cli, "_tool", return_value="ssh"), patch.object(subprocess,"run") as run:
+            with self.assertRaises(PermissionError):
+                remote_cli._cua_status(args, dict(profile, instance=""))
+            run.assert_not_called()
+            run.return_value = SimpleNamespace(returncode=0, stdout=b"ready off\r\n")
+            result = remote_cli._cua_status(args, profile)
+            self.assertEqual(result, dict(mainWindow="ready", applicationShare="off", apiVerified=False, captureReady=True))
+            self.assertEqual(json.loads(run.call_args.kwargs["input"]), dict(machine="OFFICE", instance="b"*20))
+            self.assertIn("StrictHostKeyChecking=yes",run.call_args.args[0])
+            self.assertIn("ClearAllForwardings=yes",run.call_args.args[0])
+            for status in (0, 44, 47, 48, 50, 51, 255):
+                run.return_value = SimpleNamespace(returncode=status, stdout=b"ready private-info")
+                with self.assertRaises(ConnectionError) as cm:
+                    remote_cli._cua_status(args, profile)
+                self.assertNotIn("private-info",str(cm.exception))
+
     def test_window_controller_requires_pinned_instance_and_never_overwrites_or_logs_keys(self):
         import base64
         args = SimpleNamespace(target="office", api_port=8822, wbsm_screenshot=self.root/"main.png", timeout=90)
@@ -590,6 +627,19 @@ class ScopeTests(unittest.TestCase):
         env = patch.dict(os.environ, WBSM_REQUIRE_TASK_APPROVAL="0")
         env.start()
         self.addCleanup(env.stop)
+
+    def test_window_readiness_reports_the_main_frame_separately_from_app_share(self):
+        share = SimpleNamespace(account="wbsm-test", stop=threading.Event(), state="connected")
+        self.ops.share = lambda: share
+        with patch.object(self.act.cua_runtime, "installed", return_value=True) as installed, \
+                patch.object(self.act.cua_session, "_main_window", return_value=20) as frame:
+            self.assertEqual(self.ops.window_readiness(), ("ready","connected"))
+            frame.side_effect = RuntimeError("wbsm-dialog-open")
+            share.account = "different"
+            self.assertEqual(self.ops.window_readiness(), ("wbsm-dialog-open","off"))
+            installed.return_value = False
+            self.assertEqual(self.ops.window_readiness(), ("cua-not-installed","off"))
+            self.assertEqual(frame.call_count, 2)
 
     def test_saved_scope_is_detached_and_external_revocation_suspends_running_manager(self):
         store = service.Enrollment(self.core.CONFIG_PATH.parent, self.root)

@@ -429,6 +429,17 @@ For keys, folders and logs, pass the returned `nextOffset` as `{"offset":32}` to
 
 **Capture WBSM's main window.** In **Remote Access → Remote management → Scope**, select **Allow SSH account + local API to view this WBSM window** and save. Start the authenticated API, install Cua, close WBSM dialogs and leave the main window visible on an unlocked desktop. This covers all logins to the enrolled SSH account until the SSH keys change. Updates preserve existing permissions.
 
+**Check readiness first.** After granting SSH access to the WBSM window, run `python remote_cli.py office --cua-status` on the controller. It needs no management key. It checks the window without starting the driver, requesting a screenshot ticket or testing the API.
+
+| State | Next step |
+|---|---|
+| `mainWindow: ready` | Request the screenshot and verify the returned PNG. |
+| `wbsm-dialog-open` or `wbsm-window-not-visible` | Close WBSM dialogs and restore the main window. |
+| `interactive-desktop-required` or `cua-not-installed` | Check that the desktop is unlocked and Cua is installed. |
+| `applicationShare: off` | No other app is shared. The WBSM window grant still works independently. |
+
+If management does not respond, verify the running instance and SSH window grant on the Remote management button. App sharing alone does not grant access to WBSM. After reconnecting to a shared app, use `computer({})` to inspect it again. Verify uncertain input before taking further action.
+
 **On the controller**, enroll an SSH alias from a handoff containing `remoteManagement.instance`. Set `WBSM_API_KEY` or `WBSM_API_KEY_OFFICE` for the alias `office`. Run `python remote_cli.py office --wbsm-screenshot main.png` with a new filename. Add `--api-port PORT` for a custom port. The confirmed default API key works through SSH without a separate management key.
 
 The client obtains a single-use credential over SSH and calls `POST /remote-access/desktop/wbsm/screenshot` on the target's loopback interface. The PNG shows only this WBSM main window, including tasks, addresses and logs. No copy is kept on the target. This grants no input, other apps or desktop access. Uncheck and save to revoke. Existing management-key access has a separate opt-in.

@@ -83,6 +83,10 @@ def check(ssh, archive):
         with patch.object(remote_cli,"_profile_path",return_value=work/"qa.json"), \
                 patch.object(remote_cli,"_tool",return_value=str(ssh/"ssh.exe")), \
                 patch.dict(os.environ,dict(wire.client_env(),WBSM_API_KEY_QA=PUBLIC_DEFAULT_KEY),clear=True):
+            readiness = remote_cli._cua_status(args,profile)
+            assert readiness == dict(mainWindow="ready", applicationShare="off",
+                                     captureReady=True, apiVerified=False), readiness
+            print("SSH window ready, no application share. Preflight issued no capture.")
             receipt = remote_cli._wbsm_screenshot(args,profile)
             png = args.wbsm_screenshot.read_bytes()
             rt._check_png_frame({"content":[{"type":"image","data":base64.b64encode(png).decode()}]},2560,4096)

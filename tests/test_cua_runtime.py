@@ -228,6 +228,130 @@ class DesktopTests(unittest.TestCase):
         for tool in ("browser","apps","recording","run_script"):
             self.assertFalse(call(tool,{},True))
 
+    def _bound_share(self):
+        cs = self.cs
+        app = Mock(pid=73)
+        with patch.object(cs, "account_sid", return_value="sid"):
+            share = cs.Share("demo", lambda _: True, apps={app.pid: app}, revision="fixture")
+        share.valid = Mock(return_value=True)
+        share.state, share.process, share.control = "connected", app, True
+        share.stack, share.driver = Mock(), Mock()
+        share.driver.poll.return_value = None
+        self.addCleanup(share.close)
+        return share
+
+    def test_early_pipe_disconnect_reuses_only_a_valid_preapproved_grant(self):
+        cs = self.cs
+        for direct, valid in ((True, True), (True, False), (False, True)):
+            share = self._bound_share()
+            process = share.process
+            share.preapproved = direct
+            if not valid:
+                share.valid.side_effect = [True, False]
+            with self.subTest(direct=direct, valid=valid), patch.object(share.stop, "wait", return_value=False), \
+                    patch.object(cs, "kernel") as kernel, patch.object(cs.c, "get_last_error", side_effect=[232, 536, 535]):
+                kernel.ConnectNamedPipe.return_value = False
+                self.assertEqual(share._accept(42), direct and valid)
+                if direct and valid:
+                    kernel.DisconnectNamedPipe.assert_called_once_with(42)
+                    self.assertEqual(kernel.ConnectNamedPipe.call_count, 3)
+                else:
+                    kernel.DisconnectNamedPipe.assert_not_called()
+                    kernel.ConnectNamedPipe.assert_called_once_with(42, None)
+                self.assertIs(share.process, process)
+                self.assertTrue(share.control)
+
+    def test_relay_preserves_desktop_startup_failure_at_bind_and_recovery(self):
+        cs = self.cs
+        def read(_handle, data, _length, count, _overlapped):
+            data.value = b'{}\n'
+            count._obj.value = len(data.value)
+            return True
+        for stage in ("bind", "recover"):
+            share = self._bound_share()
+            share.startup_stage = stage
+            failure = cs.standard.DesktopStartupError({"desktop": "desktop-mcp-timeout"})
+            with self.subTest(stage=stage), patch.object(cs.kernel, "ReadFile", side_effect=read), \
+                    patch.object(share, "_dispatch", side_effect=failure) as dispatch, \
+                    patch.object(rt, "installed_version", return_value=rt.VERSION):
+                share._relay(42)
+                dispatch.assert_called_once()
+                self.assertTrue(share.stop.is_set())
+                share.state = "ended"
+                self.assertEqual(cs.startup_failure(share)["stage"], stage)
+                self.assertEqual(cs.startup_failure(share)["results"], failure.results)
+
+    def test_malformed_computer_reply_blocks_input_until_a_fresh_observation(self):
+        cs = self.cs
+        action = dict(view=8, actions=[{"click": {"row": 2}}])
+        invalid = (None, {}, {"result": None}, {"result": {}}, {"result": {"content": []}},
+                   {"result": {"content": ["PRIVATE"]}}, {"result": {"content": [{"type": "image"}]}},
+                   {"result": cs.result("  ")}, {"result": cs.result("PRIVATE"), "error": {"code": -1}})
+        for bad in invalid:
+            share = self._bound_share()
+            process = share.process
+            share.need_view = False
+            replacement = Mock()
+            replacement.poll.return_value = None
+            def reconnect(app, control):
+                share.driver = replacement
+            with self.subTest(bad=bad), patch.object(share, "_connect", side_effect=reconnect) as connect, \
+                    patch.object(rt, "installed_version", return_value=rt.VERSION), patch.object(rt, "exit_status"), \
+                    patch.object(rt, "driver_rpc", side_effect=[bad, {"result": cs.result("Current view 9")}]) as rpc:
+                response = share._computer(1, {})
+                self.assertTrue(response["result"]["isError"])
+                self.assertNotIn("PRIVATE", str(response))
+                self.assertTrue(share.need_view)
+                self.assertEqual(share.capture_diagnostics["reason"], "invalid-reply")
+                self.assertTrue(share._computer(2, action)["result"]["isError"])
+                connect.assert_not_called()
+                rpc.assert_called_once()
+                self.assertFalse(share._computer(3, {})["result"]["isError"])
+                connect.assert_called_once_with(process, True)
+                self.assertFalse(share.need_view)
+                self.assertIsNone(share.capture_diagnostics)
+                self.assertEqual([call.args[1]["params"]["arguments"] for call in rpc.call_args_list], [{}, {}])
+
+    def test_client_disconnect_discards_the_view_before_reconnecting(self):
+        cs = self.cs
+        share = self._bound_share()
+        share.need_view = False
+        with patch.object(share, "_connect") as connect, patch.object(share, "_relay") as relay, \
+                patch.object(cs, "inventory", return_value=dict(installed=True)):
+            share._serve_client(42)
+            connect.assert_called_once_with(share.process, True)
+            relay.assert_called_once_with(42)
+            self.assertIsNone(share.driver)
+            share.state = "waiting"
+            self.assertTrue(cs.session_inventory(share.account, share)["needsObservation"])
+
+    def test_observation_status_covers_binding_and_failed_input(self):
+        cs = self.cs
+        share = self._bound_share()
+        def info():
+            return cs.session_inventory(share.account, share)
+        image = {"content": [{"type": "image", "data": "YWJj", "mimeType": "image/png"}]}
+        replies = [{"result": image}, {"result": cs.result("stale view", True)}, {"result": image}, {}]
+        with patch.object(cs, "inventory", side_effect=lambda _: dict(installed=True)), \
+                patch.object(rt, "installed_version", return_value=rt.VERSION), patch.object(rt, "exit_status"), \
+                patch.object(rt, "driver_rpc", side_effect=replies) as rpc:
+            self.assertTrue(info()["needsObservation"])
+            self.assertNotIn("驱动中断", cs.instructions(info()))
+            self.assertEqual(share._computer(1, {})["result"], image)
+            self.assertNotIn("needsObservation", info())
+            action = dict(view=2, actions=[{"click": {"row": 1}}])
+            self.assertTrue(share._computer(2, action)["result"]["isError"])
+            self.assertTrue(info()["needsObservation"])
+            self.assertEqual(share._computer(3, {})["result"], image)
+            self.assertNotIn("needsObservation", info())
+            error = share._computer(4, action)["result"]
+            self.assertTrue(error["isError"])
+            self.assertIn("Outcome unknown", error["content"][0]["text"])
+            self.assertEqual(info()["captureDiagnostics"]["stage"], "input")
+            self.assertTrue(info()["needsObservation"])
+            self.assertTrue(share._computer(5, action)["result"]["isError"])
+            self.assertEqual(rpc.call_count, 4)
+
     def test_windows_rejects_pipe_client_with_different_sid(self):
         cs = self.cs
         name = "wbsm-cua-" + secrets.token_hex(16)

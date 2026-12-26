@@ -72,12 +72,16 @@ class Management:
     def active(self):
         return bool(self.service and self.service.ready.is_set() and not self.service.stopped.is_set())
 
+    def ssh_window_granted(self, account):
+        return bool(account and self.active() and self.settings and self.settings.get("account") == account
+                    and ssh_window_allowed(self.settings))
+
     def handoff(self, account):
         if not self.active() or self.settings["account"] != account:
             return None
         return {"instance": self.store.instance, "transport": "SSH", "keyEnvironment": "WBSM_MANAGEMENT_KEY",
                 "wbsmWindowGranted": self.settings.get("wbsmWindow") is True,
-                "sshWindowGranted": ssh_window_allowed(self.settings),
+                "sshWindowGranted": self.ssh_window_granted(account),
                 "enrollCommand": "python remote_cli.py <alias> --enroll -",
                 "statusCommand": "python remote_cli.py <alias> --manage status",
                 "operationsCommand": "python remote_cli.py <alias> --manage history",
@@ -284,7 +288,9 @@ def show(manager, parent, account, tr, changed):
     def display():
         state = (tr("已开启", "On") if manager.active() else
                  tr("未就绪", "Not ready") if manager.settings else tr("未开启", "Off"))
-        title.set(f"{account}   ·   {state}   ·   {manager.store.instance[:10]}")
+        window = (tr("SSH 主窗口已授权", "SSH window granted") if manager.ssh_window_granted(account)
+                  else tr("SSH 主窗口未授权", "No SSH window grant"))
+        title.set(f"{account}   ·   {state}   ·   {window}   ·   {manager.store.instance[:10]}")
         copy.state(["!disabled"] if manager.active() else ["disabled"])
         off.state(["!disabled"] if manager.settings or manager.fault else ["disabled"])
         rotate.state(["!disabled"] if manager.settings else ["disabled"])
@@ -297,6 +303,12 @@ def show(manager, parent, account, tr, changed):
         if manager.service and not manager.service.ready.is_set():
             top.after(80, finish)
             return
+        if manager.ssh_window_granted(account):
+            note.set(tr("SSH 主窗口截图已授权。关闭 WBSM 的对话框并保持主窗口可见，截图无需管理密钥。",
+                        "SSH window snapshots enabled. Close WBSM dialogs and leave the main window visible. No management key needed."))
+        elif manager.active():
+            note.set(tr("远程管理已开启，SSH 主窗口截图未授权。需要管理密钥时请单独复制并妥善保管。",
+                        "Management enabled without SSH window access. If needed, copy and store the management key separately."))
         display()
         changed()
 
@@ -321,12 +333,7 @@ def show(manager, parent, account, tr, changed):
                                    updates=updates.get(), forwarding=values, ports=sorted(set(map(int, ports_text))),
                                    directories=grants, wbsmWindow=main_view.get(),
                                    sshWindowRevision=revision if ssh_view.get() else None), rotate=renew or bool(manager.fault))
-            if ssh_view.get():
-                note.set(tr("已授权 SSH 账号截图。关闭本工具的对话框并保持主窗口可见，截图无需管理密钥。",
-                            "SSH snapshots enabled. Close WBSM dialogs and keep the main window visible. No management key needed for SSH snapshots."))
-            else:
-                note.set(tr("请单独复制管理密钥，保存在控制端的 WBSM_MANAGEMENT_KEY 中。接入提示词不包含它。",
-                            "Copy the management key separately to WBSM_MANAGEMENT_KEY on the controller. It is excluded from AI handoffs."))
+            note.set(tr("正在检查管理通道…", "Checking management channel…"))
             finish()
         except (ValueError, RuntimeError, OSError) as exc:
             note.set(str(exc))
@@ -355,6 +362,7 @@ def show(manager, parent, account, tr, changed):
     for btn in (copy, rotate, off):
         btn.pack(side="left", padx=(0, 6))
     save.pack(side="right")
-    note.set(tr("管理密钥和 SSH 登录凭据分开保管。关闭管理可作废密钥。", "Store management and SSH credentials separately. Disable management to revoke access."))
+    note.set(tr("修改勾选项后请保存。Cua 应用共享和本工具主窗口截图分别授权。",
+                "Save changes to apply them. App sharing and WBSM window snapshots use separate grants."))
     display()
     return top

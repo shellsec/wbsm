@@ -62,9 +62,10 @@ def attach(dialog, connection, service, authorized, copy, handoff, display, endp
         if setup_failure:
             return setup_failure
         if share and share.account == connection.get("account"):
+            if startup := cs.startup_failure(share):
+                return startup
             if isinstance(getattr(share, "capture_diagnostics", None), dict):
                 return share.capture_diagnostics
-            return cs.startup_failure(share)
 
     def copy_diagnostic():
         details = failure_details()

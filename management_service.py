@@ -264,7 +264,7 @@ class Service:
                     break
             return
 
-    def _issue_ticket(self, pipe):
+    def _issue_ticket(self, pipe, *, check_only=False):
         if self.stopped.is_set() or not _account_peer(pipe, self.sid):
             return b"denied"
         try:
@@ -272,16 +272,22 @@ class Service:
             self.ops.validate(wire.SSH_WINDOW_CAPTURE, {})
         except (PermissionError, ValueError, OSError):
             return b"scope-denied"
-        if self.active or self._frame or (self._ticket and self._ticket[1] > time.monotonic()):
+        busy = self.active or self._frame or (self._ticket and self._ticket[1] > time.monotonic())
+        if check_only:
+            state, shared = self.ops.window_readiness()
+            if state not in wire.WINDOW_STATES or shared not in wire.SHARE_STATES:
+                return b"unavailable off"
+            return (("busy" if busy else state) + " " + shared).encode("ascii")
+        if busy:
             return b"busy"
         key = "wbsm-w1-" + wire.key_instance(self.key) + "-" + secrets.token_urlsafe(32)
         self._ticket = (key, time.monotonic() + 30, None)
         return key.encode("ascii")
 
     def handle(self, record, *, pipe=None):
-        if record == wire.WINDOW_ISSUE:
+        if record in (wire.WINDOW_ISSUE, wire.WINDOW_CHECK):
             with self.lock:
-                return self._issue_ticket(pipe)
+                return self._issue_ticket(pipe, check_only=record == wire.WINDOW_CHECK)
         ssh = record.startswith(wire.WINDOW_PREFIX)
         if ssh:
             with self.lock:

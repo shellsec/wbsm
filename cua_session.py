@@ -180,7 +180,7 @@ def session_inventory(account, share):
         data.update(remote=phase, processId=process.pid if process is not None else None,
                     permission=("interact" if enabled else "view") if process is not None else "discover",
                     singleUse=not direct, canReconnect=direct, controlAllowed=enabled)
-        if share.recovering is True:
+        if process is not None and share.need_view is True:
             data["needsObservation"] = True
         if process is None:
             data.update(appDiscovery=True, requiresLocalApproval=not direct)
@@ -314,7 +314,7 @@ def instructions(desktop):
                 "使用本次 Codex 命令或重新复制 AI 接入信息。不要把本机 MCP 当成远程共享。")
     use += "本次桌面授权不设时长上限。锁屏、停止控制或退出已绑定应用后需重新授权。"
     if desktop.get("needsObservation"):
-        use += "驱动中断，先用 computer({}) 重新查看原应用，勿重复执行上一次操作。"
+        use += "需要先用 computer({}) 查看已绑定应用的当前窗口，勿重复执行上一次操作。"
     if desktop.get("controlAllowed") is False:
         use += "本次仅可查看和截图，只能请求 view。禁止点击、输入或尝试提升权限。"
     else:
@@ -419,6 +419,27 @@ def tools(schema, control, preapproved=False):
 
 def result(text, error=False):
     return dict(content=[dict(type="text", text=text)], isError=error)
+
+
+def _valid_computer_reply(reply):
+    """A missing or empty result cannot confirm a fresh view or an input outcome."""
+    if not isinstance(reply, dict):
+        return False
+    if "error" in reply:
+        return "result" not in reply and isinstance(reply["error"], dict) and bool(reply["error"])
+    outcome = reply.get("result")
+    if not isinstance(outcome, dict) or type(outcome.get("isError", False)) is not bool:
+        return False
+    content = outcome.get("content")
+    if not isinstance(content, list) or not content:
+        return False
+    for block in content:
+        if not isinstance(block, dict) or block.get("type") not in ("text", "image"):
+            return False
+        value = block.get("text" if block["type"] == "text" else "data")
+        if not isinstance(value, str) or not value.strip():
+            return False
+    return True
 
 
 class Request:
@@ -837,6 +858,11 @@ class Share:
             code = c.get_last_error()
             if code == 535:
                 return self.valid()
+            if code == 232:  # ERROR_NO_DATA: the client disconnected before this poll.
+                if not self.preapproved or not self.valid():
+                    return False
+                checked(kernel.DisconnectNamedPipe(handle))
+                continue
             if code != 536:  # ERROR_PIPE_LISTENING
                 raise c.WinError(code)
         return False
@@ -864,6 +890,7 @@ class Share:
                 worker.join(timeout=4)
                 if worker.is_alive():
                     self.close()
+                self.need_view = True
                 self.driver = None
 
     def _connect(self, process, control):
@@ -992,6 +1019,8 @@ class Share:
             with runtime.rpc_deadline(self.driver, runtime.CALL_TIMEOUT, self.stop, "操作超时 / Request"):
                 response = runtime.driver_rpc(self.driver, dict(jsonrpc="2.0", id=ident, method="tools/call",
                                                 params=dict(name="computer", arguments=args)))
+            if not _valid_computer_reply(response):
+                raise runtime.DriverFrameError("invalid-reply")
         except (OSError, ValueError) as exc:
             detail = self._capture_error(exc, observing)
             self._drop_driver()
@@ -1001,8 +1030,7 @@ class Share:
                              "Check desktop.info. Use computer({}) only on this same app. Do not replay input.")
             return error(f"Cua {reason} ({detail}). Outcome unknown. Do not repeat. "
                          "Call computer({}) to reconnect and inspect the same app.")
-        outcome = response.get("result")
-        self.need_view = bool(response.get("error") or not isinstance(outcome, dict) or outcome.get("isError"))
+        self.need_view = "error" in response or response["result"].get("isError", False)
         if self.need_view:
             # Keep driver-provided messages, paths and screen text out of diagnostics.
             self._capture_error(runtime.DriverFrameError("tool-error"), observing)
@@ -1102,7 +1130,8 @@ class Share:
                         offset += count.value
                         if count.value == 0:
                             self.stop.wait(.005)
-        except (OSError, ValueError, TypeError, KeyError, StopIteration, psutil.Error) as exc:
+        except (OSError, ValueError, TypeError, KeyError, StopIteration,
+                psutil.Error, standard.DesktopStartupError) as exc:
             disconnected = getattr(exc, "winerror", None) in (109, 232, 233)
             if not self.stop.is_set() and not disconnected:
                 self._record_error(exc)

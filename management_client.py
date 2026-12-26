@@ -28,6 +28,14 @@ SSH_WINDOW_CAPTURE = "desktop.wbsm.ssh"
 WINDOW_ACTIONS = (WINDOW_CAPTURE, SSH_WINDOW_CAPTURE)
 WINDOW_TICKET = re.compile(r"wbsm-w1-([a-f0-9]{20})-([A-Za-z0-9_-]{43})")
 WINDOW_ISSUE = b"wbsm-ssh-window-v1"
+WINDOW_CHECK = b"wbsm-ssh-window-check-v1"
+# Only these fixed states can cross the SSH readiness channel. No image,
+# driver payload, pipe name, application name or credential is returned.
+WINDOW_STATES = frozenset({
+    "ready", "busy", "interactive-desktop-required", "wbsm-window-owner-changed",
+    "wbsm-window-not-visible", "wbsm-dialog-open", "cua-not-installed", "unavailable",
+})
+SHARE_STATES = frozenset({"off", "armed", "starting", "waiting", "connected"})
 WINDOW_PREFIX = b"wbsm-window:"
 WINDOW_PART = "desktop.wbsm.frame"
 # Both the frame and the signed envelope use base64. Keep each envelope under

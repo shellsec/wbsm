@@ -296,7 +296,7 @@ def local_config(root):
     return {"mcpServers": {"cua-driver": {"command": str(executable(root)), "args": ["mcp"], "env": ENV}}}
 
 
-def _retry_busy(operation, *args, **kwargs):
+def _retry_busy(operation, *args, cancel=None, **kwargs):
     """Windows can briefly deny access after extracting or executing a binary."""
     for delay in (0.1, 0.25, 0.5, 1, 2):
         try:
@@ -304,7 +304,10 @@ def _retry_busy(operation, *args, **kwargs):
         except OSError as exc:
             if getattr(exc, "winerror", None) not in (5, 32, 33, 145):
                 raise
-            time.sleep(delay)
+            if cancel is None:
+                time.sleep(delay)
+            elif cancel.wait(delay):
+                raise RuntimeError("Cua session stopped") from None
     return operation(*args, **kwargs)
 
 
@@ -412,11 +415,15 @@ def driver_rpc(driver, message):
 @contextmanager
 def rpc_deadline(driver, timeout, stop, phase):
     """Interrupt a blocked pipe by terminating only the private worker for this request."""
+    if timeout is None and stop is None:
+        yield
+        return
     expired = threading.Event()
     done = threading.Event()
 
     def expire():
-        deadline = time.monotonic() + timeout
+        # communicate() owns its timeout and only needs the stop watcher.
+        deadline = time.monotonic() + timeout if timeout is not None else float("inf")
         while not done.is_set():
             if stop is not None and stop.is_set():
                 driver.terminate()
@@ -496,23 +503,36 @@ def check_stdio(exe, pid=None, *, return_schema=False, stop=None, guard=None):
                    clientInfo={"name": "WBSM", "version": "1"}))
     requests += rpc("notifications/initialized") + rpc("tools/list", id=2)
     mode = "单应用 / App" if pid else "本机 / Local"
+
+    def check_stop(process=None):
+        if stop is not None and stop.is_set():
+            if process is not None and process.poll() is None:
+                process.terminate()
+            raise RuntimeError("Cua session stopped")
+
     def run_probe(retry):
+        check_stop()
         if guard:
             guard()
-        with _retry_busy(_spawn, exe, pid, retry) as process:
+            check_stop()
+        with _retry_busy(_spawn, exe, pid, retry, cancel=stop) as process:
+            check_stop(process)
             try:
-                output, _ = process.communicate(input=requests.encode(), timeout=15)
+                with rpc_deadline(process, None, stop, mode):
+                    output, _ = process.communicate(input=requests.encode(), timeout=15)
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait(timeout=3)
                 raise
             except OSError as exc:
+                check_stop(process)
                 code = exit_status(process)
                 if code:
                     raise DriverStartupError(code) from exc
                 if code is None:
                     process.kill()
                 raise
+            check_stop()
             if process.returncode:
                 raise DriverStartupError(process.returncode)
             return output

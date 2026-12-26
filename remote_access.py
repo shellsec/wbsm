@@ -483,7 +483,7 @@ def _connection_handoff(connection, detected_public_ip=None, *, tailscale=None, 
         "\n\n本实例已授权远程管理。使用 wbsm-operations 包的 remote_cli.py 和已验证的 SSH 别名。"
         "首次可从本接入 JSON 登记别名并核对主机指纹，已登记时先 --verify。"
         "管理密钥只从控制端 WBSM_MANAGEMENT_KEY 或该别名专用的环境变量读取，不要在聊天中索取。"
-        "先 --manage status 核对主机、账号、可用操作和范围，仅按用户要求使用对应操作。"
+        "仅在需要管理密钥的操作前用 --manage status 核对主机、账号、可用操作和范围。已授权的 SSH 主窗口截图跳过这一步。"
         "API 未运行时可经 SSH 调用 api.start 并用 api.verify 验证。浏览器未就绪时使用 browser.install。"
         "中转仅限 allowedTargets，目录仅限 allowedDirectories。重启或断线后用操作编号查回执，勿重复提交。"
         "已授权桌面断线时可用 desktop.info 查看可重连状态。管理密钥本身不授予桌面权限。"
@@ -491,7 +491,8 @@ def _connection_handoff(connection, detected_public_ip=None, *, tailscale=None, 
     )
     if management and management.get("sshWindowGranted") is True:
         access_help += (
-            "本实例已授权 SSH 账号截取 WBSM 主窗口。使用已登记的控制端别名和 WBSM_API_KEY 运行 "
+            "本实例已授权 SSH 账号截取 WBSM 主窗口。先运行 python remote_cli.py <alias> --cua-status 核对 mainWindow，"
+            "applicationShare 只代表单独的应用共享。就绪后使用已登记的控制端别名和 WBSM_API_KEY 运行 "
             "python remote_cli.py <alias> --wbsm-screenshot main.png，SSH 方式无需管理密钥。"
             "只返回本实例主窗口，不能改截其他应用或用测试图替代。")
     elif management and management.get("wbsmWindowGranted") is True:
@@ -1943,9 +1944,13 @@ def show_remote_access(parent, get_public_ip=lambda: None, *, get_task_api=None,
     def refresh_management():
         label = tr("远程管理", "Management")
         if manager.active():
-            label += tr(" · 开", " · On")
+            label += (tr(" · 开 · 主窗口已授权", " · On · SSH window granted")
+                      if manager.ssh_window_granted(connection.get("account"))
+                      else tr(" · 开 · 主窗口未授权", " · On · No SSH window grant"))
         elif manager.settings or manager.fault:
             label += tr(" · 待检查", " · Check")
+        else:
+            label += tr(" · 关", " · Off")
         management_button.configure(text=label)
 
     def open_management():

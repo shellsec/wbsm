@@ -237,6 +237,54 @@ def _management_key(args, profile):
     return key
 
 
+_CUA_CHECK = r"""
+$info = [Console]::ReadLine() | ConvertFrom-Json
+if ($env:COMPUTERNAME -ne $info.machine) { exit 44 }
+if ($info.instance -cnotmatch '^[0-9a-f]{20}$') { exit 47 }
+$p=[IO.Pipes.NamedPipeClientStream]::new('.',('wbsm-maintenance-'+$info.instance),3,0,[Security.Principal.TokenImpersonationLevel]::Identification)
+try {
+    $p.Connect(4000)
+    $msg=[Text.Encoding]::ASCII.GetBytes('wbsm-ssh-window-check-v1'+[char]10)
+    $p.Write($msg,0,$msg.Length)
+    $response=([IO.StreamReader]::new($p)).ReadLine()
+} catch [TimeoutException] { exit 47 }
+catch [UnauthorizedAccessException] { exit 50 }
+catch { exit 51 } finally { $p.Dispose() }
+if ($response -ceq 'denied') { exit 50 }
+if ($response -ceq 'scope-denied') { exit 48 }
+[Console]::WriteLine($response)
+"""
+
+_WINDOW_ERRORS = {
+    44: "SSH hostname does not match the enrolled machine.",
+    47: "No response from this WBSM instance. Check Remote management → Scope and save the SSH window grant. Enabling Cua alone shares no WBSM window.",
+    48: "This instance has not authorized SSH snapshots or the grant changed. Check Remote management → Scope.",
+    49: "A snapshot or another operation is still in progress.",
+    50: "Unable to verify the authorized SSH account on this instance.",
+    51: "WBSM management disconnected. Check the running GUI and its enrollment.",
+}
+
+
+def _cua_status(args, profile):
+    """Read live GUI prerequisites over pinned SSH. This does not request a ticket."""
+    if not profile or not re.fullmatch(r"[a-f0-9]{20}", profile.get("instance") or ""):
+        raise PermissionError("Enroll the remote management handoff with a pinned WBSM instance.")
+    cmd = command_arguments(args.target, _CUA_CHECK, profile=profile,
+                            connect_timeout=management.DESKTOP_SSH_TIMEOUT)
+    cmd[2:2] = ["-o","ClearAllForwardings=yes","-o","ForwardAgent=no","-o","ForwardX11=no"]
+    payload = json.dumps(dict(machine=profile["machine"], instance=profile["instance"])).encode("ascii")
+    proc = subprocess.run(cmd, input=payload+b"\n", capture_output=True, env=_client_env(),
+                          timeout=args.timeout or 45, shell=False,
+                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    if proc.returncode:
+        raise ConnectionError(_WINDOW_ERRORS.get(proc.returncode, "SSH readiness check failed. Verify the enrolled endpoint."))
+    state, _, shared = proc.stdout.strip().decode("ascii", "replace").partition(" ")
+    if state not in management.WINDOW_STATES or shared not in management.SHARE_STATES:
+        raise ConnectionError("Unexpected readiness reply. Check the target WBSM version.")
+    return dict(mainWindow=state, applicationShare=shared, captureReady=state == "ready",
+                apiVerified=False)
+
+
 _WINDOW_HTTP = r"""
 $inputInfo = [Console]::ReadLine() | ConvertFrom-Json
 if ($env:COMPUTERNAME -ne $inputInfo.machine) { exit 44 }
@@ -258,7 +306,9 @@ if ($inputInfo.management) {
         $msg=[Text.Encoding]::ASCII.GetBytes('wbsm-ssh-window-v1'+[char]10)
         $p.Write($msg,0,$msg.Length)
         $proof=([IO.StreamReader]::new($p)).ReadLine()
-    } catch { exit 47 } finally { $p.Dispose() }
+    } catch [TimeoutException] { exit 47 }
+    catch [UnauthorizedAccessException] { exit 50 }
+    catch { exit 51 } finally { $p.Dispose() }
     if ($proof -ceq 'scope-denied') {exit 48}
     if ($proof -ceq 'busy') {exit 49}
     if ($proof -cnotmatch ('^wbsm-w1-'+$id+'-[A-Za-z0-9_-]{43}$')) {exit 50}
@@ -320,13 +370,8 @@ def _wbsm_screenshot(args, profile):
                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     raw = proc.stdout.strip()
     if proc.returncode:
-        if not owner and proc.returncode in (47,48,49,50):
-            raise ConnectionError({
-                47:"WBSM management is not active for this SSH account and instance. Check the saved grant and running GUI.",
-                48:"This instance has not authorized SSH snapshots or the grant changed. Check Remote management → Scope.",
-                49:"A snapshot or another operation is still in progress.",
-                50:"Unable to verify the authorized SSH account on this instance.",
-            }[proc.returncode])
+        if proc.returncode == 44 or (not owner and proc.returncode in _WINDOW_ERRORS):
+            raise ConnectionError(_WINDOW_ERRORS[proc.returncode])
         raise ConnectionError({
             b"http 401":"Primary API key rejected.",
             b"http 403":"Check window permission, approval policy, instance and API authentication.",
@@ -451,6 +496,7 @@ def main():
     mode.add_argument("--enroll", type=Path, help="Save a verified alias from a trusted handoff file or - for stdin")
     mode.add_argument("--verify", action="store_true", help="Verify SSH hostname and SFTP pwd")
     mode.add_argument("--desktop", action="store_true", help="Connect stdio MCP to the existing authorized Cua session")
+    mode.add_argument("--cua-status", action="store_true", help="Check SSH-authorized WBSM window readiness and independent app sharing, without a capture")
     mode.add_argument("--wbsm-screenshot", type=Path, metavar="FILE.png", help="Read the opted-in WBSM main window via SSH and its local API")
     mode.add_argument("--manage", metavar="ACTION", help="Use the WBSM management channel over SSH. Begin with status.")
     mode.add_argument("--probe", action="store_true", help="Inspect runtimes and Docker connectivity")
@@ -464,6 +510,8 @@ def main():
         parser.error("timeout must be a positive number of seconds")
     if args.api_port is not None and (not args.wbsm_screenshot or not 1 <= args.api_port <= 65535):
         parser.error("--api-port requires --wbsm-screenshot and a valid TCP port")
+    if args.cua_status and (args.directory or args.password_prompt or args.request_id or args.no_wait or args.data != "{}"):
+        parser.error("--cua-status accepts only an enrolled alias and optional --timeout.")
     if args.wbsm_screenshot and (args.directory or args.password_prompt or args.request_id or args.no_wait or args.data != "{}"):
         parser.error("Window screenshots accept only a new PNG path, --timeout and --api-port.")
     if not args.enroll and (args.endpoint or args.identity):
@@ -479,6 +527,8 @@ def main():
             result = _enroll(args.target, args.enroll, args.endpoint, args.identity)
         elif args.verify:
             result = _verify(args.target, profile)
+        elif args.cua_status:
+            result = _cua_status(args, profile)
         elif args.wbsm_screenshot:
             result = _wbsm_screenshot(args, profile)
         elif args.manage:
