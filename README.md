@@ -211,13 +211,21 @@ python .\remote_cli.py office --manage status
 
 ### 内置 Cua 桌面工具
 
-**远程验证截图**。安装 Cua、启用 SSH 接入，让 API 在已登录、已解锁的 Windows 桌面中运行。用主密钥调用 `POST /remote-access/desktop/test`（空请求体）或 MCP 工具 `test_cua_capture`。WBSM 会临时打开自己的测试窗口，返回包含主机名、版本和时间的 PNG，随后关闭窗口。无需在远程机器点确认。此接口不接受进程或窗口参数，不授予其他应用的查看或操作权限。
+**截业务应用**。先在目标机上打开有标题的普通权限窗口，取消最小化。只需截图时，先在「更多设置」勾选「仅查看」。检查 WBSM 列出的可共享应用，再点「允许本次查看并复制 Codex 命令」。AI 在本次授权的应用中用 `find_app` 查找目标，调用 `request_app` 选择 `view`，再用 `computer({})` 取图。共享期间可以重新连接同一个应用。
+
+如果提示「未共享 · 无可用窗口」，本次没有创建连接，也不会打开测试窗口。仅有托盘图标、窗口被隐藏或已经提权时，先检查应用状态和运行账号。通过远程管理的 `desktop.info` 可查看 `applicationCounts` 中的数量。程序名只显示在目标机，窗口标题不会写入接入信息。
+
+**截 WBSM 自己的主窗口**。在「远程运维 → 远程管理 → 管理范围」勾选「允许通过 API 截取本实例主窗口（仅查看）」并保存。该选项默认关闭。启动已鉴权的 API，安装 Cua，关闭 WBSM 的对话框并保持主窗口可见、桌面解锁。无需每次开启应用共享。
+
+开发机使用包含 `remoteManagement.instance` 的接入信息登记 SSH 别名。在安全环境中设置 `WBSM_API_KEY` 和 `WBSM_MANAGEMENT_KEY`，也可为别名 `office` 分别设置 `WBSM_API_KEY_OFFICE` 和 `WBSM_MANAGEMENT_KEY_OFFICE`。确认过的默认主密钥只支持本机回环调用，仍须单独提供管理密钥。运行 `python remote_cli.py office --wbsm-screenshot main.png`。使用其他 API 端口时加 `--api-port 端口号`。文件名必须是新的。
+
+接口为 `POST /remote-access/desktop/wbsm/screenshot`，同时提供 `X-API-Key` 和 `X-WBSM-Management-Key` 两个不同的密钥，不传参数。接口返回 PNG，响应头 `X-WBSM-Capture-Target` 为 `wbsm-main-window`，`X-WBSM-Operation-Id` 可用来查操作记录。截图可能包含地址、任务和日志。目标机不留存图片，取消勾选并保存即可撤销。此项只允许查看当前实例主窗口，不含其他应用、输入或整个桌面。
+
+**仅做截图自检**。安装 Cua、启用 SSH 接入，让 API 在已登录、已解锁的 Windows 桌面中运行。用主密钥调用 `POST /remote-access/desktop/test`（空请求体）或 MCP 工具 `test_cua_capture`。WBSM 会临时打开自己的测试窗口，返回包含主机名、版本和时间的 PNG，随后关闭窗口。无需在远程机器点确认。此接口不接受进程或窗口参数，不授予其他应用的查看或操作权限。
 
 已有 Cua 共享时也能运行一次独立的截图自检。原连接和授权范围保持不变。如果返回 `409` 且错误为 `cua-runtime-busy`，请等另一项自检或驱动维护结束后重试，无需停止共享或重启 SSH。
 
-**查看已授权的应用**。点「允许本次查看」或在已授权的会话中调用 `desktop.start`。如果授权时没有可用的普通应用，WBSM 会打开只读测试窗口。输入法工具栏不参与自动选择。Cua 验证 PNG 后才显示「待接入」。此时 `desktop.info` 会返回 `testWindow: true` 和 `captureVerified: true`，控制端直接调用 `computer({})` 取图。
-
-测试窗口不接受点击、输入或切换应用。关闭它或点「停止控制」就会结束共享。要操作业务程序，请先打开目标程序，再重新授权。若取图失败，查看「复制诊断」或 `captureDiagnostics`，里面只含阶段、错误分类和可取得的退出码等信息。
+**需要点击和输入时**，按以下步骤开启本次控制。
 
 1. **目标机**先打开要操作的应用，保持桌面解锁。首次在「远程运维」点 **安装并允许本次控制**，校验通过后会自动启用并复制命令。已安装时点 **允许本次控制并复制 Codex 命令**。如有多个地址，先选开发机可达的 SSH 地址和端口。等到显示「待接入」，保持窗口打开。
 2. **开发机**把这条命令粘贴到 PowerShell 并回车，在新启动的 Codex CLI 会话中说「找到腾讯 iOA，查看登录状态」。如果两台机器没有共享剪贴板，请通过可信渠道传递命令。请勿公开或永久保存。

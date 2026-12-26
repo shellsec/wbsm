@@ -59,14 +59,14 @@ def _driver_lock_byte(handle, offset):
 
 @contextmanager
 def _runtime_lock(root, *, usage=None):
-    """One share and one isolated test may read a driver, never during replacement."""
+    """One reader per use (share, test, main window), none during replacement."""
     if usage is None or os.name != "nt":
         # Install, remove and previous WBSM releases exclusively lock byte zero.
         with _exclusive_lock(root):
             yield
         return
     import msvcrt
-    slot = {"share": 1, "test": 2}[usage]
+    slot = {"share": 1, "test": 2, "wbsm": 3}[usage]
     with _open_runtime_lock(root) as stream:
         handle = msvcrt.get_osfhandle(stream.fileno())
         with _driver_lock_byte(handle, 0), _driver_lock_byte(handle, slot):
@@ -317,6 +317,21 @@ class DriverFrameError(ValueError):
 
 def check_test_frame(result):
     """Bounded validation for the driver's 8-bit RGB/RGBA test-window PNG only."""
+    return _check_png_frame(result, 880, 960)
+
+
+def check_wbsm_frame(result, hwnd):
+    """Only the exact native window, with no input or screen/crop fallback."""
+    meta = result.get("_meta") if isinstance(result, dict) else None
+    live = meta.get("ai.cua/live") if isinstance(meta, dict) else None
+    if (not isinstance(live, dict) or type(live.get("window")) is not int
+            or live["window"] != hwnd or live.get("source") != "Windows Graphics Capture"
+            or any(live.get(k) != 0 for k in ("requested", "attempted", "completed"))):
+        raise DriverFrameError("wrong-window")
+    return _check_png_frame(result, 2560, 4096)
+
+
+def _check_png_frame(result, max_width, max_height):
     if not isinstance(result, dict) or result.get("isError"):
         raise DriverFrameError("tool-error")
     items = result.get("content")
@@ -331,7 +346,7 @@ def check_test_frame(result):
         if not png.startswith(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"):
             raise ValueError
         width, height, bits, mode, comp, filt, interlace = struct.unpack(">IIBBBBB", png[16:29])
-        if not (200 <= width <= 880 and 100 <= height <= 960 and bits == 8
+        if not (200 <= width <= max_width and 100 <= height <= max_height and bits == 8
                 and mode in (2,6) and comp == filt == interlace == 0):
             raise ValueError
         offset, blocks = 8, []

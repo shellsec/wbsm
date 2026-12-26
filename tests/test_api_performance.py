@@ -68,6 +68,59 @@ class Performance(unittest.TestCase):
     def call(self,*args,**kwargs):
         return asyncio.run(request(self.app,*args,**kwargs))
 
+    def test_wbsm_window_is_dedicated_to_opted_in_owner_and_never_selectable(self):
+        path = "/remote-access/desktop/wbsm/screenshot"
+        second = b"wbsm-m1-" + b"a"*20 + b"-" + b"x"*43
+        headers = [(b"x-wbsm-management-key", second)]
+        key = api.PUBLIC_DEFAULT_KEY
+        png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDRfixtureIEND\xaeB\x60\x82"
+
+        def worker(argv, **kw):
+            self.assertNotIn(second.decode(), " ".join(argv))
+            body = json.loads(kw["input"])
+            self.assertEqual(body["action"], "desktop.wbsm.screenshot")
+            self.assertEqual(set(body), {"action","id","key"})
+            self.assertEqual(body["key"], second.decode())
+            return subprocess.CompletedProcess(argv, 0, json.dumps(dict(
+                operationId=body["id"], target="wbsm-main-window", data=base64.b64encode(png).decode())).encode())
+
+        with patch.object(api,"API_KEY",key), patch.object(api.subprocess,"run",side_effect=worker) as run:
+            self.app = api.create_app()
+            self.assertEqual(self.call(path,{},key,headers=headers)[0],403)
+            self.app = api.create_app(allow_default_key=True)
+            self.assertEqual(self.call(path,None,key,headers=headers)[0],405)
+            self.assertEqual(self.call(path,{},key)[0],403)
+            self.assertEqual(self.call(path,{},"bad",headers=headers)[0],401)
+            self.assertEqual(self.call(path,{},key,client="192.0.2.8",headers=headers)[0],403)
+            self.assertEqual(self.call(path,{},key,headers=headers+[(b"forwarded",b"for=127.0.0.1")])[0],403)
+            self.assertEqual(self.call(path,{},ops_store.issue(self.root,"other","read",[],5),headers=headers)[0],403)
+            for args in ([], {"window":2}, {"app":"other"}, {"id":"a"*32}, {"pid":1}, {"actions":[]}):
+                self.assertEqual(self.call(path,args,key,headers=headers)[0],400)
+            self.assertEqual(self.call(path+"?target=other",{},key,headers=headers)[0],400)
+            for action in ("desktop.wbsm.screenshot", "desktop.wbsm.frame"):
+                args = {"action":action}
+                self.assertEqual(self.call("/remote-access/operations",args,key,headers=headers)[0],400)
+                rpc_response = self.call("/mcp",rpc("manage_remote_access",args),key,headers=headers)[1]
+                self.assertTrue("error" in rpc_response or rpc_response["result"]["isError"])
+            with patch.object(api,"task_approval_required",return_value=True):
+                self.assertEqual(self.call(path,{},key,headers=headers)[0],403)
+            with patch.object(api,"DISABLE_AUTH",True):
+                self.assertEqual(self.call(path,{},key,headers=headers)[0],403)
+            with api._window_slot:
+                self.assertEqual(self.call(path,{},key,headers=headers)[0],409)
+            run.assert_not_called()
+            code, image, reply = self.call(path,{},key,headers=headers)
+            self.assertEqual((code, image), (200, png))
+            self.assertEqual(reply[b"x-wbsm-capture-target"], b"wbsm-main-window")
+            self.assertEqual(reply[b"cache-control"],b"no-store")
+            self.assertEqual(reply[b"x-wbsm-operation-id"].decode(), json.loads(run.call_args.kwargs["input"])["id"])
+            run.side_effect = None
+            for result, expected in (({},503), (dict(status=403,error="denied"),403),
+                                     (dict(status=409,error="wbsm-dialog-open"),409),
+                                     (dict(operationId="wrong",target="wbsm-main-window",data="bad"),503)):
+                run.return_value = subprocess.CompletedProcess([], 0, json.dumps(result).encode())
+                self.assertEqual(self.call(path,{},key,headers=headers)[0],expected)
+
     def test_confirmed_default_is_local_and_does_not_replace_management_or_approval(self):
         key, path = api.PUBLIC_DEFAULT_KEY, self.root / "api_config.json"
         with patch.object(api, "API_KEY", key), patch.object(api, "run_cli", return_value=("{}", "", 0)) as run:

@@ -27,6 +27,7 @@ kernel.CloseHandle.argtypes = [w.HANDLE]
 kernel.CreateNamedPipeW.restype = w.HANDLE
 user.OpenInputDesktop.restype = w.HANDLE
 user.GetThreadDesktop.restype = w.HANDLE
+user.GetAncestor.restype = w.HWND
 kernel.GetCurrentProcess.restype = w.HANDLE
 VIEW_FIELDS = frozenset(("window", "format", "image_only", "max_width", "quality", "query", "wait_ms", "wait_for"))
 CONTROL_FIELDS = VIEW_FIELDS | {"view", "actions", "stop"}
@@ -186,7 +187,22 @@ def session_inventory(account, share):
     return data
 
 
-def windows(query=""):
+def _window_unavailable(hwnd, title):
+    """Mirror Cua's Win32 title filter and require a currently capturable frame."""
+    if not title.strip():
+        return "untitled"
+    if user.IsIconic(hwnd):
+        return "minimized"
+    bounds, cloaked = w.RECT(), w.DWORD()
+    if (not user.GetWindowRect(hwnd, c.byref(bounds)) or bounds.right <= bounds.left
+            or bounds.bottom <= bounds.top or
+            c.windll.dwmapi.DwmGetWindowAttribute(hwnd, 14, c.byref(cloaked), c.sizeof(cloaked)) != 0
+            or cloaked.value):
+        return "hidden"
+    return ""
+
+
+def windows(query="", *, counts=None):
     if psutil is None:
         raise RuntimeError("共享应用需要 psutil / Install psutil for app sharing")
     found = {}
@@ -194,9 +210,15 @@ def windows(query=""):
     def visit(hwnd, unused):
         hwnd = w.HWND(hwnd)
         title, pid = c.create_unicode_buffer(200), w.DWORD()
-        if user.IsWindowVisible(hwnd) and user.GetWindowTextW(hwnd, title, len(title)):
+        if user.IsWindowVisible(hwnd):
             user.GetWindowThreadProcessId(hwnd, c.byref(pid))
             if pid.value and pid.value != os.getpid() and pid.value not in found:
+                user.GetWindowTextW(hwnd, title, len(title))
+                reason = _window_unavailable(hwnd, title.value)
+                if reason:
+                    if counts is not None:
+                        counts[reason] = counts.get(reason, 0) + 1
+                    return True
                 try:
                     process = psutil.Process(pid.value)
                     if process.username().casefold() == me:
@@ -416,10 +438,12 @@ class Request:
         self.done.set()
 
 
-def session_apps():
+def session_apps(*, counts=None):
     """Freeze the set on the local enable click. A restarted process needs fresh consent."""
     apps = {}
-    for process, _ in windows():
+    if counts is not None:
+        counts.update(excluded=0, restricted=0, minimized=0, untitled=0, hidden=0)
+    for process, _ in (windows(counts=counts) if counts is not None else windows()):
         try:
             if process.name().casefold() in {
                 "wbsm.exe", "cmd.exe", "powershell.exe", "powershell_ise.exe", "pwsh.exe",
@@ -427,11 +451,16 @@ def session_apps():
                 "consent.exe", "credentialuibroker.exe", "taskmgr.exe", "mmc.exe",
                 "wind_input.exe", "textinputhost.exe", "ctfmon.exe", "wbsm.cuahost.exe",
             }:
+                if counts is not None:
+                    counts["excluded"] += 1
                 continue
             if standard.standard_target(process.pid) and process.is_running():
                 apps[process.pid] = process
+            elif counts is not None:
+                counts["restricted"] += 1
         except psutil.Error:
-            continue
+            if counts is not None:
+                counts["restricted"] += 1
     return apps
 
 
@@ -468,6 +497,75 @@ def interact_reason(process, mode=None):
     if not standard.standard_target(process.pid):
         return "目标应用已提权或权限无法核实。请以普通权限打开应用。/ Check target privileges."
     return ""
+
+
+def _main_window(widget):
+    """Resolve Tk's inner HWND to the frame in this GUI process, never by title."""
+    if not widget or not desktop_open():
+        raise RuntimeError("interactive-desktop-required")
+    frame = user.GetAncestor(w.HWND(widget), 2)  # GA_ROOT
+    owner = w.DWORD()
+    if (not frame or not user.GetWindowThreadProcessId(w.HWND(frame), c.byref(owner))
+            or owner.value != os.getpid()):
+        raise PermissionError("wbsm-window-owner-changed")
+    title = c.create_unicode_buffer(200)
+    if (not user.IsWindowVisible(w.HWND(frame)) or not user.IsWindowEnabled(w.HWND(frame))
+            or not user.GetWindowTextW(w.HWND(frame), title, len(title))
+            or _window_unavailable(w.HWND(frame), title.value)):
+        raise RuntimeError("wbsm-window-not-visible")
+    # A dialog can contain credentials. Do not choose a different window or
+    # bring anything to the foreground to work around an occluded main frame.
+    other = []
+    @c.WINFUNCTYPE(w.BOOL, w.HWND, w.LPARAM)
+    def visit(hwnd, _unused):
+        pid = w.DWORD()
+        if hwnd != frame and user.IsWindowVisible(w.HWND(hwnd)):
+            user.GetWindowThreadProcessId(w.HWND(hwnd), c.byref(pid))
+            if pid.value == os.getpid():
+                # Windows can create a transient, untitled IME composition
+                # surface on restore. It is not an application dialog.
+                classname = c.create_unicode_buffer(128)
+                if (user.GetClassNameW(w.HWND(hwnd), classname, len(classname))
+                        and classname.value == "MSCTFIME Composition"):
+                    return True
+                other.append(hwnd)
+        return True
+    checked(user.EnumWindows(visit, 0))
+    if other:
+        raise RuntimeError("wbsm-dialog-open")
+    return frame
+
+
+def capture_main_window(widget, authorize):
+    """One read-only request. Only Management in the live GUI supplies widget."""
+    authorize()
+    hwnd = _main_window(widget)
+    root = runtime.home()
+    if not runtime.supported() or not runtime.installed(root):
+        raise RuntimeError("cua-not-installed")
+    with runtime._runtime_lock(root, usage="wbsm"):
+        exe = runtime.executable(root)
+        runtime._validate(exe.parent)
+        with runtime._spawn(exe, os.getpid(), fresh=True) as driver:
+            try:
+                runtime.initialize_app_driver(driver, version=runtime.expected_version(exe))
+                authorize()
+                if _main_window(widget) != hwnd:
+                    raise PermissionError("wbsm-window-changed")
+                with runtime.rpc_deadline(driver, 20, None, "WBSM window"):
+                    response = runtime.driver_rpc(driver, {
+                        "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                        "params": {"name": "computer", "arguments": {
+                            "window": hwnd, "image_only": True, "format": "png", "max_width": 2560}},
+                    })
+                data = runtime.check_wbsm_frame(response.get("result"), hwnd)
+            finally:
+                if driver.poll() is None:
+                    driver.terminate()
+    authorize()
+    if _main_window(widget) != hwnd:
+        raise PermissionError("wbsm-window-changed")
+    return data
 
 
 def test_capture():

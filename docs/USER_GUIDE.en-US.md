@@ -423,9 +423,18 @@ For keys, folders and logs, pass the returned `nextOffset` as `{"offset":32}` to
 
 ### Inspect or control one app with Cua
 
-**Test the capture path.** When no eligible app is open at authorization time, WBSM opens its own read-only test window on the signed-in, unlocked desktop. Input method toolbars are excluded. An armed grant can be started remotely with `desktop.start`. WBSM validates a real PNG from Cua before it reports that the test window is ready. When `desktop.info` returns both `testWindow: true` and `captureVerified: true`, call `computer({})` directly to capture that window.
+**Capture a business application.** Open a titled, standard-user window on the target desktop and restore it if minimized. For screenshots, choose **More → View only**. Check the eligible apps shown in WBSM, then choose **Allow viewing & copy Codex command**. The agent searches within this grant with `find_app`, requests `view` through `request_app` and captures the selected app with `computer({})`. You can reconnect to the same app while the grant is active.
 
-The test window shows only the host name, version and time. It rejects clicks, typing and application changes. Close it to end the test. To work in another app, open it and grant a new session. If a capture fails, check Copy Diagnostics or `captureDiagnostics` for the failure stage, category and any available exit code. After a disconnect, inspect the same app again before proceeding. Never replay uncertain input.
+**Not shared · No eligible window** means WBSM created no connection and opened no test window. Check for a tray-only, hidden or elevated app. With management access, `desktop.info` reports counts in `applicationCounts`. Executable names in the preview stay on the target and the handoff omits window titles.
+
+**Capture WBSM's main window.** Under **Remote Access → Management → Scope**, enable **Allow read-only snapshots of this WBSM window via API** and save. This is off by default. Install Cua, start the authenticated API, close WBSM dialogs and keep the main window visible on the unlocked desktop. You can now take additional screenshots without starting an app share.
+
+Enroll the SSH alias with a handoff containing `remoteManagement.instance`. Set `WBSM_API_KEY` and `WBSM_MANAGEMENT_KEY` in a secure controller environment, or use `WBSM_API_KEY_OFFICE` and `WBSM_MANAGEMENT_KEY_OFFICE` for the alias `office`. A confirmed default primary key requires loopback and the separate management key. Run `python remote_cli.py office --wbsm-screenshot main.png` with a new file name. For a custom API port, add `--api-port PORT`.
+
+Send `POST /remote-access/desktop/wbsm/screenshot` with no arguments. The PNG has `X-WBSM-Capture-Target: wbsm-main-window` and an `X-WBSM-Operation-Id` receipt. It may show task names, addresses and logs. The target does not retain images. Uncheck and save to revoke. This grants no input, other applications or full-desktop access.
+
+**API and troubleshooting.** Send both `X-API-Key` and `X-WBSM-Management-Key`. Check `desktop.wbsmWindowGranted` and `postPaths` with `GET /remote-access/status`. This endpoint accepts no PID, application name or window handle. For 403 check credentials, consent, approval policy and instance. For 409 check the desktop, minimization, open dialogs and Cua availability. Management history records operation metadata only. `desktop.info` can report `eligible`, `minimized`, `untitled`, `hidden`, `excluded`, `restricted` and `availableInGrant`. Counts may represent windows or processes, so do not sum them. For diagnostics only, use `POST /remote-access/desktop/test`. Its temporary window closes after capture.
+
 
 1. Open a standard-user app on the unlocked target desktop. For inspection, select **Remote Access → More → View only**, then **Allow viewing & copy Codex command**. For clicks or typing, use the default **Allow & copy Codex command**.
 2. Run the copied command on the controller or check the enrolled alias with `python remote_cli.py office --manage desktop.info`. Use `--desktop` only when `remote=waiting`. For `connected`, use the existing client.

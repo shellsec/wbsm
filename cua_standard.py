@@ -88,12 +88,15 @@ def process_token(handle, access=8):
         kernel.CloseHandle(token)
 
 
-def _same_standard_user(own, token):
+def same_session_user(own, token):
     user = info(own, 1, c.create_string_buffer(512))
     other = info(token, 1, c.create_string_buffer(512))
-    return (standard(token)
-            and number(own, 12) == number(token, 12)
+    return (number(own, 12) == number(token, 12)
             and adv.EqualSid(c.c_void_p.from_buffer(user), c.c_void_p.from_buffer(other)))
+
+
+def _same_standard_user(own, token):
+    return standard(token) and same_session_user(own, token)
 
 
 def validate_worker(own, token):

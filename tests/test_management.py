@@ -47,6 +47,70 @@ class ProtocolTests(unittest.TestCase):
             time.sleep(.01)
         self.assertIsNone(self.server.active)
 
+    def test_window_download_is_single_use_signed_chunked_and_not_archived(self):
+        payload = "A" * (wire.WINDOW_PART_SIZE * 2) + "nonpublic-frame"
+        ident = secrets.token_hex(16)
+        self.ops.run.return_value = payload
+        self.assertEqual(self.run_request(wire.WINDOW_CAPTURE)["status"], 403)
+        self.assertEqual(self.run_request(wire.WINDOW_PART, {"id":ident,"offset":0})["status"], 403)
+        self.ops.run.assert_not_called()
+        with patch.object(service, "_window_peer", return_value=True):
+            with patch.object(wire, "_window_exchange", side_effect=lambda _, record, t: self.server.handle(record)):
+                result = wire._window_image(self.key, ident)
+                self.assertEqual(result["data"], payload)
+                self.assertIsNone(self.server._frame)
+                self.assertEqual(wire._window_image(self.key, ident)["status"], 409)
+            self.assertEqual(self.run_request(wire.WINDOW_PART, {"id":ident, "offset":0})["status"],409)
+        self.ops.run.assert_called_once()
+        self.assertNotIn("nonpublic",json.dumps(self.run_request("history")))
+        self.assertNotIn("nonpublic",json.dumps(self.run_request("operation", {"id":ident})))
+        self.assertNotIn(b"nonpublic",self.database.read_bytes())
+
+    def test_window_chunks_require_the_same_scope_and_offset_until_consumed(self):
+        self.ops.run.return_value = "Y" * (wire.WINDOW_PART_SIZE+100)
+        with patch.object(service, "_window_peer", return_value=True):
+            job = self.run_request(wire.WINDOW_CAPTURE)
+            self.done()
+            ident = job["operationId"]
+            chunk = lambda n: self.run_request(wire.WINDOW_PART, dict(id=ident, offset=n))
+            self.assertEqual(self.run_request(wire.WINDOW_CAPTURE)["status"],409)
+            self.assertEqual(chunk(-1)["status"],409)
+            self.assertEqual(chunk(False)["status"],400)
+            self.assertFalse(chunk(0)["last"])
+            self.assertEqual(chunk(0)["status"],409)
+            self.ops.validate.side_effect = PermissionError("revoked")
+            self.assertEqual(chunk(wire.WINDOW_PART_SIZE)["status"],403)
+            self.ops.validate.side_effect = None
+            self.server._expire_frame(ident)
+            self.assertIsNone(self.server._frame)
+            self.assertEqual(chunk(wire.WINDOW_PART_SIZE)["status"],409)
+
+    def test_window_revocation_during_capture_drops_the_frame(self):
+        entered, release = threading.Event(), threading.Event()
+        def delayed(*_):
+            entered.set()
+            release.wait(4)
+            return "private"
+        self.ops.run.side_effect = delayed
+        with patch.object(service, "_window_peer", return_value=True):
+            ident = self.run_request(wire.WINDOW_CAPTURE)["operationId"]
+            self.assertTrue(entered.wait(2))
+            self.server.close()
+            release.set()
+            self.done()
+            self.assertIsNone(self.server._frame)
+            self.assertEqual(self.server.results[ident]["status"],403)
+
+    def test_window_driver_error_is_not_exposed_in_history_or_shared_with_other_actions(self):
+        self.ops.run.side_effect = RuntimeError("private driver output")
+        with patch.object(service, "_window_peer", return_value=True):
+            ident = self.run_request(wire.WINDOW_CAPTURE)["operationId"]
+            self.done()
+            reply = self.run_request(wire.WINDOW_PART, dict(id=ident,offset=0))
+            self.assertEqual(reply["status"],503)
+            self.assertNotIn("private",str(reply))
+            self.assertIsNone(self.server._frame)
+
     def test_reject_wrong_key_tampered_payload_and_reflection(self):
         valid = wire.sign(self.key, b"request:", {"test": 1})
         for record in (valid[:-1] + b"!", wire.sign("different", b"request:", {}),
@@ -150,10 +214,14 @@ class ProtocolTests(unittest.TestCase):
             self.assertEqual(command, argv)
             self.assertNotIn(self.key.encode(), kwargs["input"])
             self.assertNotIn("WBSM_MANAGEMENT_KEY", kwargs["env"])
+            for name in ("WBSM_MANAGEMENT_KEY_OFFICE", "WBSM_API_KEY", "WBSM_API_KEY_OTHER", "API_KEY"):
+                self.assertNotIn(name, kwargs["env"])
             data = wire.verify(self.key, b"request:", kwargs["input"].strip().split(b" ")[1])
             self.assertEqual(data["args"], args)
             return SimpleNamespace(returncode=0, stdout=wire.sign(self.key, b"response:", {"nonce": data["nonce"]}))
-        with patch.dict(os.environ, WBSM_MANAGEMENT_KEY=self.key), patch.object(subprocess, "run", side_effect=invoke):
+        with patch.dict(os.environ, WBSM_MANAGEMENT_KEY=self.key, WBSM_MANAGEMENT_KEY_OFFICE="owner",
+                        WBSM_API_KEY="primary", WBSM_API_KEY_OTHER="other", API_KEY="legacy"), \
+                patch.object(subprocess, "run", side_effect=invoke):
             self.assertEqual(wire.call(self.key, "directory.revoke", args, command=command), {})
         with self.assertRaises(ValueError):
             wire.call(self.key, "bad", {"x": "a" * 30000}, command=command)
@@ -226,6 +294,44 @@ class ProtocolTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 remote_cli._endpoint("demo", {**profile, **bad})
 
+    def test_window_controller_requires_pinned_instance_and_never_overwrites_or_logs_keys(self):
+        import base64
+        args = SimpleNamespace(target="office", api_port=8822, wbsm_screenshot=self.root/"main.png", timeout=90)
+        profile = dict(host="192.0.2.1", machine="OFFICE", port=2222, account="demo", pin="a"*32,
+                       instance=wire.key_instance(self.key))
+        image = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDRdemoIEND\xaeB\x60\x82"
+        result = b"1"*32 + b" " + base64.b64encode(image)
+        with patch.dict(os.environ,WBSM_MANAGEMENT_KEY_OFFICE=self.key,WBSM_API_KEY_OFFICE="p"*30), \
+             patch.object(remote_cli,"_tool",return_value="ssh"), \
+             patch.object(subprocess,"run",return_value=SimpleNamespace(returncode=0,stdout=result)) as run:
+            for bad in (None, dict(profile,instance=None), dict(profile,instance="0"*20)):
+                with self.assertRaises(PermissionError):
+                    remote_cli._wbsm_screenshot(args,bad)
+            with patch.dict(os.environ, WBSM_API_KEY_OFFICE=self.key), self.assertRaises(PermissionError):
+                remote_cli._wbsm_screenshot(args, profile)
+            run.assert_not_called()
+            r = remote_cli._wbsm_screenshot(args,profile)
+            self.assertEqual(r["operationId"], "1"*32)
+            self.assertEqual(args.wbsm_screenshot.read_bytes(), image)
+            opts = run.call_args.kwargs
+            self.assertFalse(opts["shell"])
+            self.assertNotIn("WBSM_API_KEY_OFFICE",opts["env"])
+            self.assertNotIn("WBSM_MANAGEMENT_KEY_OFFICE",opts["env"])
+            for key in (self.key,"p"*30):
+                self.assertNotIn(key,str(run.call_args.args))
+                self.assertNotIn(key,str(r))
+            self.assertEqual(json.loads(opts["input"])["port"],8822)
+            self.assertIn("ClearAllForwardings=yes",run.call_args.args[0])
+            self.assertIn("StrictHostKeyChecking=yes",run.call_args.args[0])
+            with self.assertRaises(ValueError):
+                remote_cli._wbsm_screenshot(args,profile)
+            run.assert_called_once()
+            args.wbsm_screenshot.unlink()
+            run.return_value = SimpleNamespace(returncode=45,stdout=b"http 403")
+            with self.assertRaises(ConnectionError):
+                remote_cli._wbsm_screenshot(args,profile)
+            self.assertFalse(args.wbsm_screenshot.exists())
+
     def test_desktop_command_activates_only_an_armed_session(self):
         args = SimpleNamespace(target="office",timeout=30)
         profile = dict(host="192.0.2.1", port=2222, account="wbsm-demo", pin="a"*32)
@@ -251,6 +357,8 @@ class ProtocolTests(unittest.TestCase):
             marker = api._management_key.set(self.key)
             self.addCleanup(api._management_key.reset, marker)
             self.assertTrue(api.management_available())
+            with patch.object(api, "API_KEY", self.key):
+                self.assertFalse(api.management_available())
             with patch.object(api, "API_KEY", "change-me-in-production"):
                 self.assertFalse(api.management_available())
             with patch.object(api, "DISABLE_AUTH", True):
@@ -285,6 +393,24 @@ class ProtocolTests(unittest.TestCase):
 
 @unittest.skipUnless(os.name == "nt", "Windows management actions")
 class ScopeTests(unittest.TestCase):
+    def test_main_window_requires_explicit_consent_current_owner_and_zero_arguments(self):
+        ops = self.act.Operations(self.core, self.policy, main_widget=1)
+        with patch.object(self.act.cua_runtime, "supported", return_value=True), \
+             patch.object(self.act, "approvals_required", return_value=False):
+            for allowed in (None, False, "true", 1):
+                self.policy["wbsmWindow"] = allowed
+                self.assertNotIn(wire.WINDOW_CAPTURE, ops.available())
+            self.policy["wbsmWindow"] = True
+            self.assertNotIn(wire.WINDOW_CAPTURE, self.ops.available())
+            ops.validate(wire.WINDOW_CAPTURE, {})
+            for key in ("actions", "pid", "target", "title", "window", "path"):
+                with self.assertRaises(ValueError):
+                    ops.validate(wire.WINDOW_CAPTURE, {key:10})
+            with patch.object(self.act, "approvals_required", return_value=True):
+                self.assertNotIn(wire.WINDOW_CAPTURE, ops.available())
+            ops.maintenance = lambda: True
+            self.assertNotIn(wire.WINDOW_CAPTURE, ops.available())
+
     def setUp(self):
         import management_actions as actions
         folder = tempfile.TemporaryDirectory()
@@ -318,6 +444,20 @@ class ScopeTests(unittest.TestCase):
             store.clear()
             with self.assertRaises(PermissionError):
                 ops.check_identity()
+
+    def test_desktop_diagnostics_do_not_publish_unshared_names(self):
+        session = self.act.cua_session
+        private = Mock(pid=400)
+        private.name.return_value = "PRIVATE-APP.exe"
+        def candidates(counts):
+            counts.update(excluded=2, restricted=1)
+            return {400:private}
+        with patch.object(session,"session_inventory",return_value=dict(remote="not-shared",interactiveDesktop=True)), \
+             patch.object(session,"session_apps",side_effect=candidates):
+            info = self.ops._desktop("desktop.info", Mock())
+        self.assertEqual(info["applicationCounts"], {"eligible":1, "excluded":2, "restricted":1})
+        self.assertNotIn("PRIVATE",json.dumps(info))
+        self.assertNotIn("400",json.dumps(info))
 
     def test_key_import_rechecks_current_sid_in_helper(self):
         data = dict(account="wbsm-test", importedKeyFingerprint="fp")

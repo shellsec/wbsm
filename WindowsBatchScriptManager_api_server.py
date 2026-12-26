@@ -105,7 +105,7 @@ from pathlib import Path
 try:
     from version import __version__
 except ImportError:
-    __version__ = "1.3.92"
+    __version__ = "1.3.93"
 
 ROOT = Path(__file__).resolve().parent
 # 主程序：有 main.py 时用当前 Python 跑 CLI，避免拉起需 UAC 的 GUI exe（WinError 740）
@@ -755,6 +755,9 @@ _management_key = ContextVar("wbsm_management_key", default=None)
 _confirmed_local_default = ContextVar("wbsm_confirmed_local_default", default=False)
 _management_slots = threading.BoundedSemaphore(2)
 _capture_slot = threading.BoundedSemaphore(1)
+_window_slot = threading.BoundedSemaphore(1)
+_WINDOW_ACTION = "desktop.wbsm.screenshot"
+_WINDOW_ROUTE = "/remote-access/desktop/wbsm/screenshot"
 _capture_transport = ContextVar("wbsm_capture_transport", default=False)
 CAPTURE_TEST_TOOL = {
     "name": "test_cua_capture",
@@ -834,10 +837,11 @@ def _test_capture(arguments):
 def management_available():
     return (_maintenance_auth_enabled() and not _principal.get() and len(API_KEY) >= 16
             and not any(c.isspace() for c in API_KEY)
-            and bool(re.fullmatch(r"wbsm-m1-[a-f0-9]{20}-[A-Za-z0-9_-]{43}", _management_key.get() or "")))
+            and bool(re.fullmatch(r"wbsm-m1-[a-f0-9]{20}-[A-Za-z0-9_-]{43}", _management_key.get() or ""))
+            and not hmac.compare_digest(API_KEY.encode(), _management_key.get().encode()))
 
 
-def management_request(body):
+def management_request(body, *, window=False):
     """Only the instance owner with an independent management key may call this bridge."""
     if not management_available():
         raise HTTPException(status_code=403, detail="Provide X-WBSM-Management-Key with the primary API key over loopback or HTTPS. A confirmed public default key requires loopback.")
@@ -845,6 +849,9 @@ def management_request(body):
             not isinstance(body.get("action"), str) or not isinstance(body.get("args", {}), dict)):
         raise HTTPException(status_code=400, detail="Expected action, optional args object and optional operation id.")
     action = body["action"]
+    if (window and (action != _WINDOW_ACTION or body.get("args", {}) != {})) or (
+            not window and action.startswith("desktop.wbsm.")):
+        raise HTTPException(status_code=400, detail="Use the dedicated WBSM window endpoint without arguments.")
     if "id" in body and (not isinstance(body["id"], str) or not re.fullmatch("[0-9a-f]{32}",body["id"])):
         raise HTTPException(status_code=400, detail="Use 32 lowercase hexadecimal characters for the operation ID.")
     if action in {"api.stop", "api.restart", "api.sync"}:
@@ -860,7 +867,7 @@ def management_request(body):
         raise HTTPException(status_code=503, detail="Management bridge busy. Retry later.")
     try:
         process = subprocess.run([*get_cli_cmd(), "--internal-management"], cwd=str(ROOT),
-                                 input=payload, capture_output=True, timeout=20,
+                                 input=payload, capture_output=True, timeout=115 if window else 20,
                                  env={**os.environ, "PYINSTALLER_RESET_ENVIRONMENT":"1", "PYTHONIOENCODING":"utf-8"},
                                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         result = json.loads(process.stdout)
@@ -869,11 +876,38 @@ def management_request(body):
         if action == "status" and isinstance(result.get("actions"),list):
             result["postPaths"] = {name: "/remote-access/" + name.replace(".", "/")
                                    for name in MANAGEMENT_POSTS if name in result["actions"]}
+            if _WINDOW_ACTION in result["actions"]:
+                result["postPaths"][_WINDOW_ACTION] = _WINDOW_ROUTE
         return result
     except (ValueError, OSError, subprocess.SubprocessError):
         raise HTTPException(status_code=503, detail="Management bridge unavailable. Verify the running WBSM instance.")
     finally:
         _management_slots.release()
+
+
+def _wbsm_window_response():
+    """A request has one target, one receipt, and no retrievable image URL."""
+    if not _window_slot.acquire(blocking=False):
+        raise HTTPException(status_code=409, detail="Another WBSM window snapshot is in progress.")
+    try:
+        ident = os.urandom(16).hex()
+        headers = {"Cache-Control": "no-store", "X-WBSM-Operation-Id": ident}
+        result = management_request({"action": _WINDOW_ACTION, "id": ident}, window=True)
+        if result.get("error") and result.get("status") in (400, 403, 404, 409, 503):
+            raise HTTPException(status_code=result["status"], detail=result["error"], headers=headers)
+        try:
+            if (result.get("operationId") != ident or result.get("target") != "wbsm-main-window"
+                    or not isinstance(result.get("data"), str) or len(result["data"]) > 5_000_000):
+                raise ValueError
+            png = base64.b64decode(result["data"], validate=True)
+            if not png.startswith(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR") or not png.endswith(b"IEND\xaeB\x60\x82"):
+                raise ValueError
+        except (ValueError, RecursionError):
+            raise HTTPException(status_code=503, detail="Invalid WBSM window response.", headers=headers)
+        headers["X-WBSM-Capture-Target"] = "wbsm-main-window"
+        return Response(png, media_type="image/png", headers=headers)
+    finally:
+        _window_slot.release()
 
 
 MANAGEMENT_TOOL = {
@@ -1575,7 +1609,8 @@ DOCS_HTML = r"""<!DOCTYPE html>
   <tr><td><span class="method get">GET</span></td><td><code>/host/diagnostics</code></td><td>Read-only host diagnostics (authentication required)</td></tr>
   <tr><td>GET</td><td><code>/capabilities</code></td><td>Execution inventory</td></tr>
   <tr><td>GET</td><td><code>/task-runs</code></td><td>Run history and approvals</td></tr>
-  <tr><td>GET</td><td><code>/remote-access/status</code></td><td>可用操作和地址 · custom X-API-Key + X-WBSM-Management-Key via loopback or HTTPS</td></tr>
+  <tr><td>GET</td><td><code>/remote-access/status</code></td><td>可用操作和地址 · primary X-API-Key + X-WBSM-Management-Key via loopback or HTTPS. Confirmed default requires loopback.</td></tr>
+  <tr><td>POST</td><td><code>/remote-access/desktop/wbsm/screenshot</code></td><td>本实例主窗口 PNG，须预先授权并提供双密钥 · Main window only, both keys, no parameters</td></tr>
   <tr><td>POST</td><td><code>/remote-access/desktop/{install,verify,start,info,stop}</code></td><td>Cua 安装、验收、按本次授权启用、查询、停止</td></tr>
   <tr><td>POST</td><td><code>/remote-access/browser/{install,verify,start,info,stop}</code></td><td>Browser runtime and capture controls</td></tr>
   <tr><td>POST</td><td><code>/remote-access/ssh/{start,restart}</code></td><td>启动或重启 OpenSSH 并核验监听，可能断开 SSH</td></tr>
@@ -2017,6 +2052,17 @@ def create_app(*, allow_default_key=False):
             raise HTTPException(status_code=400, detail="The Cua test takes no arguments.")
         return Response(_test_capture({} if body is None else body), media_type="image/png",
                         headers={"Cache-Control": "no-store", "X-WBSM-Capture-Target": "wbsm-test-window"})
+
+    @app.post(_WINDOW_ROUTE, response_class=Response,
+              summary="Read this instance's main window after explicit local opt-in (both keys required)",
+              responses={200: {"content": {"image/png": {}}},
+                         403: {"description": "Missing management credentials or local authorization"},
+                         409: {"description": "Window, desktop or Cua unavailable"}})
+    def wbsm_screenshot(request: Request, body: object = Body(None), x_api_key: str = Header(None, alias="X-API-Key")):
+        require_api_key(x_api_key)
+        if request.query_params or (body is not None and body != {}):
+            raise HTTPException(status_code=400, detail="This window endpoint takes no parameters.")
+        return _wbsm_window_response()
 
     @app.get("/remote-access/status")
     def access_status(x_api_key: str = Header(None, alias="X-API-Key")):

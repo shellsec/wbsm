@@ -23,6 +23,7 @@ def attach(dialog, connection, service, authorized, copy, handoff, display, endp
     sharing.pack(anchor="w", pady=(3, 0))
     status = dialog.variable()
     hint = dialog.variable()
+    targets = dialog.variable()
     view_only = dialog.variable(tk.BooleanVar, False)
     root = rt.home()
     share = None
@@ -34,6 +35,25 @@ def attach(dialog, connection, service, authorized, copy, handoff, display, endp
     setup_failure = None
     setup_generation = 0
     online_share = offline_share = False
+
+    def show_targets(apps, counts=None, *, active=False):
+        # Only display executable names locally. Never send this inventory or
+        # window titles to the clipboard, HTTP status, or the remote AI.
+        if not apps:
+            info = counts or {}
+            targets.set(tr(f"可共享应用 0 个 · 已最小化 {info.get('minimized', 0)} · 权限受限或已退出 {info.get('restricted', 0)}",
+                           f"No eligible apps · minimized {info.get('minimized', 0)} · restricted or closed {info.get('restricted', 0)}"))
+            return
+        names = set()
+        for proc in apps.values():
+            try:
+                name = proc.name()
+            except (OSError, cs.psutil.Error):
+                continue
+            if isinstance(name, str) and name.isprintable():
+                names.add(name[:48])
+        prefix = tr("本次可选", "This grant") if active else tr("可共享应用", "Eligible apps")
+        targets.set(f"{prefix} ({len(apps)})  " + " · ".join(sorted(names)[:5]) + (" …" if len(names)>5 else ""))
 
     def endpoint():
         return choices.get(picker.get())
@@ -187,6 +207,13 @@ def attach(dialog, connection, service, authorized, copy, handoff, display, endp
             button.state(["!disabled" if enabled else "disabled"])
         if active:
             return
+        targets.set("")
+        if online and available and cs.psutil:
+            counts = {}
+            try:
+                show_targets(cs.session_apps(counts=counts), counts)
+            except (OSError, RuntimeError):
+                targets.set(tr("应用列表暂时不可用，请检查桌面后刷新。", "App list unavailable. Check the desktop and refresh."))
         status.set(f"{tr('已就绪', 'Ready')} · {version}" if ready else
                    tr("首次使用自动安装", "Installs on first use") if supported else tr("系统不支持", "Unsupported"))
         if not supported:
@@ -198,11 +225,11 @@ def attach(dialog, connection, service, authorized, copy, handoff, display, endp
         elif details := failure_details():
             startup_notice(details)
         elif view_only.get():
-            hint.set(tr("本次远程共享仅允许查看和截图，禁止点击和输入。用完点「停止控制」。",
-                        "This remote share allows viewing and screenshots only. Click Stop control when done."))
+            hint.set(tr("先打开要查看的普通应用窗口，再点允许。本次仅可查看和截图。",
+                        "Open the app window as a standard user before allowing access. View and capture only."))
         else:
-            hint.set(tr("先打开目标应用。没有可用普通应用时，只共享 WBSM 测试窗口。用完点「停止控制」。",
-                        "Open the target first. With no eligible app, only a read-only WBSM test window is shared."))
+            hint.set(tr("先打开目标应用窗口，再点允许。AI 只能从当时可共享的应用中选一个。",
+                        "Open the app before granting. The AI may choose one eligible app open at that time."))
 
     def operate(action, apps=None, revision=None):
         nonlocal busy
@@ -364,6 +391,8 @@ def attach(dialog, connection, service, authorized, copy, handoff, display, endp
                 messagebox.showerror(title,current.error,parent=dialog)
             return
         req, process = current.request, current.process
+        if process is not None and current.test_window is not True and (not previous or process != previous[1]):
+            show_targets({process.pid:process}, active=True)
         if req and not req.done.is_set() and not req.shown:
             req.shown = True
             prompt(current, req)
@@ -458,17 +487,32 @@ def attach(dialog, connection, service, authorized, copy, handoff, display, endp
                 raise ValueError("准备期间公钥授权已变化，请核对后重新授权。/ SSH keys changed during setup. Review and share again.")
             if not endpoint() or not cs.desktop_open() or not authorized(account) or service() != "Running":
                 raise ValueError("请解锁此桌面，确认远程账号和 SSH 服务已启用。\nUnlock this desktop and check SSH access.")
+            counts = {}
             if direct_control:
-                apps = cs.session_apps()
+                apps = cs.session_apps(counts=counts)
+            elif apps is not None:
+                # Recheck the original candidates after setup without adding
+                # applications that opened while the installer was running.
+                visible = cs.session_apps(counts=counts)
+                apps = {pid:p for pid,p in apps.items() if visible.get(pid) == p}
             if not defer and (setup_action or not rt.installed(root)):
                 operate(setup_action or "share", apps, revision)
                 return
             if not cs.psutil:
                 raise ValueError("缺少 psutil / Install psutil")
+            if apps == {}:
+                status.set(tr("未共享 · 无可用窗口", "Not shared · No eligible window"))
+                show_targets(apps, counts)
+                hint.set(tr("请在当前桌面打开有标题的普通权限窗口并取消最小化，再点允许。仅有托盘图标时无法截图。",
+                            "Open a titled, standard-user window on this desktop and restore it before granting. Tray icons cannot be captured."))
+                return
+            if apps:
+                show_targets(apps, active=True)
+            else:
+                targets.set("")
             auto_copied = False
             copied_until = 0
-            current = cs.Share(account, authorized, apps=apps, view_only=view_only.get(),
-                               revision=revision, test_window=apps == {})
+            current = cs.Share(account, authorized, apps=apps, view_only=view_only.get(), revision=revision)
             if defer:
                 service_at_grant = manager.service
                 def still_current():
@@ -537,6 +581,7 @@ def attach(dialog, connection, service, authorized, copy, handoff, display, endp
     buttons = (install,offline,local,select,direct,remote,codex,end,remove,read_only,delegated)
     single_status = ttk.Label(sharing,textvariable=status)
     single_status.pack(side="left")
+    ttk.Label(bar, textvariable=targets, wraplength=530).pack(anchor="w", pady=(3,0))
     ttk.Label(bar,textvariable=hint,wraplength=530).pack(anchor="w", pady=(4,0))
     dialog.bind("<Destroy>",lambda event:end_share() if event.widget==dialog else None,add="+")
     update()

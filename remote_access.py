@@ -489,6 +489,11 @@ def _connection_handoff(connection, detected_public_ip=None, *, tailscale=None, 
         "已授权桌面断线时可用 desktop.info 查看可重连状态。管理密钥本身不授予桌面权限。"
         if management else ""
     )
+    if management and management.get("wbsmWindowGranted") is True:
+        access_help += (
+            "如需本实例 WBSM 主窗口截图，先核对 status 的 desktop.wbsm.screenshot，"
+            "再用控制端别名和双密钥，向本机 API 提交不带参数的 POST /remote-access/desktop/wbsm/screenshot。"
+            "只接受 wbsm-main-window PNG。此授权不包含其他应用、整个桌面或输入。")
     return {
         **forwarding,
         **({"remoteManagement": management} if management else {}),
@@ -548,7 +553,9 @@ def _connection_handoff(connection, detected_public_ip=None, *, tailscale=None, 
             "登记后核对任务 ID 和执行状态。只有明确要求定时时才配置调度。"
             + "\n\n桌面应用使用 WBSM 内置 Cua。网页巡检优先用 Playwright。"
             "仅测试截图时，可经 SSH 在目标机调用已鉴权的 POST /remote-access/desktop/test 或 MCP test_cua_capture。"
-            "该 PNG 只来自 WBSM 的测试窗口，不能作为业务应用截图。"
+            "该 PNG 只来自 WBSM 的测试窗口，不能作为业务应用截图。要求真实应用时不要调用自检，"
+            "用 find_app 查找指定应用，确认后 request_app 申请 view，再用 computer({}) 取图。"
+            "若会话已绑定，先核对目标。找不到目标时报告原因，不得换截其他窗口。"
             + cua_session.instructions(desktop)
             + (
                 "\n\n需要网页截图时，在远程 PowerShell 使用 browserEnvironment 的命令示例，"

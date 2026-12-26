@@ -12122,7 +12122,8 @@ class BatchManagerApp(TaskFeatureMixin):
             self._management = self.root.wbsm_management = Management(
                 sys.modules[__name__], lambda: self._maintenance_active or getattr(self, "_restart_pending", False)
                 or getattr(self, "_update_busy", False) or getattr(self, "_sync_busy", False),
-                api_settings=self._api_config if hasattr(self, "_api_config") else None)
+                api_settings=self._api_config if hasattr(self, "_api_config") else None,
+                main_widget=self.root.winfo_id())
             self._refresh_remote_access_title(start_if_configured=not self._maintenance_active)
         restarted = self._restore_restarted_tasks()
         if self._should_start_minimized():

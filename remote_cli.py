@@ -95,8 +95,7 @@ def _save(target, profile):
 
 
 def _client_env():
-    # SSH children, proxies and local client hooks never need management keys.
-    return {k: v for k, v in os.environ.items() if not k.upper().startswith("WBSM_MANAGEMENT_KEY")}
+    return management.client_env()
 
 
 def _endpoint(target, profile, sftp=False):
@@ -226,13 +225,95 @@ def command_arguments(target, script, directory=None, allow_password=False, prof
     ]
 
 
-def _manage(args, profile):
+def _management_key(args, profile):
     variable = "WBSM_MANAGEMENT_KEY_" + re.sub("[^A-Z0-9]", "_", args.target.upper())
     key = os.environ.get(variable) or os.environ.get("WBSM_MANAGEMENT_KEY", "")
     if not key:
         raise ValueError("Set " + variable + " or WBSM_MANAGEMENT_KEY in the controller's secret environment.")
     if profile and profile.get("instance") and management.key_instance(key) != profile["instance"]:
         raise PermissionError("The management key does not match the enrolled WBSM instance.")
+    return key
+
+
+_WINDOW_HTTP = r"""
+$inputInfo = [Console]::ReadLine() | ConvertFrom-Json
+if ($env:COMPUTERNAME -ne $inputInfo.machine) { exit 44 }
+$req = [Net.HttpWebRequest]::Create('http://127.0.0.1:'+[int]$inputInfo.port+'/remote-access/desktop/wbsm/screenshot')
+$req.Method='POST'
+$req.ContentLength=0
+$req.AllowAutoRedirect=$false
+$req.Proxy=$null
+$req.Timeout=120000
+$req.Headers['X-API-Key']=$inputInfo.primary
+$req.Headers['X-WBSM-Management-Key']=$inputInfo.management
+try { $res=$req.GetResponse() }
+catch [Net.WebException] {
+    if ($_.Exception.Response) {
+        [Console]::WriteLine('http '+[int]$_.Exception.Response.StatusCode)
+        $_.Exception.Response.Close()
+    }
+    exit 45
+}
+try {
+    if ([int]$res.StatusCode -ne 200 -or $res.ContentType -ne 'image/png' -or
+        $res.Headers['X-WBSM-Capture-Target'] -cne 'wbsm-main-window' -or
+        $res.ContentLength -lt 32 -or $res.ContentLength -gt 3750000) { exit 46 }
+    $buf=New-Object byte[] ([int]$res.ContentLength)
+    $stream=$res.GetResponseStream()
+    $off=0
+    while ($off -lt $buf.Length) {
+        $n=$stream.Read($buf,$off,$buf.Length-$off)
+        if (!$n) { exit 46 }
+        $off+=$n
+    }
+    [Console]::WriteLine($res.Headers['X-WBSM-Operation-Id']+' '+[Convert]::ToBase64String($buf))
+} finally { $res.Close() }
+"""
+
+
+def _wbsm_screenshot(args, profile):
+    """One fixed local API request through a fingerprint-pinned SSH profile."""
+    if not profile or not profile.get("instance"):
+        raise PermissionError("Enroll the current remote management handoff so the instance and host are pinned.")
+    owner = _management_key(args, profile)
+    suffix = re.sub("[^A-Z0-9]", "_", args.target.upper())
+    primary = os.environ.get("WBSM_API_KEY_"+suffix) or os.environ.get("WBSM_API_KEY", "")
+    if len(primary) < 16 or any(ch.isspace() for ch in primary):
+        raise ValueError("Set WBSM_API_KEY or the alias-specific API key in the controller's secret environment.")
+    if secrets.compare_digest(primary.encode(), owner.encode()):
+        raise PermissionError("The management and primary API keys must be different.")
+    out = args.wbsm_screenshot
+    if out.suffix.casefold() != ".png" or out.exists() or not out.parent.is_dir():
+        raise ValueError("Choose a new local .png file in an existing folder.")
+    cmd = command_arguments(args.target, _WINDOW_HTTP, profile=profile,
+                            connect_timeout=management.DESKTOP_SSH_TIMEOUT)
+    cmd[2:2] = ["-o","ClearAllForwardings=yes","-o","ForwardAgent=no","-o","ForwardX11=no"]
+    payload = json.dumps(dict(primary=primary, management=owner, machine=profile["machine"],
+                              port=args.api_port or 8765), ensure_ascii=True).encode("ascii")
+    proc = subprocess.run(cmd, input=payload+b"\n", capture_output=True, env=_client_env(),
+                          timeout=args.timeout or 160, shell=False,
+                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    raw = proc.stdout.strip()
+    if proc.returncode:
+        raise ConnectionError({
+            b"http 401":"Primary API key rejected.",
+            b"http 403":"Check management key, local opt-in, approval policy and instance.",
+            b"http 404":"Upgrade the WBSM API script to a version supporting main-window capture.",
+            b"http 409":"Unlock and restore WBSM, close its dialogs, and check Cua availability.",
+        }.get(raw, "WBSM capture failed. Check the verified SSH endpoint, API and Cua status."))
+    ident, _, encoded = raw.partition(b" ")
+    if not re.fullmatch(b"[a-f0-9]{32}",ident) or not 0 < len(encoded) <= management.MAX_WINDOW_DATA:
+        raise ValueError("Invalid screenshot response.")
+    data = base64.b64decode(encoded,validate=True)
+    if not data.startswith(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR") or not data.endswith(b"IEND\xaeB\x60\x82"):
+        raise ValueError("Invalid screenshot data.")
+    with open(out, "xb", opener=lambda path, flags: os.open(path, flags, 0o600)) as stream:
+        stream.write(data)
+    return dict(operationId=ident.decode("ascii"),target="wbsm-main-window",path=str(out.resolve()))
+
+
+def _manage(args, profile):
+    key = _management_key(args, profile)
     params = json.loads(_read_utf8() if args.data == "-" else args.data)
     action = args.manage
     if not isinstance(params, dict):
@@ -327,6 +408,7 @@ def main():
     parser.add_argument("target", help="WBSM connection alias or OpenSSH host alias")
     parser.add_argument("--directory", help="Absolute Windows working directory")
     parser.add_argument("--timeout", type=int, help="Stop waiting after this many seconds")
+    parser.add_argument("--api-port", type=int, help="Loopback API port for --wbsm-screenshot (default 8765)")
     parser.add_argument("--password-prompt", action="store_true", help="Allow OpenSSH to ask for a password in the local terminal")
     parser.add_argument("--endpoint", help="Verified IPv4:port for enrollment. Never guesses a public address.")
     parser.add_argument("--identity", type=Path, help="Existing private key path on the controller for this alias")
@@ -337,6 +419,7 @@ def main():
     mode.add_argument("--enroll", type=Path, help="Save a verified alias from a trusted handoff file or - for stdin")
     mode.add_argument("--verify", action="store_true", help="Verify SSH hostname and SFTP pwd")
     mode.add_argument("--desktop", action="store_true", help="Connect stdio MCP to the existing authorized Cua session")
+    mode.add_argument("--wbsm-screenshot", type=Path, metavar="FILE.png", help="Read the opted-in WBSM main window via SSH and its local API")
     mode.add_argument("--manage", metavar="ACTION", help="Use the WBSM management channel over SSH. Begin with status.")
     mode.add_argument("--probe", action="store_true", help="Inspect runtimes and Docker connectivity")
     mode.add_argument("--script", type=Path, help="UTF-8 PowerShell file on the local machine; use - for stdin")
@@ -347,6 +430,10 @@ def main():
         parser.error("target must be an OpenSSH host alias")
     if args.timeout is not None and args.timeout < 1:
         parser.error("timeout must be a positive number of seconds")
+    if args.api_port is not None and (not args.wbsm_screenshot or not 1 <= args.api_port <= 65535):
+        parser.error("--api-port requires --wbsm-screenshot and a valid TCP port")
+    if args.wbsm_screenshot and (args.directory or args.password_prompt or args.request_id or args.no_wait or args.data != "{}"):
+        parser.error("Window screenshots accept only a new PNG path, --timeout and --api-port.")
     if not args.enroll and (args.endpoint or args.identity):
         parser.error("--endpoint and --identity are only for --enroll")
     try:
@@ -360,6 +447,8 @@ def main():
             result = _enroll(args.target, args.enroll, args.endpoint, args.identity)
         elif args.verify:
             result = _verify(args.target, profile)
+        elif args.wbsm_screenshot:
+            result = _wbsm_screenshot(args, profile)
         elif args.manage:
             result = _manage(args, profile)
         else:

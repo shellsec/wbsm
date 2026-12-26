@@ -469,9 +469,18 @@ python .\remote_cli.py office --manage history
 
 ### 用 Cua 远程查看或操作一个应用
 
-**验证截图通道**。若授权时没有普通应用可用，WBSM 会在已登录、未锁定的桌面打开只读测试窗口。输入法工具栏不算业务应用。已预授权的会话可以远程调用 `desktop.start`。WBSM 先验证 Cua 生成的 PNG，再进入「待接入」。当 `desktop.info` 同时返回 `testWindow: true` 和 `captureVerified: true`，直接调用 `computer({})` 即可取得该窗口截图。
+**截业务应用**。先在目标机上打开有标题的普通权限窗口，取消最小化。只需截图时，先在「更多设置」勾选「仅查看」。检查 WBSM 列出的可共享应用，再点「允许本次查看并复制 Codex 命令」。AI 在本次授权的应用中用 `find_app` 查找目标，调用 `request_app` 选择 `view`，再用 `computer({})` 取图。共享期间可以重新连接同一个应用。
 
-测试窗口只显示主机名、版本和时间，禁止点击、输入和切换应用。关闭它即可停止测试。若要操作业务应用，先打开对应窗口并重新授权。取图失败时可查看「复制诊断」或 `captureDiagnostics`，记录失败阶段、分类和可取得的退出码。连接中断后只对原应用重新观察，不要重复提交上次输入。
+如果提示「未共享 · 无可用窗口」，本次没有创建连接，也不会打开测试窗口。仅有托盘图标、窗口被隐藏或已经提权时，先检查应用状态和运行账号。通过远程管理的 `desktop.info` 可查看 `applicationCounts` 中的数量。程序名只显示在目标机，窗口标题不会写入接入信息。
+
+**截 WBSM 自己的主窗口**。在「远程运维 → 远程管理 → 管理范围」勾选「允许通过 API 截取本实例主窗口（仅查看）」并保存。该选项默认关闭。启动已鉴权的 API，安装 Cua，关闭 WBSM 的对话框并保持主窗口可见、桌面解锁。无需每次开启应用共享。
+
+开发机使用包含 `remoteManagement.instance` 的接入信息登记 SSH 别名。在安全环境中设置 `WBSM_API_KEY` 和 `WBSM_MANAGEMENT_KEY`，也可为别名 `office` 分别设置 `WBSM_API_KEY_OFFICE` 和 `WBSM_MANAGEMENT_KEY_OFFICE`。确认过的默认主密钥只支持本机回环调用，仍须单独提供管理密钥。运行 `python remote_cli.py office --wbsm-screenshot main.png`。使用其他 API 端口时加 `--api-port 端口号`。文件名必须是新的。
+
+接口为 `POST /remote-access/desktop/wbsm/screenshot`，无需参数。返回 PNG，响应头 `X-WBSM-Capture-Target` 为 `wbsm-main-window`，`X-WBSM-Operation-Id` 可用来查操作记录。截图可能包含地址、任务和日志。目标机不留存图片，取消勾选并保存即可撤销。此项只允许查看当前实例主窗口，不含其他应用、输入或整个桌面。
+
+**接口与排障**。主窗口请求需同时发送 `X-API-Key` 和 `X-WBSM-Management-Key`。从 `GET /remote-access/status` 查看 `desktop.wbsmWindowGranted` 和 `postPaths`。接口不接受 PID、应用名或窗口编号。403 时核对管理密钥、授权、审批策略和实例。409 时检查桌面、最小化状态、其他对话框及 Cua 是否可用。管理历史只记操作元数据。调用 `desktop.info` 可了解 `eligible`、`minimized`、`untitled`、`hidden`、`excluded`、`restricted` 和当前会话的 `availableInGrant`。各字段可能分别按窗口或进程统计，不宜相加。自检请单独使用 `POST /remote-access/desktop/test`，测试窗口取图后自动关闭。
+
 
 1. 在已解锁的目标桌面上打开普通权限的应用。只做巡检时，勾选「远程运维 → 更多设置 → 仅查看」，然后点「允许本次查看并复制 Codex 命令」。要点击和输入时，用默认的「允许本次控制并复制 Codex 命令」。
 2. 在开发机运行复制的命令，或在已登记的别名下调用 `python remote_cli.py office --manage desktop.info`。只有 `remote=waiting` 时才能用 `--desktop` 接入。看到 `connected` 时继续使用已有客户端。

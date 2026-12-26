@@ -13,6 +13,7 @@ import cua_session
 import program_update
 import remote_access as ra
 import runtime_checks
+from management_client import WINDOW_CAPTURE
 from version import __version__
 
 
@@ -115,12 +116,13 @@ def _page(rows, args):
 
 class Operations:
     def __init__(self, core, policy, share=lambda: None, maintenance=lambda: False,
-                 enrollment_current=lambda: True):
+                 enrollment_current=lambda: True, main_widget=None):
         self.core, self.policy, self.share = core, policy, share
         self.root = core.CONFIG_PATH.parent.resolve()
         self.account = policy["account"]
         self.maintenance = maintenance
         self.enrollment_current = enrollment_current
+        self.main_widget = main_widget
 
     def check_identity(self):
         if not self.enrollment_current():
@@ -135,6 +137,8 @@ class Operations:
         actions = set(READ)
         if not self.maintenance() and not approvals_required(self.root):
             actions.update(BASE | ADMIN)
+            if self.policy.get("wbsmWindow") is True and self.main_widget and cua_runtime.supported():
+                actions.add(WINDOW_CAPTURE)
             for scope, names in OPTIONAL.items():
                 if self.policy.get(scope):
                     actions.update(names)
@@ -170,6 +174,7 @@ class Operations:
                         "defaultKeyConfirmed": confirmed_default_api(settings)},
                 "browser": ra._browser_handoff(self.account)["status"],
                 "desktop": {"installed": desktop["installed"], "version": desktop["version"],
+                            "wbsmWindowGranted": self.policy.get("wbsmWindow") is True,
                             "controlAllowed": desktop["controlAllowed"], "permission": desktop.get("permission"),
                             "state": ("not-shared" if desktop["remote"] == "requires-local-share" else desktop["remote"]),
                             "interactiveDesktop": desktop.get("interactiveDesktop", False),
@@ -415,11 +420,33 @@ class Operations:
         elif action == "desktop.stop" and session:
             session.close()
         desktop = cua_session.session_inventory(self.account, session)
+        if action == "desktop.info" and desktop.get("interactiveDesktop") and not desktop.get("testWindow"):
+            # Only aggregate counts for a management owner. No names or titles.
+            counts = {}
+            try:
+                eligible = cua_session.session_apps(counts=counts)
+            except (OSError, RuntimeError):
+                desktop["applicationDiscovery"] = "unavailable"
+            else:
+                counts["eligible"] = len(eligible)
+                if session and session.preapproved and session.state in ("armed", "waiting", "connected"):
+                    counts["availableInGrant"] = sum(session.apps.get(pid) == proc for pid, proc in eligible.items())
+                desktop["applicationCounts"] = counts
         if desktop["remote"] == "waiting" and session.state == "waiting" and not session.stop.is_set():
             desktop["pipe"] = session.name
         return desktop
 
     def run(self, action, args, report):
+        if action == WINDOW_CAPTURE:
+            def authorize():
+                self.check_identity()
+                self.validate(WINDOW_CAPTURE, args)
+            authorize()
+            report("desktop.wbsm.capture")
+            try:
+                return cua_session.capture_main_window(self.main_widget, authorize)
+            except cua_runtime.DriverBusy:
+                raise RuntimeError("cua-runtime-busy") from None
         if action.startswith("api."):
             return self._api(action)
         if action.startswith(("ssh.", "director")):

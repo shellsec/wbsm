@@ -82,6 +82,25 @@ def _digest(action, args):
     return hashlib.sha256(raw.encode()).hexdigest()
 
 
+def _window_peer(pipe):
+    """The enrolled SSH user can call management, but cannot read window frames directly."""
+    if pipe is None:
+        return False
+    import cua_desktop as desktop
+    import cua_standard as st
+    try:
+        pid = w.DWORD()
+        st.check(st.kernel.GetNamedPipeClientProcessId(pipe, c.byref(pid)))
+        own = st.kernel.GetCurrentProcess()
+        with desktop._process(pid.value) as other:
+            if desktop._image(other) != desktop._image(w.HANDLE(own)):
+                return False
+            with st.process_token(own) as left, st.process_token(other.value) as right:
+                return bool(st.same_session_user(left, right))
+    except OSError:
+        return False
+
+
 class Service:
     """One short authenticated exchange per connection. Slow work runs separately."""
 
@@ -98,6 +117,8 @@ class Service:
         self.lock = threading.RLock()
         self.active = None
         self.results = OrderedDict()
+        self._frame = None
+        self._expiry = None
         self.progress = ""
         self.last_event = ""
 
@@ -115,8 +136,45 @@ class Service:
 
     def close(self):
         self.stopped.set()
+        with self.lock:
+            self._clear_frame()
         if self.thread and self.thread is not threading.current_thread():
             self.thread.join(1)
+
+    def _clear_frame(self):
+        if self._expiry:
+            self._expiry.cancel()
+        self._frame = self._expiry = None
+
+    def _expire_frame(self, ident):
+        with self.lock:
+            if self._frame and self._frame[0] == ident:
+                self._clear_frame()
+
+    def _window_part(self, db, args):
+        """Never persist images or expose them in operation results or history."""
+        if (set(args) != {"id", "offset"} or not isinstance(args["id"], str)
+                or not wire.IDENT.fullmatch(args["id"]) or type(args["offset"]) is not int):
+            return error(400, "Invalid main window request.")
+        ident, offset = args["id"], args["offset"]
+        row = self._find(db, ident)
+        if not row or row[1] != wire.WINDOW_CAPTURE:
+            return error(404, "Unknown window request.")
+        if row[2] == "running":
+            return {"status": 202}
+        if row[2] != "succeeded":
+            return self._receipt(row, True)
+        self.ops.validate(wire.WINDOW_CAPTURE, {})
+        if not self._frame or self._frame[:2] != (ident, offset):
+            return error(409, "Window image expired or already delivered.")
+        data = self._frame[2]
+        chunk = data[offset:offset + wire.WINDOW_PART_SIZE]
+        end = offset + len(chunk)
+        if end == len(data):
+            self._clear_frame()
+        else:
+            self._frame = (ident, end, data)
+        return dict(operationId=ident, offset=offset, data=chunk, last=end == len(data))
 
     def _listen(self):
         import cua_session as pipes
@@ -165,7 +223,7 @@ class Service:
             if b"\n" not in record:
                 continue
             try:
-                response = self.handle(bytes(record).partition(b"\n")[0]) + b"\n"
+                response = self.handle(bytes(record).partition(b"\n")[0], pipe=handle) + b"\n"
             except PermissionError:
                 response = b"denied\n"
             if not kernel.WriteFile(handle, response, len(response), c.byref(n), None) or n.value != len(response):
@@ -178,14 +236,14 @@ class Service:
                     break
             return
 
-    def handle(self, record):
+    def handle(self, record, *, pipe=None):
         body = wire.verify(self.key, b"request:", record)
         nonce = body.get("nonce")
         if not isinstance(nonce, str) or not wire.IDENT.fullmatch(nonce):
             raise ValueError("Invalid nonce.")
         with self.lock:
             try:
-                result = self._dispatch(body)
+                result = self._dispatch(body, pipe)
             except (ValueError, TypeError, KeyError):
                 result = error(400, "Invalid operation or arguments.")
             except PermissionError as exc:
@@ -197,7 +255,7 @@ class Service:
             reply = wire.sign(self.key, b"response:", dict(error(413, "Use a smaller result page."), nonce=nonce))
         return reply
 
-    def _dispatch(self, body):
+    def _dispatch(self, body, pipe):
         now = int(time.time())
         if type(body["time"]) is not int or abs(now - body["time"]) > wire.CLOCK_SKEW:
             return error(400, "Check the clocks on both machines. Request expired.")
@@ -213,6 +271,10 @@ class Service:
                                   (body["nonce"], body["time"] + wire.CLOCK_SKEW))
             if not inserted.rowcount:
                 return error(409, "Request already received.")
+            if action in (wire.WINDOW_CAPTURE, wire.WINDOW_PART) and not _window_peer(pipe):
+                return error(403, "Use the API worker of this WBSM instance in the same Windows session.")
+            if action == wire.WINDOW_PART:
+                return self._window_part(db, args)
             if action == "status" and not args:
                 return dict(self.ops.status(), instance=wire.key_instance(self.key),
                             activeOperation=self.active, progress=self.progress)
@@ -228,8 +290,10 @@ class Service:
                 if prior[5] != digest:
                     return error(409, "Operation ID already used with different arguments.")
                 return self._receipt(prior, True)
+            if action == wire.WINDOW_CAPTURE and self._frame:
+                return error(409, "A WBSM window image is still in transit.")
             interrupt = (self.active and action == "desktop.stop" and
-                         self._find(db, self.active)[1] in ("desktop.install","desktop.start"))
+                         self._find(db, self.active)[1] in ("desktop.install","desktop.start",wire.WINDOW_CAPTURE))
             if self.active and not interrupt:
                 return dict(error(409, "Wait for the current operation."), activeOperation=self.active)
             try:
@@ -275,24 +339,49 @@ class Service:
         self.progress = str(phase)[:64]
 
     def _execute(self, ident, action, args):
+        frame = None
         try:
             self.ops.check_identity()
             self.ops.validate(action, args)
             if self.stopped.is_set():
                 raise PermissionError("Management disabled.")
-            data = {"result": self.ops.run(action, args, self._progress)}
+            result = self.ops.run(action, args, self._progress)
+            if action == wire.WINDOW_CAPTURE:
+                if not isinstance(result, str) or not 0 < len(result) <= wire.MAX_WINDOW_DATA:
+                    raise ValueError("Invalid main window frame.")
+                frame = result
+                result = {"target": "wbsm-main-window", "mimeType": "image/png"}
+            data = {"result": result}
             # Do not leave a successful but unreadable receipt for a broken adapter.
             json.dumps(data, allow_nan=False)
             state = "succeeded"
         except Exception as exc:
-            message = str(exc) if isinstance(exc, (ValueError, OSError, RuntimeError)) else type(exc).__name__
-            data = error(403 if isinstance(exc, PermissionError) else 422, message[:600])
+            if action == wire.WINDOW_CAPTURE:
+                reason = str(exc)
+                if isinstance(exc, PermissionError):
+                    data = error(403, "WBSM window authorization changed or was revoked.")
+                elif reason in {"interactive-desktop-required", "wbsm-window-not-visible",
+                                "wbsm-dialog-open", "cua-not-installed", "cua-runtime-busy"}:
+                    data = error(409, reason)
+                else:
+                    data = error(503, "WBSM window capture failed. Check Cua and the visible main window.")
+            else:
+                message = str(exc) if isinstance(exc, (ValueError, OSError, RuntimeError)) else type(exc).__name__
+                data = error(403 if isinstance(exc, PermissionError) else 422, message[:600])
             state = "failed"
         with self.lock:
             try:
+                if frame and self.stopped.is_set():
+                    data = error(403, "WBSM window authorization changed or was revoked.")
+                    state = "failed"
                 with closing(sqlite3.connect(self.db)) as db, db:
                     db.execute("UPDATE receipts SET state=?,finished=? WHERE id=?",
                                (state, int(time.time()), ident))
+                if frame and state == "succeeded" and not self.stopped.is_set():
+                    self._frame = (ident, 0, frame)
+                    self._expiry = threading.Timer(60, self._expire_frame, (ident,))
+                    self._expiry.daemon = True
+                    self._expiry.start()
                 self.results[ident] = data
                 if len(self.results) > 64:
                     self.results.popitem(last=False)

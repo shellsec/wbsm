@@ -211,13 +211,21 @@ Send a unique `id` of 32 lowercase hexadecimal characters for each new operation
 
 ### Built-in Cua desktop tool
 
-**Test a screenshot remotely.** Install Cua, enable SSH access and run the API on a signed-in, unlocked desktop. Use the primary API key and an empty `POST /remote-access/desktop/test` or the MCP tool `test_cua_capture`. WBSM opens its test window, returns a PNG showing the host, version and time, then closes it. No local click is needed. The test accepts no process or window arguments and grants no access to other applications.
+**Capture a business application.** Open a titled, standard-user window on the target desktop and restore it if minimized. For screenshots, choose **More → View only**. Check the eligible apps shown in WBSM, then choose **Allow viewing & copy Codex command**. The agent searches within this grant with `find_app`, requests `view` through `request_app` and captures the selected app with `computer({})`. You can reconnect to the same app while the grant is active.
+
+**Not shared · No eligible window** means WBSM created no connection and opened no test window. Check for a tray-only, hidden or elevated app. With management access, `desktop.info` reports counts in `applicationCounts`. Executable names in the preview stay on the target and the handoff omits window titles.
+
+**Capture WBSM's main window.** Under **Remote Access → Management → Scope**, enable **Allow read-only snapshots of this WBSM window via API** and save. This is off by default. Install Cua, start the authenticated API, close WBSM dialogs and keep the main window visible on the unlocked desktop. You can now take additional screenshots without starting an app share.
+
+Enroll the SSH alias with a handoff containing `remoteManagement.instance`. Set `WBSM_API_KEY` and `WBSM_MANAGEMENT_KEY` in a secure controller environment, or use `WBSM_API_KEY_OFFICE` and `WBSM_MANAGEMENT_KEY_OFFICE` for the alias `office`. A confirmed default primary key requires loopback and the separate management key. Run `python remote_cli.py office --wbsm-screenshot main.png` with a new file name. For a custom API port, add `--api-port PORT`.
+
+Send `POST /remote-access/desktop/wbsm/screenshot` with distinct `X-API-Key` and `X-WBSM-Management-Key` headers and no arguments. The PNG has `X-WBSM-Capture-Target: wbsm-main-window` and an `X-WBSM-Operation-Id` receipt. It may show task names, addresses and logs. The target does not retain images. Uncheck and save to revoke. This grants no input, other applications or full-desktop access.
+
+**Run a capture diagnostic.** Install Cua, enable SSH access and run the API on a signed-in, unlocked desktop. Use the primary API key and an empty `POST /remote-access/desktop/test` or the MCP tool `test_cua_capture`. WBSM opens its test window, returns a PNG showing the host, version and time, then closes it. No local click is needed. The test accepts no process or window arguments and grants no access to other applications.
 
 One diagnostic can run alongside an active Cua share. The original connection and permissions stay in place. If you receive `409` with `cua-runtime-busy`, wait for the other test or driver maintenance to finish, then retry. You can leave the share and SSH running.
 
-**View an authorized application.** Choose **Allow viewing** or use `desktop.start` with an armed grant. If no eligible standard app was open at authorization, WBSM opens a read-only test window. Automatic discovery skips input toolbars. WBSM checks a real PNG from Cua before reporting **Waiting**. When `desktop.info` returns `testWindow: true` and `captureVerified: true`, call `computer({})` directly.
-
-The test window accepts no input or app switching. Close it or stop sharing to end the session. To control a real app, open it first and grant a new session. For capture failures, **Copy diagnostics** and `captureDiagnostics` report the stage, error category and available exit code without window contents.
+**For clicks and typing**, enable control for this session.
 
 1. **Target PC**. Open the application first and leave the desktop unlocked. In **Remote Access**, select a reachable SSH address and port if several are listed, then click **Install & allow control** on first use. WBSM verifies the driver, starts sharing and copies the command. On later visits select **Allow & copy Codex command**. Keep the window open.
 2. **Controller**. Paste the command into PowerShell and press Enter. Ask the new Codex CLI session to find the application and perform the task. If the machines do not share a clipboard, transfer the command privately. Do not publish or persist it.

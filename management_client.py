@@ -23,6 +23,12 @@ MAX_REQUEST = 24576
 MAX_RESPONSE = 60000
 CLOCK_SKEW = 120
 PIPE_PREFIX = "wbsm-maintenance-"
+WINDOW_CAPTURE = "desktop.wbsm.screenshot"
+WINDOW_PART = "desktop.wbsm.frame"
+# Both the frame and the signed envelope use base64. Keep each envelope under
+# MAX_RESPONSE and the existing 64 KiB named pipe limit.
+WINDOW_PART_SIZE = 40000
+MAX_WINDOW_DATA = 5_000_000
 
 
 def instance_id(root):
@@ -126,6 +132,46 @@ def local_command():
             base64.b64encode(BRIDGE.encode("utf-16-le")).decode("ascii")]
 
 
+def _window_exchange(instance, record, timeout):
+    """The GUI verifies this worker's process. No SSH or PowerShell frame relay."""
+    import _winapi as win
+    name = "\\\\.\\pipe\\" + PIPE_PREFIX + instance
+    deadline = time.monotonic() + timeout
+
+    def wait(event):
+        remaining = max(0, int((deadline - time.monotonic()) * 1000))
+        if win.WaitForSingleObject(event.event, remaining) != win.WAIT_OBJECT_0:
+            event.cancel()
+            event.GetOverlappedResult(True)
+            raise TimeoutError("Window pipe timeout.")
+        count, error = event.GetOverlappedResult(True)
+        if error or not count:
+            raise ConnectionError("Window pipe disconnected.")
+        return count
+
+    while True:
+        try:
+            # GENERIC_READ|WRITE, OPEN_EXISTING, OVERLAPPED, anonymous SQOS
+            handle = win.CreateFile(name, 0xc0000000, 0, 0, 3, 0x40100000, 0)
+            break
+        except OSError as exc:
+            if exc.winerror != 231 or time.monotonic() >= deadline:
+                raise
+            time.sleep(.02)
+    try:
+        pending, _ = win.WriteFile(handle, record + b"\n", overlapped=True)
+        if wait(pending) != len(record) + 1:
+            raise ConnectionError("Incomplete window request.")
+        reply = bytearray()
+        while not reply.endswith(b"\n") and len(reply) <= MAX_RESPONSE:
+            pending, _ = win.ReadFile(handle, MAX_RESPONSE + 1, overlapped=True)
+            wait(pending)
+            reply.extend(pending.getbuffer())
+        return bytes(reply).strip()
+    finally:
+        win.CloseHandle(handle)
+
+
 def call(key, action, args=None, *, operation_id=None, command=None, timeout=18):
     instance = key_instance(key)
     if not isinstance(action, str) or not ACTION.fullmatch(action):
@@ -142,18 +188,12 @@ def call(key, action, args=None, *, operation_id=None, command=None, timeout=18)
                                       "action": action, "args": args})
     if len(record) > MAX_REQUEST:
         raise ValueError("Request too large. Send a smaller batch.")
-    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("WBSM_MANAGEMENT_KEY")}
-    result = subprocess.run(command or local_command(), input=instance.encode() + b" " + record + b"\n", env=env,
-                            capture_output=True, timeout=timeout, shell=False,
-                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-    if result.returncode or not result.stdout:
-        detail = {
-            33: "WBSM management is offline or this account is not enrolled. Check the instance, SSH account and WBSM status.",
-            34: "Management channel closed. Check the management key, instance or running WBSM.",
-            255: "SSH failed. Check the alias, host fingerprint, port and authorized SSH key.",
-        }.get(result.returncode, "No management response. Check SSH and the WBSM session.")
-        raise ConnectionError(detail + " Check operation " + request + " before retrying a change.")
-    reply = result.stdout.strip()
+    if action in (WINDOW_CAPTURE, WINDOW_PART):
+        if command is not None:
+            raise PermissionError("Use the authenticated WBSM window API.")
+        reply = _window_exchange(instance, record, timeout)
+    else:
+        reply = _bridge_exchange(command, instance, record, timeout, request)
     if reply == b"denied":
         raise PermissionError("Management key rejected. Check the saved key for this instance.")
     if len(reply) > MAX_RESPONSE:
@@ -164,6 +204,54 @@ def call(key, action, args=None, *, operation_id=None, command=None, timeout=18)
     return data
 
 
+def client_env():
+    """Keep API and management credentials out of SSH child processes and hooks."""
+    return {k: v for k, v in os.environ.items()
+            if not k.upper().startswith(("WBSM_MANAGEMENT_KEY", "WBSM_API_KEY")) and k.upper() != "API_KEY"}
+
+
+def _bridge_exchange(command, instance, record, timeout, request):
+    env = client_env()
+    result = subprocess.run(command or local_command(), input=instance.encode() + b" " + record + b"\n", env=env,
+                            capture_output=True, timeout=timeout, shell=False,
+                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    if result.returncode or not result.stdout:
+        detail = {
+            33: "WBSM management is offline or this account is not enrolled. Check the instance, SSH account and WBSM status.",
+            34: "Management channel closed. Check the management key, instance or running WBSM.",
+            255: "SSH failed. Check the alias, host fingerprint, port and authorized SSH key.",
+        }.get(result.returncode, "No management response. Check SSH and the WBSM session.")
+        raise ConnectionError(detail + " Check operation " + request + " before retrying a change.")
+    return result.stdout.strip()
+
+
+def _window_image(key, ident):
+    """Collect a single signed response in memory. Never repeat the capture."""
+    ident = ident or secrets.token_hex(16)
+    reply = call(key, WINDOW_CAPTURE, operation_id=ident, timeout=10)
+    if reply.get("operationId") != ident or reply.get("state") not in ("running", "succeeded"):
+        return reply
+    parts = []
+    offset = 0
+    deadline = time.monotonic() + 80
+    while time.monotonic() < deadline:
+        part = call(key, WINDOW_PART, {"id": ident, "offset": offset}, timeout=10)
+        if part.get("status") == 202:
+            time.sleep(.25)
+            continue
+        if part.get("error"):
+            return part
+        data = part.get("data")
+        if (part.get("operationId") != ident or part.get("offset") != offset or not isinstance(data, str)
+                or not 0 < len(data) <= WINDOW_PART_SIZE or offset + len(data) > MAX_WINDOW_DATA):
+            raise ValueError("Invalid window response.")
+        parts.append(data)
+        offset += len(data)
+        if part.get("last") is True:
+            return {"operationId": ident, "target": "wbsm-main-window", "data": "".join(parts)}
+    raise TimeoutError("Window response timed out.")
+
+
 def local_worker(root, stdin, stdout):
     """Consume credentials only through a private child stdin, never argv."""
     try:
@@ -171,8 +259,13 @@ def local_worker(root, stdin, stdout):
         key = payload["key"]
         if key_instance(key) != instance_id(root):
             raise PermissionError("The management key belongs to another instance.")
-        data = call(key, payload["action"], payload.get("args"), operation_id=payload.get("id"),
-                    timeout=9)
+        if payload["action"] == WINDOW_CAPTURE:
+            if set(payload) - {"key", "id", "action", "args"} or payload.get("args", {}) != {}:
+                raise ValueError("The main window cannot be selected by the caller.")
+            data = _window_image(key, payload.get("id"))
+        else:
+            data = call(key, payload["action"], payload.get("args"), operation_id=payload.get("id"),
+                        timeout=9)
     except PermissionError as exc:
         data = {"error": str(exc), "status": 403}
     except (KeyError, TypeError, ValueError, RecursionError):

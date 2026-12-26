@@ -43,6 +43,7 @@ def run(archive):
     info = dict(enabled=True, host="test", account="wbsm-test", ports=[22,2222],
                 addresses=["192.0.2.1", "192.0.2.2"])
     proc = Mock(pid=42)
+    proc.name.return_value = "report.exe"
     share = Mock(state="waiting", account=info["account"], process=None, control=False,
                  request=None, can_control=True, preapproved=False, has_connected=False,
                  stop=threading.Event(), error="")
@@ -281,22 +282,24 @@ def run(archive):
         assert share.start.call_count == previous
         print("Offline ZIP starts once, cancellation and verify-only do not grant access")
         count = len(copies)
-        def sample_ready():
-            restart()
-            share.process, share.test_window, share.capture_verified = proc, True, True
-            share.view_only, share.can_control, share.capture_diagnostics = True, False, None
-        share.start.side_effect = sample_ready
+        previous = cs.Share.call_count
         with patch.object(cs, "session_apps", return_value={}):
             button("允许本次控制").invoke()
+            until(lambda: any(isinstance(w, ttk.Label) and "无可用窗口" in w.cget("text") for w in widgets(root)))
+            assert not button("复制 Codex").winfo_viewable()
+            assert cs.Share.call_count == previous and len(copies) == count
+        share.start.side_effect = restart
+        share.test_window, share.capture_diagnostics = False, None
+        with patch.object(cs, "session_apps", return_value={42:proc}):
+            button("允许本次控制").invoke()
             until(lambda: len(copies) > count)
-        assert cs.Share.call_args.kwargs["test_window"] and cs.Share.call_args.kwargs["apps"] == {}
+        assert cs.Share.call_args.kwargs["apps"] == {42:proc}
+        assert any(isinstance(w, ttk.Label) and "report.exe" in w.cget("text") for w in widgets(root))
         button("复制 AI 接入信息").invoke()
         until(lambda: len(copies) > count+1)
-        sample = json.loads(copies[-1])
-        details = sample["desktopEnvironment"]
-        assert details["testWindow"] and details["captureVerified"] and details["permission"] == "view"
-        assert not details["controlAllowed"] and "只读测试窗口" in sample["aiInstructions"]
-        assert "computer({})" in sample["aiInstructions"]
+        details = json.loads(copies[-1])["desktopEnvironment"]
+        assert not details.get("testWindow") and details["appDiscovery"]
+        assert "report.exe" not in copies[-1]
         share.capture_diagnostics = {"stage":"capture", "reason":"driver-eof"}
         until(lambda: button("复制诊断").winfo_viewable())
         button("复制诊断").invoke()
@@ -305,7 +308,7 @@ def run(archive):
         until(lambda: not button("复制诊断").winfo_viewable())
         button("停止控制").invoke()
         until(lambda: share.stop.is_set() and view_only.instate(["!disabled"]))
-        print("No eligible app: only the read-only diagnostic window, AI handoff and error recovery OK")
+        print("No eligible app: no fallback, no copy, reopen with a real target and error recovery OK")
         print("Legacy removal, first-use setup, discovery, approvals, SSH endpoint, all copy modes and stop OK")
 
 

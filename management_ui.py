@@ -9,6 +9,7 @@ import time
 import tkinter as tk
 from tkinter import messagebox, ttk
 
+from management_client import WINDOW_CAPTURE
 from management_service import Enrollment, Service
 from management_actions import (Operations, approved_directory, approved_targets, custom_api,
                                 confirmed_default_api, approvals_required)
@@ -18,8 +19,9 @@ from managed_dialog import ManagedDialog
 
 
 class Management:
-    def __init__(self, core, maintenance, *, data=None, api_settings=None):
+    def __init__(self, core, maintenance, *, data=None, api_settings=None, main_widget=None):
         self.core = core
+        self.main_widget = main_widget
         self.maintenance = maintenance
         self.api_settings = api_settings
         self.store = Enrollment(core.CONFIG_PATH.parent, data)
@@ -38,13 +40,15 @@ class Management:
         # A second window may revoke or narrow this enrollment while we are running.
         settings = self.settings
         operations = Operations(self.core, settings, lambda: self.share(), self.maintenance,
-                                enrollment_current=lambda: self.store.read() == settings)
+                                enrollment_current=lambda: self.store.read() == settings,
+                                main_widget=self.main_widget)
         operations.check_identity()
         self.service = Service(self.settings, self.store.database, operations)
         self.service.start()
 
     def configure(self, settings, *, rotate=False):
-        if self.service and self.service.active:
+        if (self.service and self.service.active and
+                self.service.last_event != WINDOW_CAPTURE):
             raise RuntimeError("请等待当前操作完成。 / Wait for the active operation.")
         saved = self.store.save(settings, rotate=rotate)
         self.close()
@@ -72,6 +76,7 @@ class Management:
         if not self.active() or self.settings["account"] != account:
             return None
         return {"instance": self.store.instance, "transport": "SSH", "keyEnvironment": "WBSM_MANAGEMENT_KEY",
+                "wbsmWindowGranted": self.settings.get("wbsmWindow") is True,
                 "enrollCommand": "python remote_cli.py <alias> --enroll -",
                 "statusCommand": "python remote_cli.py <alias> --manage status",
                 "operationsCommand": "python remote_cli.py <alias> --manage history",
@@ -161,10 +166,16 @@ def show(manager, parent, account, tr, changed):
         api_button.pack(anchor="w", pady=(0, 6))
     keys = top.variable(tk.BooleanVar, bool(saved.get("keys")))
     updates = top.variable(tk.BooleanVar, bool(saved.get("updates")))
+    main_view = top.variable(tk.BooleanVar, saved.get("wbsmWindow") is True)
     ttk.Checkbutton(basic, text=tr("允许添加和撤销 SSH 公钥（保留最后一把）", "Allow SSH key changes (keep the last key)"),
                     variable=keys).pack(anchor="w")
     ttk.Checkbutton(basic, text=tr("允许请求 WBSM 官方更新", "Allow official WBSM update requests"),
                     variable=updates).pack(anchor="w")
+    ttk.Checkbutton(basic, text=tr("允许通过 API 截取本实例主窗口（仅查看）",
+                                   "Allow read-only snapshots of this WBSM window via API"),
+                    variable=main_view).pack(anchor="w", pady=(5, 0))
+    label(basic, "保存后持有管理密钥和 API 主密钥的控制端可按需查看主窗口，包括任务、地址和日志。取消勾选并保存可撤销。不共享其他窗口。",
+          "After saving, a controller with both keys can see this main window, including tasks, addresses and logs. Uncheck and save to revoke. Other windows are excluded.")
     label(tunnel, "允许中转的目标，每行一个主机名或 IPv4 和端口，如 linux.example.com:22。留空禁止远程调整转发。保存管理范围不会立即修改 SSH。",
           "Enter one allowed host:port per line, e.g. linux.example.com:22. Leave empty to disallow remote forwarding changes. Saving this scope does not modify SSH.")
     targets = tk.Text(tunnel, height=6, width=54, wrap="none")
@@ -297,7 +308,7 @@ def show(manager, parent, account, tr, changed):
                     raise ValueError(tr("目录已变化，请重新选择。", "A directory changed. Select it again."))
             manager.configure(dict(account=account, sid=cua_session.account_sid(account), keys=keys.get(),
                                    updates=updates.get(), forwarding=values, ports=sorted(set(map(int, ports_text))),
-                                   directories=grants), rotate=renew or bool(manager.fault))
+                                   directories=grants, wbsmWindow=main_view.get()), rotate=renew or bool(manager.fault))
             note.set(tr("请单独复制管理密钥，保存在控制端的 WBSM_MANAGEMENT_KEY 中。接入提示词不包含它。",
                         "Copy the management key separately to WBSM_MANAGEMENT_KEY on the controller. It is excluded from AI handoffs."))
             finish()

@@ -20,11 +20,73 @@ class DesktopTests(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.root = Path(folder.name)
 
-    def test_one_share_and_one_diagnostic_can_coexist_but_writer_stays_exclusive(self):
-        for first in ("share", "test", None):
-            for second in ("share", "test", None):
+    def test_main_window_requires_exact_hwnd_and_window_only_backend_without_input(self):
+        meta = dict(window=100, source="Windows Graphics Capture", requested=0, attempted=0, completed=0)
+        def frame(**changes):
+            return {"_meta": {"ai.cua/live": dict(meta, **changes)}}
+        with patch.object(rt, "_check_png_frame", return_value="ok") as check:
+            self.assertEqual(rt.check_wbsm_frame(frame(), 100), "ok")
+            for bad in (None, {}, frame(window=9), frame(source="Desktop"), frame(window="100"),
+                        frame(requested=1),frame(attempted=1),frame(completed=1)):
+                with self.assertRaises(rt.DriverFrameError):
+                    rt.check_wbsm_frame(bad, 100)
+            check.assert_called_once_with(frame(),2560,4096)
+
+    def test_main_window_fails_closed_for_locked_desktop_and_open_dialog(self):
+        with patch.object(self.cs, "desktop_open", return_value=False):
+            with self.assertRaisesRegex(RuntimeError,"interactive-desktop-required"):
+                self.cs._main_window(123)
+        with patch.object(self.cs, "desktop_open", return_value=True), patch.object(self.cs, "user") as user, \
+                patch.object(self.cs, "_window_unavailable", return_value="") as unavailable:
+            user.GetAncestor.return_value = 400
+            def title(_handle, out, _length):
+                out.value = "WBSM"
+                return len(out.value)
+            user.GetWindowTextW.side_effect = title
+            def get_pid(_hwnd, pid):
+                pid._obj.value = os.getpid()
+                return 1
+            user.GetWindowThreadProcessId.side_effect = get_pid
+            user.IsIconic.return_value = False
+            user.EnumWindows.side_effect = lambda visit, _: visit(400,0)
+            self.assertEqual(self.cs._main_window(123),400)
+            for reason in ("hidden", "minimized", "untitled"):
+                unavailable.return_value = reason
+                with self.assertRaisesRegex(RuntimeError, "wbsm-window-not-visible"):
+                    self.cs._main_window(123)
+            unavailable.return_value = ""
+            user.EnumWindows.side_effect = lambda visit, _: visit(401,0)
+            with self.assertRaisesRegex(RuntimeError, "wbsm-dialog-open"):
+                self.cs._main_window(123)
+            def composition(_handle, name, _length):
+                name.value = "MSCTFIME Composition"
+                return len(name.value)
+            user.GetClassNameW.side_effect = composition
+            self.assertEqual(self.cs._main_window(123), 400)
+            user.GetWindowThreadProcessId.side_effect = None
+            with self.assertRaises(PermissionError):
+                self.cs._main_window(123)
+
+    def test_window_discovery_reports_why_a_window_is_unavailable(self):
+        with patch.object(self.cs, "user") as user, patch.object(self.cs.c.windll.dwmapi, "DwmGetWindowAttribute") as dwm:
+            self.assertEqual(self.cs._window_unavailable(1, "   "), "untitled")
+            user.IsIconic.return_value = True
+            self.assertEqual(self.cs._window_unavailable(1, "app"), "minimized")
+            user.IsIconic.return_value = False
+            def bounds(_hwnd, out):
+                out._obj.right, out._obj.bottom = 800, 600
+                return True
+            user.GetWindowRect.side_effect = bounds
+            dwm.return_value = -1
+            self.assertEqual(self.cs._window_unavailable(1, "app"), "hidden")
+            dwm.return_value = 0
+            self.assertEqual(self.cs._window_unavailable(1, "app"), "")
+
+    def test_distinct_readers_can_coexist_but_writer_stays_exclusive(self):
+        for first in ("share", "test", "wbsm", None):
+            for second in ("share", "test", "wbsm", None):
                 with self.subTest(first=first, second=second), rt._runtime_lock(self.root, usage=first):
-                    if {first, second} == {"share", "test"}:
+                    if first and second and first != second:
                         with rt._runtime_lock(self.root, usage=second):
                             with self.assertRaises(OSError), rt._runtime_lock(self.root):
                                 self.fail("Writer entered while readers were active")
