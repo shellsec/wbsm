@@ -236,14 +236,18 @@ def _reuse_component(artifact, candidate, previous, report):
     return False
 
 
-@contextmanager
-def _runtime_lock(root):
+def _open_runtime_lock(root):
     if not _regular(root, stat.S_ISDIR):
         raise OSError("Browser runtime root must be a regular directory.")
     lock_path = root / "runtime.lock"
     if os.path.lexists(lock_path) and not _regular(lock_path, stat.S_ISREG):
         raise OSError("Browser runtime lock must be a regular file.")
-    with lock_path.open("a+b") as stream:
+    return lock_path.open("a+b")
+
+
+@contextmanager
+def _runtime_lock(root):
+    with _open_runtime_lock(root) as stream:
         if os.name == "nt":
             import msvcrt
 

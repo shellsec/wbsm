@@ -20,6 +20,37 @@ class DesktopTests(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.root = Path(folder.name)
 
+    def test_one_share_and_one_diagnostic_can_coexist_but_writer_stays_exclusive(self):
+        for first in ("share", "test", None):
+            for second in ("share", "test", None):
+                with self.subTest(first=first, second=second), rt._runtime_lock(self.root, usage=first):
+                    if {first, second} == {"share", "test"}:
+                        with rt._runtime_lock(self.root, usage=second):
+                            with self.assertRaises(OSError), rt._runtime_lock(self.root):
+                                self.fail("Writer entered while readers were active")
+                    else:
+                        expected = rt.DriverBusy if second else OSError
+                        with self.assertRaises(expected), rt._runtime_lock(self.root, usage=second):
+                            self.fail("The same slot or a writer entered twice")
+                    with self.assertRaises(OSError), rt._runtime_lock(self.root):
+                        self.fail("A failed request released the other owner's lock")
+                with rt._runtime_lock(self.root):
+                    pass
+
+    def test_capture_reports_busy_without_starting_a_second_worker(self):
+        with patch.object(rt, "home", return_value=self.root), \
+                patch.object(rt, "supported", return_value=True), patch.object(rt, "installed", return_value=True), \
+                patch.object(self.cs, "desktop_open", return_value=True), \
+                patch.object(self.cs, "account_sid", return_value="sid"), \
+                patch.object(self.cs, "grant_revision", return_value="revision"), \
+                patch("remote_access._load_connection_info", return_value={"enabled": True, "account": "demo"}), \
+                patch.object(self.cs.Share, "_prepare_worker") as launch:
+            for usage in ("test", None):
+                with rt._runtime_lock(self.root, usage=usage):
+                    self.assertEqual(self.cs.test_capture(), {
+                        "error": "cua-runtime-busy", "stage": "runtime-lock", "status": 409})
+            launch.assert_not_called()
+
     def fixture(self):
         # Exercise the ZIP validation, transaction and cleanup with synthetic binaries.
         archive = self.root / "driver.zip"

@@ -487,13 +487,15 @@ def test_capture():
         return {"error": "remote-access-disabled", "status": 403}
     sample = Share(account, lambda expected: expected == current(), apps={}, view_only=True, test_window=True)
     try:
-        with runtime._runtime_lock(runtime.home()), ExitStack() as lifetime:
+        with runtime._runtime_lock(runtime.home(), usage="test"), ExitStack() as lifetime:
             sample.exe = runtime.executable(runtime.home())
             sample._prepare_worker()
             data = sample._prepare_sample(lifetime)
             if not sample.valid() or not sample.capture_verified:
                 raise PermissionError("test-window-ended")
             return {"target": "wbsm-test-window", "mimeType": "image/png", "data": data}
+    except runtime.DriverBusy:
+        return {"error": "cua-runtime-busy", "stage": "runtime-lock", "status": 409}
     except Exception as exc:
         sample._record_error(exc)
         return {"error": "cua-test-failed", "stage": sample.startup_stage, "status": 503,
@@ -650,19 +652,20 @@ class Share:
         try:
             root = runtime.home()
             self.exe = runtime.executable(root)
-            with runtime._runtime_lock(root):
-                self._prepare_worker()
-                if self.test_window:
-                    self._prepare_sample(lifetime)
-                if not self.valid():
-                    raise ValueError("请检查账号、桌面及权限 / Check account, desktop and privileges")
-                handle = create_pipe(self.name, self.sid)
-                while self._accept(handle):
-                    self._serve_client(handle)
-                    if not self.preapproved or not self.valid():
-                        break
-                    # Reuse the one ACL-protected instance, never register another pipe name.
-                    checked(kernel.DisconnectNamedPipe(handle))
+            # Release the installation only after closing the session's own window.
+            lifetime.enter_context(runtime._runtime_lock(root, usage="share"))
+            self._prepare_worker()
+            if self.test_window:
+                self._prepare_sample(lifetime)
+            if not self.valid():
+                raise ValueError("请检查账号、桌面及权限 / Check account, desktop and privileges")
+            handle = create_pipe(self.name, self.sid)
+            while self._accept(handle):
+                self._serve_client(handle)
+                if not self.preapproved or not self.valid():
+                    break
+                # Reuse the one ACL-protected instance, never register another pipe name.
+                checked(kernel.DisconnectNamedPipe(handle))
         except Exception as exc:
             if not self.stop.is_set():
                 self._record_error(exc)

@@ -5,6 +5,8 @@ pinned Cua ZIP. No change to the actual installation or user applications.
 """
 import argparse
 import base64
+from contextlib import contextmanager, ExitStack
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -14,6 +16,8 @@ import subprocess
 import sys
 import tempfile
 import time
+from types import SimpleNamespace
+from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.request import build_opener, ProxyHandler, Request
 
@@ -27,7 +31,43 @@ import remote_access
 from version import __version__
 
 
-def check(binary, archive, output=None):
+@contextmanager
+def concurrent_share(binary, root, runtime):
+    """Keep a real share open against the same installation as the API worker."""
+    import smoke_cua
+    package = CArchiveReader(str(binary))
+    helper = package.extract("cua-host\\WBSM.CuaHost.exe")
+    digest = hashlib.sha256(helper).hexdigest()
+    assert digest in package.open_embedded_archive("PYZ.pyz").extract("_wbsm_cua_host").co_consts
+    (root / "cua-host").mkdir()
+    (root / "cua-host" / "WBSM.CuaHost.exe").write_bytes(helper)
+    account = cua_session.psutil.Process().username().split("\\")[-1]
+    assert cua_session.account_sid(account) == cua_session.identity()[0]
+    with patch.object(cua_runtime, "home", return_value=runtime), \
+            patch.object(sys, "_MEIPASS", str(root), create=True), \
+            patch.dict(sys.modules, {"_wbsm_cua_host":SimpleNamespace(SHA256=digest)}):
+        share = cua_session.Share(account, lambda a: a == account, apps={}, test_window=True)
+        share.start()
+        try:
+            deadline = time.monotonic() + 155
+            while share.state != "waiting":
+                assert time.monotonic() < deadline and not share.error, (share.state, share.error)
+                time.sleep(.1)
+            assert share.capture_verified and share.view_only and share.valid()
+            print("Real read-only Cua share active", flush=True)
+            original = share.process
+            yield
+            assert share.state == "waiting" and share.process == original and share.valid()
+            smoke_cua.check_sample(share)
+        finally:
+            share.close()
+            deadline = time.monotonic() + 15
+            while share.state != "ended" and time.monotonic() < deadline:
+                time.sleep(.1)
+            assert share.state == "ended"
+
+
+def check(binary, archive, output=None, *, active_share=False):
     assert cua_session.desktop_open(), "Run on an unlocked desktop."
     assert remote_access._load_connection_info(identity_only=True).get("enabled") is True
     with tempfile.TemporaryDirectory(dir=ROOT / "build", prefix="WBSM API capture ") as work:
@@ -64,6 +104,7 @@ def check(binary, archive, output=None):
             except HTTPError as exc:
                 return exc
 
+        stack = ExitStack()
         try:
             deadline = time.monotonic() + 25
             while True:
@@ -75,6 +116,8 @@ def check(binary, archive, output=None):
                     if time.monotonic() > deadline or server.poll() is not None:
                         raise
                     time.sleep(.15)
+            if active_share:
+                stack.enter_context(concurrent_share(exe, root, runtime))
             path = "/remote-access/desktop/test"
             for key_value, payload, status in (("wrong", {}, 401), (key, {"pid": 1}, 400)):
                 with send(path, payload, key_value) as reply:
@@ -99,6 +142,7 @@ def check(binary, archive, output=None):
         finally:
             server.terminate()
             server.wait(8)
+            stack.close()
 
 
 if __name__ == "__main__":
@@ -106,5 +150,6 @@ if __name__ == "__main__":
     parser.add_argument("binary", type=Path)
     parser.add_argument("archive", type=Path)
     parser.add_argument("--save", type=Path)
+    parser.add_argument("--active-share", action="store_true")
     args = parser.parse_args()
-    check(args.binary, args.archive, args.save)
+    check(args.binary, args.archive, args.save, active_share=args.active_share)

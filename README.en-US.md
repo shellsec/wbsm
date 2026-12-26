@@ -213,6 +213,8 @@ Send a unique `id` of 32 lowercase hexadecimal characters for each new operation
 
 **Test a screenshot remotely.** Install Cua, enable SSH access and run the API on a signed-in, unlocked desktop. Use the primary API key and an empty `POST /remote-access/desktop/test` or the MCP tool `test_cua_capture`. WBSM opens its test window, returns a PNG showing the host, version and time, then closes it. No local click is needed. The test accepts no process or window arguments and grants no access to other applications.
 
+One diagnostic can run alongside an active Cua share. The original connection and permissions stay in place. If you receive `409` with `cua-runtime-busy`, wait for the other test or driver maintenance to finish, then retry. You can leave the share and SSH running.
+
 **View an authorized application.** Choose **Allow viewing** or use `desktop.start` with an armed grant. If no eligible standard app was open at authorization, WBSM opens a read-only test window. Automatic discovery skips input toolbars. WBSM checks a real PNG from Cua before reporting **Waiting**. When `desktop.info` returns `testWindow: true` and `captureVerified: true`, call `computer({})` directly.
 
 The test window accepts no input or app switching. Close it or stop sharing to end the session. To control a real app, open it first and grant a new session. For capture failures, **Copy diagnostics** and `captureDiagnostics` report the stage, error category and available exit code without window contents.

@@ -213,6 +213,8 @@ python .\remote_cli.py office --manage status
 
 **远程验证截图**。安装 Cua、启用 SSH 接入，让 API 在已登录、已解锁的 Windows 桌面中运行。用主密钥调用 `POST /remote-access/desktop/test`（空请求体）或 MCP 工具 `test_cua_capture`。WBSM 会临时打开自己的测试窗口，返回包含主机名、版本和时间的 PNG，随后关闭窗口。无需在远程机器点确认。此接口不接受进程或窗口参数，不授予其他应用的查看或操作权限。
 
+已有 Cua 共享时也能运行一次独立的截图自检。原连接和授权范围保持不变。如果返回 `409` 且错误为 `cua-runtime-busy`，请等另一项自检或驱动维护结束后重试，无需停止共享或重启 SSH。
+
 **查看已授权的应用**。点「允许本次查看」或在已授权的会话中调用 `desktop.start`。如果授权时没有可用的普通应用，WBSM 会打开只读测试窗口。输入法工具栏不参与自动选择。Cua 验证 PNG 后才显示「待接入」。此时 `desktop.info` 会返回 `testWindow: true` 和 `captureVerified: true`，控制端直接调用 `computer({})` 取图。
 
 测试窗口不接受点击、输入或切换应用。关闭它或点「停止控制」就会结束共享。要操作业务程序，请先打开目标程序，再重新授权。若取图失败，查看「复制诊断」或 `captureDiagnostics`，里面只含阶段、错误分类和可取得的退出码等信息。

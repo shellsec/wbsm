@@ -17,7 +17,7 @@ import time
 import zipfile
 import zlib
 
-from browser_runtime import _download, _regular, _runtime_lock
+from browser_runtime import _download, _regular, _open_runtime_lock, _runtime_lock as _exclusive_lock
 from program_update import UPDATE_MIRRORS
 from windows_launch import child_start
 from version import __version__ as APP_VERSION
@@ -25,6 +25,54 @@ from version import __version__ as APP_VERSION
 VERSION = "0.86.0"
 PREVIOUS_VERSION = "0.85.0"
 CALL_TIMEOUT = 45
+
+
+class DriverBusy(OSError):
+    """An incompatible operation already holds this installation."""
+
+
+@contextmanager
+def _driver_lock_byte(handle, offset):
+    import ctypes as c
+    from ctypes import wintypes as w
+
+    class Overlapped(c.Structure):
+        _fields_ = [("internal", c.c_size_t), ("internal_high", c.c_size_t),
+                    ("offset", w.DWORD), ("offset_high", w.DWORD), ("event", w.HANDLE)]
+
+    kernel = c.WinDLL("kernel32", use_last_error=True)
+    region = Overlapped(offset=offset)
+    # LOCKFILE_FAIL_IMMEDIATELY. The shared byte protects the driver files,
+    # the exclusive byte limits each kind of user to one live operation.
+    flags = 0x01 | (0x02 if offset else 0)
+    if not kernel.LockFileEx(w.HANDLE(handle), flags, 0, 1, 0, c.byref(region)):
+        code = c.get_last_error()
+        if code == 33:  # ERROR_LOCK_VIOLATION
+            raise DriverBusy("Cua 正在使用或更新，请稍后重试。 / Cua is busy. Retry later.")
+        raise c.WinError(code)
+    try:
+        yield
+    finally:
+        if not kernel.UnlockFileEx(w.HANDLE(handle), 0, 1, 0, c.byref(region)):
+            raise c.WinError(c.get_last_error())
+
+
+@contextmanager
+def _runtime_lock(root, *, usage=None):
+    """One share and one isolated test may read a driver, never during replacement."""
+    if usage is None or os.name != "nt":
+        # Install, remove and previous WBSM releases exclusively lock byte zero.
+        with _exclusive_lock(root):
+            yield
+        return
+    import msvcrt
+    slot = {"share": 1, "test": 2}[usage]
+    with _open_runtime_lock(root) as stream:
+        handle = msvcrt.get_osfhandle(stream.fileno())
+        with _driver_lock_byte(handle, 0), _driver_lock_byte(handle, slot):
+            yield
+
+
 BUILDS = {
     "x86_64": (32786504, "26f2ff7ec32917113cbc72bdd3f85c5a62890df053a17a8e760c2bdd371a87f1",
                "929b51c995f11e658d53dfe84a8b2ab1122f9ce7f037bd6661c270fd1e25dc6b",

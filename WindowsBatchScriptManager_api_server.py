@@ -105,7 +105,7 @@ from pathlib import Path
 try:
     from version import __version__
 except ImportError:
-    __version__ = "1.3.91"
+    __version__ = "1.3.92"
 
 ROOT = Path(__file__).resolve().parent
 # 主程序：有 main.py 时用当前 Python 跑 CLI，避免拉起需 UAC 的 GUI exe（WinError 740）
@@ -2009,7 +2009,8 @@ def create_app(*, allow_default_key=False):
 
     @app.post("/remote-access/desktop/test", response_class=Response,
               summary="Verify Cua against a temporary WBSM test window only",
-              responses={200: {"content": {"image/png": {}}}})
+              responses={200: {"content": {"image/png": {}}},
+                         409: {"description": "Another test is running, Cua is updating or the desktop is unavailable"}})
     def desktop_test(request: Request, body: dict = Body(None), x_api_key: str = Header(None, alias="X-API-Key")):
         require_api_key(x_api_key)
         if request.query_params:
