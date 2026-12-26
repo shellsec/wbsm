@@ -44,6 +44,7 @@ def check(snapshot=lambda name, dialog: None):
                 (ra, "_browser_root", folder / "browser"), (ra, "starts_with_wbsm", False),
                 (ra.cua_ui.rt, "home", folder / "cua"), (ra.cua_session, "desktop_open", True),
                 (ra.cua_session, "account_sid", ra.cua_session.identity()[0]),
+                (ra.cua_session, "grant_revision", "fixture-key-revision"),
                 (tk.Misc, "clipboard_clear", None), (ra.messagebox, "askyesno", True)]:
             stack.enter_context(patch.object(module, name, return_value=value))
         stack.enter_context(patch.object(tk.Misc, "clipboard_append", side_effect=copies.append))
@@ -77,6 +78,8 @@ def check(snapshot=lambda name, dialog: None):
         click("生成本机 API Key")
         api_key = api_config["auth"]["key"]
         assert api_key != "change-me-in-production"
+        next(w for w in widgets(top) if isinstance(w, ttk.Checkbutton)
+             and w.cget("text").startswith("允许 SSH 账号通过 API")).invoke()
         notebook.select(1)
         click("填入现有中转目标")
         entry = next(w for w in widgets(top) if isinstance(w, ttk.Entry) and w.winfo_viewable())
@@ -89,12 +92,33 @@ def check(snapshot=lambda name, dialog: None):
         result = call(key, "status")
         assert result["allowedPorts"] == [22, 5020] and result["allowedTargets"] == ["linux.example.com:22"]
         assert result["api"]["customAuthentication"]
-        top.destroy()
+        until(lambda: manager.ssh_window_granted(info["account"]))
+        assert any(isinstance(w, ttk.Label) and w.winfo_viewable() and "已保存的授权和密钥继续有效" in str(w.cget("text"))
+                   for w in widgets(top))
+        original = manager.store.file.read_bytes()
+        with patch.object(ui.messagebox, "askyesno", return_value=False) as confirm:
+            click("停用管理并作废密钥")
+            confirm.assert_called_once()
+            assert confirm.call_args.kwargs["default"] == "no"
+            assert manager.active() and top.winfo_exists()
+            click("关闭窗口")
+            assert not top.winfo_exists() and manager.store.file.read_bytes() == original
+            assert manager.ssh_window_granted(info["account"])
+            click("远程管理")
+            top = button("保存范围").winfo_toplevel()
+            # Invoke the actual title-bar close callback with an unsaved edit.
+            next(w for w in widgets(top) if isinstance(w, ttk.Checkbutton)
+                 and w.cget("text").startswith("允许 SSH 账号通过 API")).invoke()
+            top.tk.call(top.protocol("WM_DELETE_WINDOW"))
+            root.update()
+            assert not top.winfo_exists() and manager.store.file.read_bytes() == original
+            assert manager.ssh_window_granted(info["account"])
+            confirm.assert_called_once()
         click("复制 AI 接入信息")
         until(lambda: len(copies) == 1)
         payload = copies.pop()
         assert key not in payload and api_key not in payload and json.loads(payload)["remoteManagement"]["keyIncluded"] is False
-        app = SimpleNamespace(pid=235, is_running=lambda:True)
+        app = SimpleNamespace(pid=235, name=lambda:"fixture.exe", is_running=lambda:True)
         with patch.object(ra.cua_session,"session_apps",return_value={app.pid:app}):
             click("允许 API 启动本次控制")
             until(lambda: manager.share() and manager.share().state == "armed")
@@ -118,6 +142,7 @@ def check(snapshot=lambda name, dialog: None):
         click("Management")
         top = button("Save scope").winfo_toplevel()
         snapshot("manage-en", top)
+        assert button("Close window") and button("Disable and revoke key")
         click("Reset key")
         until(manager.active)
         click("Copy key")
@@ -129,7 +154,7 @@ def check(snapshot=lambda name, dialog: None):
         except PermissionError:
             pass
         assert call(rotated, "status")["host"] == "test-host"
-        click("Disable")
+        click("Disable and revoke key")
         assert not manager.active() and not manager.store.file.exists() and not errors
         print("Local enable, API preparation, target and port policy, prompt redaction, panel close, rotation and disable OK")
 

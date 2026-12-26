@@ -217,6 +217,8 @@ python .\remote_cli.py office --manage status
 
 **截 WBSM 自己的主窗口**。首次在目标机「远程运维 → 远程管理 → 管理范围」勾选「允许 SSH 账号通过 API 截取本实例主窗口（仅查看）」，点「启用远程管理」或「保存范围」。只需授权一次，该账号的所有 SSH 登录均可查看本实例主窗口。取消勾选并保存即撤销。撤销或公钥变更后，须在目标机重新授权，升级或远程恢复命令都不会重新授权。
 
+**保存后怎么关窗口？** 点「关闭窗口」或右上角 ×，再关闭「远程运维」，保留 WBSM 主窗口可见。已保存的授权和密钥继续有效。只有要停用本实例的远程管理、撤销主窗口截图授权并作废管理密钥时，才点「停用管理并作废密钥」。SSH/SFTP 继续运行。
+
 **开发机诊断与取图**。用当前实例的接入信息登记 SSH 别名（示例为 `office`），在开发机设置 `WBSM_API_KEY` 或 `WBSM_API_KEY_OFFICE`。目标机需启动已鉴权的 API。已确认的默认主密钥可用于 SSH 回环调用，无需独立管理密钥。
 
 1. `python remote_cli.py office --desktop-health` 经 SSH 调用目标机回环接口 `GET /remote-access/desktop/readiness`。即使管理通道未启动也能诊断，不授权、不截图。仅有 `desktopHealth.instance` 的接入信息可用于诊断。

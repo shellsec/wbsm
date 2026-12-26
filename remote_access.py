@@ -934,6 +934,10 @@ def show_remote_access(parent, get_public_ip=lambda: None, *, get_task_api=None,
             elif state == "Missing":
                 enable.pack(side="left", padx=(0, 8))
                 notice.set(tr("未检测到 OpenSSH，请重新启用 SSH。", "OpenSSH is missing. Enable SSH again."))
+            elif (state == "Running" and manager and not get_share()
+                  and manager.ssh_window_state(connection.get("account")) == "saved"):
+                notice.set(tr("要截取 WBSM 主窗口，请点右上角 × 关闭「远程运维」。已保存的授权仍有效，SSH/SFTP 继续运行。",
+                              "To capture the WBSM main window, close Remote Access with ×. Saved permissions and SSH/SFTP stay active."))
             elif state == "Running":
                 notice.set(tr("复制接入信息给 AI，即可通过 SSH/SFTP 运行命令、传文件。",
                               "Copy the connection details for your AI to run commands and transfer files."))

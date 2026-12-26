@@ -217,6 +217,8 @@ Send a unique `id` of 32 lowercase hexadecimal characters for each new operation
 
 **Capture WBSM's main window.** On the target, open **Remote Access → Remote management → Scope**, select **Allow SSH account + local API to view this WBSM window**, then click **Enable management** or **Save scope**. Save once to allow all logins to that SSH account to view only this instance's main window. Uncheck and save to revoke. After revocation or a public key change, the owner must grant access again on the target. Neither an update nor a remote resume can grant access.
 
+**After saving**, click **Close window** or **×**, then close **Remote Access** and keep the WBSM main window visible. Closing the dialogs keeps the saved permissions and keys. Use **Disable and revoke key** only to remove this instance’s management and main-window grants and invalidate its management key. SSH/SFTP continues running.
+
 **Diagnose and capture from the controller.** Enroll the SSH alias (`office` below) from the current instance's handoff. Set `WBSM_API_KEY` or `WBSM_API_KEY_OFFICE` on the controller and start the authenticated API on the target. A confirmed default primary key works over SSH through loopback without a separate management key.
 
 1. `python remote_cli.py office --desktop-health` uses SSH to call `GET /remote-access/desktop/readiness` on the target's loopback interface. It works even when the management listener is down, grants no access and takes no image. A handoff with only `desktopHealth.instance` supports diagnostics.

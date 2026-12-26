@@ -78,7 +78,7 @@ def check(snapshot=lambda name, window: None):
         window = root._wbsm_remote_window
         ra.show_remote_access(root)
         assert root._wbsm_remote_window is window
-        assert not visible("复制 AI") and not visible("允许本次") and not visible("启动服务")
+        assert not visible("复制 AI") and not visible("安装并允许本次") and not visible("启动服务")
         capture("first")
         status.return_value = "Running"
         load.return_value = info
@@ -86,7 +86,7 @@ def check(snapshot=lambda name, window: None):
         button("启用 SSH").invoke()
         until(lambda: visible("复制 AI"))
         assert setup.call_args.args[0]["action"] == "enable"
-        assert not visible("启用 SSH") and visible("允许本次")
+        assert not visible("启用 SSH") and visible("安装并允许本次")
         assert visible("启用浏览器") and not visible("修复或更新")
         setup.return_value = {"keys":[]}
         reads = []
@@ -101,13 +101,13 @@ def check(snapshot=lambda name, window: None):
         status.return_value = "Stopped"
         button("刷新").invoke()
         until(lambda: visible("启动服务"))
-        assert not visible("启用 SSH") and not visible("允许本次")
+        assert not visible("启用 SSH") and not visible("安装并允许本次")
         capture("stopped")
         status.return_value = "Running"
         setup.return_value = dict(serviceStatus="Running")
         browser.return_value = dict(status="ready", browserSource="system", playwrightVersion="1.65.2")
         button("启动服务").invoke()
-        until(lambda: visible("允许本次") and not visible("启用浏览器"))
+        until(lambda: visible("安装并允许本次") and not visible("启用浏览器"))
         assert setup.call_args.args[0]["action"] == "service-start"
         assert not visible("停止新截图") and not visible("停止服务")
         capture("running")
@@ -139,12 +139,12 @@ def check(snapshot=lambda name, window: None):
         assert not copies and button("刷新").instate(["!disabled"])
         load.side_effect = None
         button("刷新").invoke()
-        until(lambda: visible("允许本次") and button("刷新").instate(["!disabled"]))
+        until(lambda: visible("安装并允许本次") and button("刷新").instate(["!disabled"]))
         root._wbsm_remote_window.destroy()
         load.return_value = info
         ra.show_remote_access(root, tr=lambda zh,en:en)
         until(lambda: visible("Copy AI"))
-        assert visible("Allow & copy") and not visible("Enable SSH")
+        assert visible("Install & allow") and not visible("Enable SSH")
         capture("english")
         print("First use, service recovery, credential refresh, browser actions, English UI OK")
 

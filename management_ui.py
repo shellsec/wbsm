@@ -189,6 +189,7 @@ def show(manager, parent, account, tr, changed):
         saved = {}
     top = ManagedDialog(parent)
     top.transient(parent)
+    top.protocol("WM_DELETE_WINDOW", top.destroy)
     top.grab_set()
     top.title(tr("远程管理", "Remote management"))
     body = ttk.Frame(top, padding=12)
@@ -207,8 +208,8 @@ def show(manager, parent, account, tr, changed):
         ttk.Label(pane, text=tr(zh, en), wraplength=535, justify="left").pack(anchor="w", pady=(0, 7))
 
     admin = bool(ctypes.windll.shell32.IsUserAnAdmin())
-    label(basic, "授权后，持有管理密钥的运维人员可经 SSH，或通过已鉴权的本机 API/MCP 管理本实例。关闭此窗口后仍可用，退出 WBSM 时暂停。重新打开 WBSM 后恢复。",
-          "With the management key, use SSH or the authenticated local API/MCP to manage this instance. Closing this dialog keeps access active. Exiting WBSM pauses it until you reopen WBSM.")
+    label(basic, "授权后，持有管理密钥的运维人员可经 SSH 或已鉴权的本机 API/MCP 管理本实例。退出 WBSM 时暂停，重新打开后恢复。",
+          "With the management key, use SSH or the authenticated local API/MCP to manage this instance. Exiting WBSM pauses access until you reopen it.")
     label(basic, "可查询状态和记录、管理本机 API、准备浏览器和 Cua。管理员模式还允许启停审计、查看 SSH 日志与授权、启动和重启 SSH。控制桌面仍需本机授权。",
           "Inspect status and history, manage the local API and prepare browser and Cua components. Administrator mode also permits SSH logs, audit settings, grant lists and SSH start/restart. Desktop control needs a separate local grant.")
     if not admin:
@@ -350,7 +351,9 @@ def show(manager, parent, account, tr, changed):
     ttk.Button(history, text=tr("复制操作编号", "Copy operation ID"),
                command=lambda: events.selection() and copy_value(events.selection()[0])).pack(side="left", padx=6)
     tabs.bind("<<NotebookTabChanged>>", refresh)
-    ttk.Label(body, textvariable=note, wraplength=535, justify="left").pack(anchor="w", pady=8)
+    ttk.Label(body, textvariable=note, wraplength=535, justify="left").pack(anchor="w", pady=(6, 3))
+    label(body, "点「关闭窗口」或右上角 × 只关窗口，已保存的授权和密钥继续有效。未保存的修改会丢失。",
+          "Close window or × keeps saved permissions and keys active. Unsaved changes are discarded.")
     bar = ttk.Frame(body)
     bar.pack(fill="x")
 
@@ -403,8 +406,8 @@ def show(manager, parent, account, tr, changed):
         if manager.ssh_window_state(account) == "paused":
             note.set(tr("已保存授权。主窗口截图仍暂停，可远程恢复。", "Grant saved. SSH snapshots remain paused until resumed."))
         elif manager.ssh_window_granted(account):
-            note.set(tr("SSH 主窗口截图已授权。关闭 WBSM 的对话框并保持主窗口可见，截图无需管理密钥。",
-                        "SSH window snapshots enabled. Close WBSM dialogs and leave the main window visible. No management key needed."))
+            note.set(tr("截图已授权。点「关闭窗口」，再关闭「远程运维」，只保留 WBSM 主窗口可见。",
+                        "Snapshots enabled. Click Close window, then close Remote Access. Keep the WBSM main window visible."))
         elif manager.active():
             note.set(tr("远程管理已开启，SSH 主窗口截图未授权。需要管理密钥时请单独复制并妥善保管。",
                         "Management enabled without SSH window access. If needed, copy and store the management key separately."))
@@ -444,8 +447,9 @@ def show(manager, parent, account, tr, changed):
             note.set(tr("管理密钥已复制。请存入控制端的安全环境变量，勿粘贴到聊天。", "Copied. Use a secret environment variable. Do not paste into chat."))
 
     def disable():
-        if messagebox.askyesno(top.title(), tr("关闭远程管理并作废密钥？SSH/SFTP 保持原状。已开始的操作可能继续完成。",
-                "Disable management and revoke its key? SSH/SFTP stays unchanged. In-flight work may finish."),
+        if messagebox.askyesno(tr("停用远程管理", "Disable remote management"), tr(
+                "要停用远程管理并作废管理密钥吗？本实例的管理授权和主窗口截图授权将被移除。SSH/SFTP 不受影响，已开始的操作可能继续完成。\n\n只想关闭窗口？请选择「否」，再点「关闭窗口」或右上角 ×。",
+                "Disable management and revoke its key? This removes management and main-window snapshot grants for this instance. SSH/SFTP stays unchanged. In-flight work may finish.\n\nTo keep access, choose No, then Close window or ×."),
                 default="no", parent=top):
             try:
                 manager.disable()
@@ -456,11 +460,12 @@ def show(manager, parent, account, tr, changed):
 
     copy = ttk.Button(bar, text=tr("复制管理密钥", "Copy key"), command=copy_key)
     rotate = ttk.Button(bar, text=tr("重置密钥", "Reset key"), command=lambda: apply(True))
-    off = ttk.Button(bar, text=tr("关闭管理", "Disable"), command=disable)
+    off = ttk.Button(bar, text=tr("停用管理并作废密钥", "Disable and revoke key"), command=disable)
     save = ttk.Button(bar, command=apply)
     for btn in (copy, rotate, off):
         btn.pack(side="left", padx=(0, 6))
-    save.pack(side="right")
+    ttk.Button(bar, text=tr("关闭窗口", "Close window"), command=top.destroy).pack(side="right", padx=(6, 0))
+    save.pack(side="right", padx=(10, 0))
     note.set(tr("修改勾选项后请保存。Cua 应用共享和本工具主窗口截图分别授权。",
                 "Save changes to apply them. App sharing and WBSM window snapshots use separate grants."))
     display()
