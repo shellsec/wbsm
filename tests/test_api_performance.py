@@ -18,13 +18,15 @@ import WindowsBatchScriptManager_api_server as api
 KEY = "local-test-credentials-only"
 ROWS = [dict(id=i, name=f"Demo{i}", path=f"{i}.py", pid=None, running=False, group="extra") for i in (1,2)]
 OK = (json.dumps(ROWS), "", 0)
+WINDOW_PROOF = (b"x-wbsm-ssh-window", b"wbsm-w1-" + b"e"*20 + b"-" + b"f"*43)
+WINDOW_SWITCHES = (("pause", "paused"), ("resume", "enabled"))
 
 
 def rpc(tool, args):
     return dict(jsonrpc="2.0", id=7, method="tools/call", params=dict(name=tool, arguments=args))
 
 
-async def request(app, path, body=None, key=KEY, client="127.0.0.1", headers=()):
+async def request(app, path, body=None, key=KEY, client="127.0.0.1", headers=(), *, method=None, scheme="http"):
     messages = []
     done = asyncio.Event()
     sent = False
@@ -40,8 +42,8 @@ async def request(app, path, body=None, key=KEY, client="127.0.0.1", headers=())
         if event["type"]=="http.response.body" and not event.get("more_body"):
             done.set()
     route,_,query = path.partition("?")
-    await app(dict(type="http",asgi={"version":"3.0"},http_version="1.1",scheme="http",
-                   method="POST" if body is not None else "GET",path=route,query_string=query.encode(),
+    await app(dict(type="http",asgi={"version":"3.0"},http_version="1.1",scheme=scheme,
+                   method=method or ("POST" if body is not None else "GET"),path=route,query_string=query.encode(),
                    headers=[(b"host",b"127.0.0.1:8765"),(b"x-api-key",key.encode()),
                             (b"content-type",b"application/json"), *headers],
                    server=("127.0.0.1",8765), client=(client,1000)),receive,send)
@@ -145,8 +147,8 @@ class Performance(unittest.TestCase):
     def test_ssh_window_proof_is_only_for_one_local_route(self):
         path = "/remote-access/desktop/wbsm/screenshot"
         key = api.PUBLIC_DEFAULT_KEY
-        token = b"wbsm-w1-" + b"e"*20 + b"-" + b"f"*43
-        header = (b"x-wbsm-ssh-window",token)
+        header = WINDOW_PROOF
+        token = header[1]
         png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDRdataIEND\xaeB\x60\x82"
 
         def worker(argv, **kw):
@@ -178,6 +180,90 @@ class Performance(unittest.TestCase):
             self.assertNotIn(token, repr(reply).encode())
             self.assertEqual(reply[b"cache-control"], b"no-store")
             run.assert_called_once()
+
+    def test_window_switch_requires_ssh_proof_even_with_confirmed_default_or_management_key(self):
+        key = api.PUBLIC_DEFAULT_KEY
+        owner = (b"x-wbsm-management-key", b"wbsm-m1-" + b"e"*20 + b"-" + b"x"*43)
+        with patch.object(api, "API_KEY", key), patch.object(api.subprocess, "run") as run:
+            self.app = api.create_app()
+            for action, _ in WINDOW_SWITCHES:
+                path = "/remote-access/desktop/wbsm/" + action
+                self.assertEqual(self.call(path, {}, key, headers=[WINDOW_PROOF])[0], 403)
+            self.app = api.create_app(allow_default_key=True)
+            for action, _ in WINDOW_SWITCHES:
+                path = "/remote-access/desktop/wbsm/" + action
+                with self.subTest(action=action):
+                    self.assertEqual(self.call(path, {}, key)[0], 403)
+                    self.assertEqual(self.call(path, {}, "wrong", headers=[WINDOW_PROOF])[0], 401)
+                    for headers in ([owner], [owner, WINDOW_PROOF], [WINDOW_PROOF, WINDOW_PROOF],
+                                    [(WINDOW_PROOF[0], b"invalid")]):
+                        self.assertEqual(self.call(path, {}, key, headers=headers)[0], 403)
+                    args = {"action": "desktop.wbsm." + action}
+                    self.assertEqual(self.call("/remote-access/operations", args, key, headers=[owner])[0], 403)
+                    with patch.object(api, "task_approval_required", return_value=True):
+                        self.assertEqual(self.call(path, {}, key, headers=[WINDOW_PROOF])[0], 403)
+                    with patch.object(api, "DISABLE_AUTH", True):
+                        self.assertEqual(self.call(path, {}, key, headers=[WINDOW_PROOF])[0], 403)
+            run.assert_not_called()
+
+    def test_window_switch_requires_direct_loopback_post_without_parameters(self):
+        proof = [WINDOW_PROOF]
+        with patch.object(api.subprocess, "run") as run:
+            for action, _ in WINDOW_SWITCHES:
+                path = "/remote-access/desktop/wbsm/" + action
+                with self.subTest(action=action):
+                    self.assertEqual(self.call(path, headers=proof)[0], 405)
+                    self.assertEqual(self.call(path, {}, client="192.0.2.1", scheme="https", headers=proof)[0], 403)
+                    for name in (b"forwarded", b"x-forwarded-for", b"x-real-ip"):
+                        self.assertEqual(self.call(path, {}, headers=proof + [(name, b"127.0.0.1")])[0], 403)
+                    for body in ([], {"id": "a"*32}, {"args": {}}, {"grant": True}, {"window": 1}):
+                        self.assertEqual(self.call(path, body, headers=proof)[0], 400)
+                    self.assertEqual(self.call(path + "?grant=1", {}, headers=proof)[0], 400)
+            run.assert_not_called()
+
+    def test_window_switch_returns_only_the_correlated_receipt(self):
+        def worker(argv, **kwargs):
+            body = json.loads(kwargs["input"])
+            self.assertNotIn(WINDOW_PROOF[1].decode(), " ".join(argv))
+            self.assertRegex(body["id"], r"^[a-f0-9]{32}$")
+            self.assertEqual(body, dict(action="desktop.wbsm." + action, id=body["id"], key=WINDOW_PROOF[1].decode()))
+            reply = dict(operationId=body["id"], state=state, changed=changed, private="hidden")
+            return subprocess.CompletedProcess(argv, 0, json.dumps(reply).encode())
+
+        key = api.PUBLIC_DEFAULT_KEY
+        with patch.object(api, "API_KEY", key), patch.object(api.subprocess, "run", side_effect=worker) as run:
+            self.app = api.create_app(allow_default_key=True)
+            for action, state in WINDOW_SWITCHES:
+                path = "/remote-access/desktop/wbsm/" + action
+                for changed, body, client in ((True, None, "127.0.0.1"), (False, {}, "::1")):
+                    with self.subTest(action=action, changed=changed):
+                        code, data, headers = self.call(path, body, key, client, [WINDOW_PROOF], method="POST")
+                        ident = json.loads(run.call_args.kwargs["input"])["id"]
+                        self.assertEqual(code, 200)
+                        self.assertEqual(data, dict(operationId=ident, state=state, changed=changed))
+                        self.assertIs(data["changed"], changed)
+                        self.assertEqual(headers[b"cache-control"], b"no-store")
+                        self.assertNotIn(WINDOW_PROOF[1], repr(headers).encode())
+
+    def test_window_switch_rejects_invalid_receipts_and_redacts_errors(self):
+        def worker(argv, **kwargs):
+            reply = dict(operationId=json.loads(kwargs["input"])["id"], state=state, changed=True)
+            reply.update(fields)
+            return subprocess.CompletedProcess(argv, 0, json.dumps(reply).encode())
+
+        with patch.object(api.subprocess, "run", side_effect=worker):
+            for action, state in WINDOW_SWITCHES:
+                path = "/remote-access/desktop/wbsm/" + action
+                opposite = "enabled" if state == "paused" else "paused"
+                for fields, expected in ((dict(operationId="0"*32), 503), (dict(state=opposite), 503),
+                                         (dict(changed=1), 503), (dict(changed=None), 503),
+                                         (dict(error="private", status=403), 403),
+                                         (dict(error="private", status=409), 409),
+                                         (dict(error="private", status=200), 503)):
+                    with self.subTest(action=action, fields=fields):
+                        code, data, _ = self.call(path, {}, headers=[WINDOW_PROOF])
+                        self.assertEqual(code, expected)
+                        self.assertNotIn("private", json.dumps(data))
 
     def test_confirmed_default_is_local_and_does_not_replace_management_or_approval(self):
         key, path = api.PUBLIC_DEFAULT_KEY, self.root / "api_config.json"

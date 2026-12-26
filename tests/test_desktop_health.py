@@ -23,6 +23,12 @@ class DesktopHealthTests(unittest.TestCase):
             settings=None, service=None, fault="", supervise=Mock(),
             listener_health=lambda: dict(listenerState="off",listenerReason="none",listenerRetries=0))
 
+    def test_saved_grant_cannot_look_ready_until_pause_state_is_loaded(self):
+        self.manager.settings = {"sshWindowRevision": "test"}
+        self.manager.listener_health = lambda: dict(listenerState="starting", listenerReason="none")
+        with patch("management_actions.ssh_window_allowed", return_value=True):
+            self.assertEqual(health._decode(health._frame(self.manager))["windowGrant"], "unknown")
+
     def test_off_listener_is_distinct_from_missing_gui_and_drops_raw_faults(self):
         self.manager.fault = "sensitive-account-path"
         frame = health._frame(self.manager)

@@ -96,6 +96,12 @@ def check(ssh, archive=None, native=False, no_listener=False):
                 assert health["gui"] == "reporting" and health["listenerState"] == "off", health
                 assert health["windowGrant"] == "not-configured", health
                 assert health["lastCapture"] == "none" and health["worker"] == "idle", health
+                try:
+                    remote_cli._window_api(args,profile,"resume")
+                except ConnectionError as exc:
+                    assert "No response" in str(exc), str(exc)
+                else:
+                    raise AssertionError("Resume must not create an enrollment")
                 assert not store.file.exists() and not store.database.exists()
                 assert not args.wbsm_screenshot.exists()
                 print("SSH + local API reported listener off and grant not configured. No enrollment or capture.")
@@ -105,6 +111,21 @@ def check(ssh, archive=None, native=False, no_listener=False):
             assert readiness == dict(mainWindow="ready", applicationShare="off",
                                      captureReady=True, apiVerified=False), readiness
             print("SSH window ready, no application share. Preflight issued no capture.")
+            pause = remote_cli._window_api(args,profile,"pause")
+            assert pause["state"] == "paused" and pause["changed"], pause
+            assert remote_cli._cua_status(args,profile)["mainWindow"] == "paused"
+            try:
+                remote_cli._wbsm_screenshot(args,profile)
+            except ConnectionError as exc:
+                assert "paused" in str(exc),str(exc)
+                assert not args.wbsm_screenshot.exists()
+            else:
+                raise AssertionError("Paused scope was accepted")
+            assert remote_cli._desktop_health(args,profile)["windowGrant"] == "paused"
+            resume = remote_cli._window_api(args,profile,"resume")
+            assert resume["state"] == "enabled" and resume["changed"],resume
+            assert remote_cli._cua_status(args,profile)["captureReady"]
+            print("Paused over SSH + API, verified denial, resumed original grant.")
             receipt = remote_cli._wbsm_screenshot(args,profile)
             png = args.wbsm_screenshot.read_bytes()
             rt._check_png_frame({"content":[{"type":"image","data":base64.b64encode(png).decode()}]},2560,4096)
@@ -117,6 +138,12 @@ def check(ssh, archive=None, native=False, no_listener=False):
             assert outcome["lastCapture"] == ("native" if native else "cua"), outcome
             print("Live GUI heartbeat confirmed backend:", outcome["lastCapture"])
             store.save(dict(policy,sshWindowRevision=None))
+            try:
+                remote_cli._window_api(args,profile,"resume")
+            except ConnectionError as exc:
+                assert "not authorized SSH snapshots" in str(exc),str(exc)
+            else:
+                raise AssertionError("Revoked SSH grant was remotely re-enabled")
             args.wbsm_screenshot=work/"after-revocation.png"
             try:
                 remote_cli._wbsm_screenshot(args,profile)

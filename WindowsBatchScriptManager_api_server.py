@@ -105,7 +105,7 @@ from pathlib import Path
 try:
     from version import __version__
 except ImportError:
-    __version__ = "1.3.96"
+    __version__ = "1.3.97"
 
 ROOT = Path(__file__).resolve().parent
 # 主程序：有 main.py 时用当前 Python 跑 CLI，避免拉起需 UAC 的 GUI exe（WinError 740）
@@ -758,6 +758,7 @@ _capture_slot = threading.BoundedSemaphore(1)
 _window_slot = threading.BoundedSemaphore(1)
 _WINDOW_ACTION = "desktop.wbsm.screenshot"
 _WINDOW_ROUTE = "/remote-access/desktop/wbsm/screenshot"
+_WINDOW_CONTROLS = ("desktop.wbsm.pause", "desktop.wbsm.resume")
 _DESKTOP_HEALTH = "/remote-access/desktop/readiness"
 _health_slot = threading.BoundedSemaphore(1)
 _capture_transport = ContextVar("wbsm_capture_transport", default=False)
@@ -881,7 +882,9 @@ def management_request(body, *, window=False, window_ticket=None):
             not isinstance(body.get("action"), str) or not isinstance(body.get("args", {}), dict)):
         raise HTTPException(status_code=400, detail="Expected action, optional args object and optional operation id.")
     action = body["action"]
-    if (window and (action != _WINDOW_ACTION or body.get("args", {}) != {})) or (
+    if action in _WINDOW_CONTROLS and not window_ticket:
+        raise HTTPException(status_code=403, detail="Use a fresh SSH account proof for this operation.")
+    if (window and (action not in (_WINDOW_ACTION, *_WINDOW_CONTROLS) or body.get("args", {}) != {})) or (
             not window and action.startswith("desktop.wbsm.")):
         raise HTTPException(status_code=400, detail="Use the dedicated WBSM window endpoint without arguments.")
     if "id" in body and (not isinstance(body["id"], str) or not re.fullmatch("[0-9a-f]{32}",body["id"])):
@@ -2096,12 +2099,7 @@ def create_app(*, allow_default_key=False):
             raise HTTPException(status_code=400, detail="Desktop diagnostics accept no parameters.")
         return JSONResponse(_desktop_health(), headers={"Cache-Control": "no-store"})
 
-    @app.post(_WINDOW_ROUTE, response_class=Response,
-              summary="Read this instance's main window with enrolled SSH and local API, or an existing management grant",
-              responses={200: {"content": {"image/png": {}}},
-                         403: {"description": "Missing SSH proof, management credentials or local authorization"},
-                         409: {"description": "Window, desktop or Cua unavailable"}})
-    def wbsm_screenshot(request: Request, body: object = Body(None), x_api_key: str = Header(None, alias="X-API-Key")):
+    def window_proof(request, body, x_api_key):
         require_api_key(x_api_key)
         if request.query_params or (body is not None and body != {}):
             raise HTTPException(status_code=400, detail="This window endpoint takes no parameters.")
@@ -2110,7 +2108,39 @@ def create_app(*, allow_default_key=False):
                        or any(k in request.headers for k in ("forwarded", "x-forwarded-for", "x-real-ip",
                                                              "x-wbsm-management-key"))):
             raise HTTPException(status_code=403, detail="SSH window proof requires direct loopback.")
-        return _wbsm_window_response(proofs[0] if proofs else None)
+        return proofs[0] if proofs else None
+
+    @app.post(_WINDOW_ROUTE, response_class=Response,
+              summary="Read this instance's main window with enrolled SSH and local API, or an existing management grant",
+              responses={200: {"content": {"image/png": {}}},
+                         403: {"description": "Missing SSH proof, management credentials or local authorization"},
+                         409: {"description": "Window, desktop or Cua unavailable"}})
+    def wbsm_screenshot(request: Request, body: object = Body(None), x_api_key: str = Header(None, alias="X-API-Key")):
+        return _wbsm_window_response(window_proof(request, body, x_api_key))
+
+    def window_switch(request, body, x_api_key, action):
+        proof = window_proof(request, body, x_api_key)
+        if not proof:
+            raise HTTPException(status_code=403, detail="An enrolled SSH account and a saved window grant are required.")
+        ident = os.urandom(16).hex()
+        result = management_request({"action": action, "id": ident}, window=True, window_ticket=proof)
+        if result.get("error"):
+            code = result.get("status")
+            raise HTTPException(status_code=code if code in (400, 403, 409, 503) else 503,
+                                detail="Cannot change SSH snapshot state. Check grant, instance and operation status.")
+        if (result.get("operationId") != ident or type(result.get("changed")) is not bool
+                or result.get("state") != ("paused" if action == "desktop.wbsm.pause" else "enabled")):
+            raise HTTPException(status_code=503, detail="Invalid window control receipt.")
+        return JSONResponse(dict(operationId=ident, state=result["state"], changed=result["changed"]),
+                            headers={"Cache-Control": "no-store"})
+
+    @app.post("/remote-access/desktop/wbsm/pause", summary="Pause an existing SSH main-window grant")
+    def pause_wbsm(request: Request, body: object = Body(None), x_api_key: str = Header(None, alias="X-API-Key")):
+        return window_switch(request, body, x_api_key, "desktop.wbsm.pause")
+
+    @app.post("/remote-access/desktop/wbsm/resume", summary="Resume an existing SSH main-window grant")
+    def resume_wbsm(request: Request, body: object = Body(None), x_api_key: str = Header(None, alias="X-API-Key")):
+        return window_switch(request, body, x_api_key, "desktop.wbsm.resume")
 
     @app.get("/remote-access/status")
     def access_status(x_api_key: str = Header(None, alias="X-API-Key")):

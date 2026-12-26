@@ -215,18 +215,30 @@ Send a unique `id` of 32 lowercase hexadecimal characters for each new operation
 
 **Not shared · No eligible window** means WBSM created no connection and opened no test window. Check for a tray-only, hidden or elevated app. With management access, `desktop.info` reports counts in `applicationCounts`. Executable names in the preview stay on the target and the handoff omits window titles.
 
-**Capture WBSM's main window.** In **Remote Access → Remote management → Scope**, select **Allow SSH account + local API to view this WBSM window** and save. This read-only grant covers all logins to that SSH account for this instance's main window. Other apps and input require separate permission. Uncheck and save to revoke. Updates restore only existing grants.
+**Capture WBSM's main window.** On the target, open **Remote Access → Remote management → Scope**, select **Allow SSH account + local API to view this WBSM window**, then click **Enable management** or **Save scope**. Save once to allow all logins to that SSH account to view only this instance's main window. Uncheck and save to revoke. After revocation or a public key change, the owner must grant access again on the target. Neither an update nor a remote resume can grant access.
 
 **Diagnose and capture from the controller.** Enroll the SSH alias (`office` below) from the current instance's handoff. Set `WBSM_API_KEY` or `WBSM_API_KEY_OFFICE` on the controller and start the authenticated API on the target. A confirmed default primary key works over SSH through loopback without a separate management key.
 
 1. `python remote_cli.py office --desktop-health` uses SSH to call `GET /remote-access/desktop/readiness` on the target's loopback interface. It works even when the management listener is down, grants no access and takes no image. A handoff with only `desktopHealth.instance` supports diagnostics.
-2. `python remote_cli.py office --cua-status` checks window conditions through the authorized SSH account without testing the API. For capture, enroll the alias with `remoteManagement.instance`, install Cua, unlock the desktop, restore the main window and close WBSM dialogs.
+2. `python remote_cli.py office --cua-status` checks window conditions through the authorized SSH account without testing the API. For capture, enroll the alias with `remoteManagement.instance`, install Cua, keep the desktop unlocked and the main window visible, and close WBSM dialogs.
 3. Once `mainWindow: ready` appears, run `python remote_cli.py office --wbsm-screenshot main.png` with a new filename. For a custom API port add `--api-port PORT` in steps 1 and 3. Verify the returned PNG before reporting success.
+
+**Pause or resume SSH screenshots (v1.3.97).** Update the controller with both `remote_cli.py` and `management_client.py` from the matching `wbsm-operations` release ZIP. The pause persists across WBSM restarts. Both commands affect only the existing SSH main-window grant. Other app sharing, keyboard and mouse access, and management-key permissions stay unchanged. For a custom API port add `--api-port PORT`.
+
+| Controller command | Target loopback endpoint |
+|---|---|
+| `python remote_cli.py office --pause-wbsm-screenshot` | `POST /remote-access/desktop/wbsm/pause` |
+| `python remote_cli.py office --resume-wbsm-screenshot` | `POST /remote-access/desktop/wbsm/resume` |
+
+Both endpoints require a direct loopback connection on the target. The client automatically supplies the primary API key and a single-use proof from the authorized SSH account. Each proof is valid only for the requested operation. A management key cannot replace it.
+
+**Read the diagnostics.** Check the listener and grant with `--desktop-health`, then check the window with `--cua-status`.
 
 | State | Next step |
 |---|---|
 | `gui: not-reporting` | Verify that WBSM and the API run from the same installation under the same Windows user and login session. |
-| `listenerState: off` or `windowGrant: not-configured` | Check that remote management is enabled and the grant was saved for this instance. |
+| `listenerState: off` or `windowGrant: not-configured` | Remote management is off or unconfigured. Check the settings and save the grant on the target. |
+| `windowGrant: paused` or `mainWindow: paused` | SSH screenshots are paused. Resume only when requested, then check the window again. |
 | `listenerState: retrying` or `failed` | Wait during recovery without replaying requests. On failure, check `listenerReason` and the target's Remote management panel. |
 | `windowGrant: not-granted` or `keys-changed` | Have the owner verify the SSH account and keys before granting access and saving. |
 | `windowGrant: saved` | The grant is saved. Continue with the window check. |

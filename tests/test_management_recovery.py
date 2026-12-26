@@ -10,6 +10,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 import cua_session
+import desktop_health
 import management_service as service
 import management_ui as ui
 
@@ -70,6 +71,52 @@ class ListenerRecoveryTests(unittest.TestCase):
         self.mgr.supervise()
         self.clock += delay
         self.mgr.supervise()
+
+    def check_window(self, state, granted):
+        account = self.policy["account"]
+        self.assertEqual(self.mgr.ssh_window_state(account), state)
+        report = desktop_health._decode(desktop_health._frame(self.mgr))
+        self.assertEqual(report["windowGrant"], state)
+        management = self.mgr.handoff(account)
+        self.assertEqual(management["sshWindowState"], state)
+        self.assertIs(management["sshWindowGranted"], granted)
+        with patch.object(ui.ra, "_browser_handoff", return_value={"status": "not-ready"}), \
+                patch.object(cua_session, "session_inventory", return_value={"remote": "requires-local-share"}), \
+                patch.object(ui.ra.desktop_mcp, "is_ready", return_value=False):
+            info = ui.ra._connection_handoff(dict(self.info, host="QA"), service_status="Running",
+                                             management=management)
+        for command in ("--cua-status", "--pause-wbsm-screenshot", "--resume-wbsm-screenshot",
+                        "--wbsm-screenshot main.png"):
+            self.assertEqual(command in info["aiInstructions"], granted, command)
+        self.assertEqual("当前已暂停" in info["aiInstructions"], state == "paused")
+        self.assertEqual("公钥已变更" in info["aiInstructions"], state == "keys-changed")
+
+    def test_pausing_preserves_the_saved_grant_for_the_enrolled_account_only(self):
+        manager = self.start()
+        self.assertTrue(manager.service.ready.wait(3))
+        self.check_window("saved", True)
+        manager.service.window_paused = True
+        self.check_window("paused", True)
+        self.assertEqual(manager.ssh_window_state("other"), "not-granted")
+        self.assertIsNone(manager.handoff("other"))
+        manager.service.window_paused = False
+        self.check_window("saved", True)
+        self.assertEqual(self.store.read(), self.saved)
+
+    def test_key_changes_and_revocation_take_precedence_over_pause(self):
+        manager = self.start()
+        self.assertTrue(manager.service.ready.wait(3))
+        manager.service.window_paused = True
+        with patch.object(cua_session, "grant_revision", return_value="revision-b"):
+            self.check_window("keys-changed", False)
+        manager.configure(dict(self.policy, sshWindowRevision=None, wbsmWindow=True))
+        self.assertTrue(manager.service.ready.wait(3))
+        manager.service.window_paused = True
+        self.check_window("not-granted", False)
+        self.assertTrue(manager.handoff("fixture")["wbsmWindowGranted"])
+        manager.disable()
+        self.assertIsNone(manager.handoff("fixture"))
+        self.assertEqual(desktop_health._decode(desktop_health._frame(manager))["windowGrant"], "not-configured")
 
     def test_recovery_check_is_off_ui_thread_and_never_duplicates_the_worker(self):
         self.create_pipe.side_effect = [PermissionError("private path"), 456]

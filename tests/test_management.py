@@ -30,6 +30,9 @@ class ProtocolTests(unittest.TestCase):
         self.ops.status.return_value = {"account": "fixture"}
         self.ops.run.return_value = {"done": True}
         self.database = self.root / "history.sqlite3"
+        self.prepare_server()
+
+    def prepare_server(self):
         self.server = service.Service(self.policy, self.database, self.ops)
         self.server._prepare()
         self.addCleanup(self.server.close)
@@ -48,12 +51,111 @@ class ProtocolTests(unittest.TestCase):
             time.sleep(.01)
         self.assertIsNone(self.server.active)
 
-    def ssh_ticket(self):
+    def ssh_ticket(self, request=wire.WINDOW_ISSUE):
         with patch.object(service, "_account_peer", return_value=True) as peer:
-            ticket = self.server.handle(wire.WINDOW_ISSUE, pipe=17).decode("ascii")
+            ticket = self.server.handle(request, pipe=17).decode("ascii")
             peer.assert_called_once_with(17, self.policy["sid"])
         self.assertEqual(wire.WINDOW_TICKET.fullmatch(ticket)[1], wire.instance_id(self.root))
         return ticket
+
+    def test_ssh_window_switch_tickets_are_single_use_and_action_bound(self):
+        with patch.object(wire, "_window_exchange", side_effect=lambda _, record, t: self.server.handle(record)), \
+                patch.object(service, "_window_peer", return_value=True) as worker:
+            for request, action in wire.WINDOW_SWITCHES.items():
+                with self.subTest(action=action):
+                    ticket = self.ssh_ticket(request)
+                    worker.return_value = False
+                    self.assertRaises(PermissionError, wire.call, ticket, action)
+                    worker.return_value = True
+                    for other in (wire.WINDOW_CAPTURE, wire.WINDOW_PART, *wire.WINDOW_CONTROLS):
+                        if other != action:
+                            self.assertRaises(PermissionError, wire.call, ticket, other)
+                    self.assertRaises(PermissionError, wire.call, ticket, action, {"pid": 1})
+                    self.assertRaises(PermissionError, wire.call, ticket, action, command=["ssh"])
+                    ident = secrets.token_hex(16)
+                    request_body = dict(key=ticket, action=action, id=ident)
+                    for extra in ({"args": {"pid": 1}}, {"target": "other"}):
+                        stdout = io.StringIO()
+                        wire.local_worker(self.root, io.StringIO(json.dumps({**request_body, **extra})), stdout)
+                        self.assertEqual(json.loads(stdout.getvalue())["status"], 400)
+                    stdout = io.StringIO()
+                    wire.local_worker(self.root, io.StringIO(json.dumps(request_body)), stdout)
+                    self.assertEqual(json.loads(stdout.getvalue())["operationId"], ident)
+                    self.assertRaises(PermissionError, wire.call, ticket, action)
+        self.ops.run.assert_not_called()
+
+    def test_listener_close_during_resume_does_not_clear_saved_pause(self):
+        with patch.object(wire, "_window_exchange", side_effect=lambda _, record, t: self.server.handle(record)), \
+                patch.object(service, "_window_peer", return_value=True):
+            proof = self.ssh_ticket(b"wbsm-ssh-window-pause-v1")
+            self.assertTrue(wire.call(proof, "desktop.wbsm.pause")["changed"])
+            proof = self.ssh_ticket(b"wbsm-ssh-window-resume-v1")
+            self.ops.validate.side_effect = lambda *_: self.server.close()
+            self.assertEqual(wire.call(proof, "desktop.wbsm.resume")["status"], 403)
+        replacement = service.Service(self.policy, self.database, self.ops)
+        self.addCleanup(replacement.close)
+        replacement._prepare()
+        self.assertTrue(replacement.window_paused)
+
+    def test_ssh_window_switches_reject_management_key_on_client_and_server(self):
+        with patch.object(wire, "_window_exchange") as exchange, patch.object(wire, "_bridge_exchange") as bridge, \
+                patch.object(service, "_window_peer", return_value=True):
+            for action in wire.WINDOW_CONTROLS:
+                self.assertRaises(PermissionError, wire.call, self.key, action)
+                self.assertRaises(PermissionError, self.run_request, action)
+            exchange.assert_not_called()
+            bridge.assert_not_called()
+        self.assertEqual(self.run_request("history")["operations"], [])
+
+    def test_ssh_window_switches_require_current_grant_at_issue_and_use(self):
+        with patch.object(service, "_account_peer", return_value=False) as peer:
+            for request in wire.WINDOW_SWITCHES:
+                self.assertEqual(self.server.handle(request, pipe=17), b"denied")
+            peer.return_value = True
+            self.ops.validate.side_effect = PermissionError("not granted")
+            for request in wire.WINDOW_SWITCHES:
+                self.assertEqual(self.server.handle(request, pipe=17), b"scope-denied")
+            self.ops.validate.assert_called_with(wire.SSH_WINDOW_CAPTURE, {})
+            self.assertIsNone(self.server._ticket)
+            self.ops.validate.side_effect = None
+
+        with patch.object(wire, "_window_exchange", side_effect=lambda _, record, t: self.server.handle(record)), \
+                patch.object(service, "_window_peer", return_value=True):
+            pause = self.ssh_ticket(b"wbsm-ssh-window-pause-v1")
+            self.assertTrue(wire.call(pause, "desktop.wbsm.pause")["changed"])
+            for method in (self.ops.check_identity, self.ops.validate):
+                ticket = self.ssh_ticket(b"wbsm-ssh-window-resume-v1")
+                method.side_effect = PermissionError("revoked")
+                self.assertEqual(wire.call(ticket, "desktop.wbsm.resume")["status"], 403)
+                method.side_effect = None
+                self.assertRaises(PermissionError, wire.call, ticket, "desktop.wbsm.resume")
+                self.assertTrue(self.server.window_paused)
+        self.ops.run.assert_not_called()
+
+    def test_ssh_window_pause_and_resume_are_persistent_and_idempotent(self):
+        self.ops.window_readiness.return_value = ("ready", "connected")
+        with patch.object(wire, "_window_exchange", side_effect=lambda _, record, t: self.server.handle(record)), \
+                patch.object(service, "_window_peer", return_value=True), \
+                patch.object(service, "_account_peer", return_value=True):
+            for request, action, state, readiness in (
+                    (b"wbsm-ssh-window-pause-v1", "desktop.wbsm.pause", "paused", b"paused connected"),
+                    (b"wbsm-ssh-window-resume-v1", "desktop.wbsm.resume", "enabled", b"ready connected")):
+                with self.subTest(action=action):
+                    for changed in (True, False):
+                        result = wire.call(self.ssh_ticket(request), action)
+                        self.assertEqual(result["state"], state)
+                        self.assertIs(result["changed"], changed)
+                    self.server.close()
+                    self.prepare_server()
+                    self.assertEqual(self.server.handle(wire.WINDOW_CHECK, pipe=17), readiness)
+                    if state == "paused":
+                        self.assertEqual(self.server.handle(wire.WINDOW_ISSUE, pipe=17), b"paused")
+                    else:
+                        self.ssh_ticket()
+        self.ops.run.assert_not_called()
+        receipts = self.run_request("history")["operations"]
+        self.assertEqual([(r["action"], r["state"]) for r in receipts],
+                         [("desktop.wbsm.resume", "succeeded")] * 2 + [("desktop.wbsm.pause", "succeeded")] * 2)
 
     def test_cua_readiness_requires_same_grant_and_never_issues_or_replaces_a_ticket(self):
         self.assertEqual(self.server.handle(wire.WINDOW_CHECK), b"denied")
@@ -110,6 +212,7 @@ class ProtocolTests(unittest.TestCase):
         with patch.object(service, "_window_peer", return_value=True):
             self.assertRaises(PermissionError, self.run_request, wire.SSH_WINDOW_CAPTURE)
             for action, args in (("status", {}), ("api.start", {}), (wire.SSH_WINDOW_CAPTURE, {}),
+                                 ("desktop.wbsm.pause", {}), ("desktop.wbsm.resume", {}),
                                  (wire.WINDOW_CAPTURE, {"target": 1}), (wire.WINDOW_PART, {"id": "a"*32})):
                 data = dict(action=action, args=args, id="b"*32, nonce=secrets.token_hex(16), time=int(time.time()))
                 record = wire.sign(ticket, b"request:", data)

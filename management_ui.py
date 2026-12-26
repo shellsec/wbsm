@@ -134,12 +134,22 @@ class Management:
         return bool(account and self.active() and self.settings and self.settings.get("account") == account
                     and ssh_window_allowed(self.settings))
 
+    def ssh_window_state(self, account):
+        if self.ssh_window_granted(account):
+            return "paused" if self.service.window_paused else "saved"
+        if (self.active() and self.settings and self.settings.get("account") == account
+                and isinstance(self.settings.get("sshWindowRevision"), str)):
+            return "keys-changed"
+        return "not-granted"
+
     def handoff(self, account):
         if not self.active() or self.settings["account"] != account:
             return None
+        window = self.ssh_window_state(account)
         return {"instance": self.store.instance, "transport": "SSH", "keyEnvironment": "WBSM_MANAGEMENT_KEY",
                 "wbsmWindowGranted": self.settings.get("wbsmWindow") is True,
-                "sshWindowGranted": self.ssh_window_granted(account),
+                "sshWindowGranted": window in ("saved", "paused"),
+                "sshWindowState": window,
                 "enrollCommand": "python remote_cli.py <alias> --enroll -",
                 "statusCommand": "python remote_cli.py <alias> --manage status",
                 "operationsCommand": "python remote_cli.py <alias> --manage history",
@@ -246,8 +256,8 @@ def show(manager, parent, account, tr, changed):
     ttk.Checkbutton(basic, text=tr("允许管理密钥通过 API 截取本实例主窗口（仅查看）",
                                    "Allow management key + API to view this WBSM window"),
                     variable=main_view).pack(anchor="w")
-    label(basic, "两种方式任选，均需 API 主密钥。SSH 方式适用于该账号的所有登录，公钥变更后需重新授权。截图含任务、地址和日志。取消勾选并保存可撤销。",
-          "Choose either method. Both need the primary API key. SSH covers all logins to this account until its keys change. Images may show tasks, addresses and logs. Uncheck and save to revoke.")
+    label(basic, "两种方式均需 API 主密钥。SSH 授权适用于该账号的所有登录，可远程暂停和恢复，重启保留暂停。公钥变更需重新授权。截图含任务、地址和日志。取消勾选并保存可撤销。",
+          "Both need the primary API key. All logins to this SSH account can pause and resume snapshots. A pause survives restarts. Key changes require fresh consent. Images may show tasks, addresses and logs. Uncheck and save to revoke.")
     label(tunnel, "允许中转的目标，每行一个主机名或 IPv4 和端口，如 linux.example.com:22。留空禁止远程调整转发。保存管理范围不会立即修改 SSH。",
           "Enter one allowed host:port per line, e.g. linux.example.com:22. Leave empty to disallow remote forwarding changes. Saving this scope does not modify SSH.")
     targets = tk.Text(tunnel, height=6, width=54, wrap="none")
@@ -346,14 +356,19 @@ def show(manager, parent, account, tr, changed):
 
     observed = None
 
+    def current_state():
+        return dict(manager.listener_health(), window=manager.ssh_window_state(account))
+
     def display():
         nonlocal observed
-        observed = manager.listener_health()
+        observed = current_state()
         state = (tr("正在恢复", "Retrying") if observed["listenerState"] == "retrying" else
                  tr("已开启", "On") if manager.active() else
                  tr("未就绪", "Not ready") if manager.settings else tr("未开启", "Off"))
-        window = (tr("SSH 主窗口已授权", "SSH window granted") if manager.ssh_window_granted(account)
-                  else tr("SSH 主窗口未授权", "No SSH window grant"))
+        window = {"saved": tr("SSH 主窗口已授权", "SSH window granted"),
+                  "paused": tr("SSH 主窗口已暂停", "SSH snapshots paused"),
+                  "keys-changed": tr("SSH 公钥需复核", "Recheck SSH keys")
+                  }.get(observed["window"], tr("SSH 主窗口未授权", "No SSH window grant"))
         title.set(f"{account}   ·   {state}   ·   {window}   ·   {manager.store.instance[:10]}")
         copy.state(["!disabled"] if manager.active() else ["disabled"])
         off.state(["!disabled"] if manager.settings or manager.fault else ["disabled"])
@@ -364,9 +379,17 @@ def show(manager, parent, account, tr, changed):
             note.set(problem)
 
     def observe():
-        health = manager.listener_health()
+        health = current_state()
         if observed != health:
-            if health["listenerState"] == "ready" and health["listenerRetries"]:
+            if observed and observed["window"] != health["window"] and health["window"] in ("paused", "saved"):
+                note.set(tr("主窗口截图已暂停，远程恢复后可用。", "SSH snapshots paused until resumed.")
+                         if health["window"] == "paused" else tr("SSH 主窗口截图已授权。", "SSH snapshots authorized."))
+            elif health["window"] == "keys-changed":
+                note.set(tr("公钥已变更或无法核实。请核对公钥后重新打开本窗口并授权。",
+                            "SSH keys changed or could not be verified. Review the keys and reopen this dialog to grant access."))
+            elif observed and observed["window"] != health["window"]:
+                note.set(tr("SSH 主窗口截图未授权或通道不可用。", "No active SSH window grant or listener unavailable."))
+            if observed and health["listenerState"] == "ready" and health["listenerRetries"] and observed["listenerState"] != "ready":
                 note.set(tr("远程管理通道已恢复。上次操作未自动重发，请先检查回执。",
                             "Management reconnected. Check the last receipt. No request was replayed."))
                 changed()
@@ -377,7 +400,9 @@ def show(manager, parent, account, tr, changed):
         if manager.service and not manager.service.ready.is_set():
             top.after(80, finish)
             return
-        if manager.ssh_window_granted(account):
+        if manager.ssh_window_state(account) == "paused":
+            note.set(tr("已保存授权。主窗口截图仍暂停，可远程恢复。", "Grant saved. SSH snapshots remain paused until resumed."))
+        elif manager.ssh_window_granted(account):
             note.set(tr("SSH 主窗口截图已授权。关闭 WBSM 的对话框并保持主窗口可见，截图无需管理密钥。",
                         "SSH window snapshots enabled. Close WBSM dialogs and leave the main window visible. No management key needed."))
         elif manager.active():

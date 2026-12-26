@@ -155,6 +155,7 @@ class Service:
         self._frame_deadline = 0
         self._expiry = None
         self._ticket = None
+        self.window_paused = False
         self.progress = ""
         self.last_event = ""
 
@@ -163,6 +164,10 @@ class Service:
             db.execute("CREATE TABLE IF NOT EXISTS receipts (id TEXT PRIMARY KEY, action TEXT, digest TEXT, "
                        "state TEXT, started INTEGER, finished INTEGER)")
             db.execute("CREATE TABLE IF NOT EXISTS requests (nonce TEXT PRIMARY KEY, expires INTEGER)")
+            # A pause can only restrict an existing local grant. It survives a
+            # listener restart and is independent of management-key access.
+            db.execute("CREATE TABLE IF NOT EXISTS ssh_window_pause (id INTEGER PRIMARY KEY CHECK(id=1))")
+            self.window_paused = bool(db.execute("SELECT 1 FROM ssh_window_pause").fetchone())
             db.execute("UPDATE receipts SET state='interrupted',finished=? WHERE state='running'",
                        (int(time.time()),))
 
@@ -338,7 +343,7 @@ class Service:
                     break
             return
 
-    def _issue_ticket(self, pipe, *, check_only=False):
+    def _issue_ticket(self, pipe, *, check_only=False, purpose=wire.WINDOW_CAPTURE):
         if self.stopped.is_set() or not _account_peer(pipe, self.sid):
             return b"denied"
         try:
@@ -351,17 +356,22 @@ class Service:
             state, shared = self.ops.window_readiness()
             if state not in wire.WINDOW_STATES or shared not in wire.SHARE_STATES:
                 return b"unavailable off"
+            if self.window_paused:
+                state = "paused"
             return (("busy" if busy else state) + " " + shared).encode("ascii")
+        if self.window_paused and purpose == wire.WINDOW_CAPTURE:
+            return b"paused"
         if busy:
             return b"busy"
         key = "wbsm-w1-" + wire.key_instance(self.key) + "-" + secrets.token_urlsafe(32)
-        self._ticket = (key, time.monotonic() + 30, None)
+        self._ticket = (key, time.monotonic() + 30, None, purpose)
         return key.encode("ascii")
 
     def handle(self, record, *, pipe=None):
-        if record in (wire.WINDOW_ISSUE, wire.WINDOW_CHECK):
+        if record in (wire.WINDOW_ISSUE, wire.WINDOW_CHECK, *wire.WINDOW_SWITCHES):
             with self.lock:
-                return self._issue_ticket(pipe, check_only=record == wire.WINDOW_CHECK)
+                return self._issue_ticket(pipe, check_only=record == wire.WINDOW_CHECK,
+                                          purpose=wire.WINDOW_SWITCHES.get(record, wire.WINDOW_CAPTURE))
         ssh = record.startswith(wire.WINDOW_PREFIX)
         if ssh:
             with self.lock:
@@ -380,15 +390,16 @@ class Service:
             if ssh:
                 if self._ticket is not ticket or time.monotonic() >= ticket[1]:
                     raise PermissionError("Expired window ticket.")
-                if (ticket[2] is None and body.get("action") == wire.WINDOW_CAPTURE
+                if (ticket[2] is None and body.get("action") == ticket[3]
                         and body.get("args") == {} and isinstance(body.get("id"), str)
                         and wire.IDENT.fullmatch(body["id"])):
-                    self._ticket = (key, time.monotonic() + 100, body["id"])
-                    body["action"] = wire.SSH_WINDOW_CAPTURE
+                    if ticket[3] == wire.WINDOW_CAPTURE:
+                        self._ticket = (key, time.monotonic() + 100, body["id"], ticket[3])
+                        body["action"] = wire.SSH_WINDOW_CAPTURE
                 elif not (ticket[2] and body.get("action") == wire.WINDOW_PART
                           and isinstance(body.get("args"), dict) and body["args"].get("id") == ticket[2]):
                     raise PermissionError("Window ticket cannot be reused.")
-            elif body.get("action") == wire.SSH_WINDOW_CAPTURE:
+            elif body.get("action") in (wire.SSH_WINDOW_CAPTURE, *wire.WINDOW_CONTROLS):
                 raise PermissionError("Use the enrolled SSH account.")
             try:
                 result = self._dispatch(body, pipe, ssh=ssh)
@@ -398,8 +409,8 @@ class Service:
                 result = error(403, str(exc))
             except (OSError, sqlite3.Error):
                 result = error(503, "Cannot verify WBSM state or write the audit trail.")
-            if ssh and (result.get("error") or result.get("last") is True):
-                if self._frame and self._frame[0] == self._ticket[2]:
+            if ssh and (body["action"] in wire.WINDOW_CONTROLS or result.get("error") or result.get("last") is True):
+                if self._frame and self._frame[0] == ticket[2]:
                     self._clear_frame()
                 self._ticket = None
         reply = wire.sign(key, b"response:", dict(result, nonce=nonce))
@@ -428,8 +439,12 @@ class Service:
             if action == wire.WINDOW_PART:
                 return self._window_part(db, args, ssh)
             if action == "status" and not args:
-                return dict(self.ops.status(), instance=wire.key_instance(self.key),
-                            activeOperation=self.active, progress=self.progress)
+                status = dict(self.ops.status(), instance=wire.key_instance(self.key),
+                              activeOperation=self.active, progress=self.progress)
+                if isinstance(status.get("desktop"), dict):
+                    status["desktop"]["sshWindowPaused"] = self.window_paused and bool(
+                        status["desktop"].get("sshWindowGranted"))
+                return status
             if action == "history" and not args:
                 rows = db.execute("SELECT id,action,state,started,finished FROM receipts ORDER BY rowid DESC LIMIT 50")
                 return {"operations": [self._receipt(row) for row in rows]}
@@ -439,21 +454,46 @@ class Service:
             digest = _digest(action, args)
             prior = self._find(db, ident)
             if prior:
+                if action in wire.WINDOW_CONTROLS:
+                    return error(409, "Operation already received. Check SSH window state.")
                 if prior[5] != digest:
                     return error(409, "Operation ID already used with different arguments.")
                 return self._receipt(prior, True)
-            if action in wire.WINDOW_ACTIONS and self._frame:
+            if action in (*wire.WINDOW_ACTIONS, *wire.WINDOW_CONTROLS) and self._frame:
                 return error(409, "A WBSM window image is still in transit.")
+            switch = action in wire.WINDOW_CONTROLS
+            if switch and (not ssh or args):
+                return error(403, "SSH window proof required.")
+            if action == wire.SSH_WINDOW_CAPTURE and self.window_paused:
+                return error(409, "SSH snapshots paused.")
             interrupt = (self.active and action == "desktop.stop" and
                          self._find(db, self.active)[1] in ("desktop.install","desktop.start",*wire.WINDOW_ACTIONS))
             if self.active and not interrupt:
                 return dict(error(409, "Wait for the current operation."), activeOperation=self.active)
             try:
-                self.ops.validate(action, args)
+                self.ops.validate(wire.SSH_WINDOW_CAPTURE if switch else action, args)
             except (ValueError, PermissionError) as exc:
                 db.execute("INSERT INTO receipts VALUES(?,?,?,?,?,?)",
                            (ident, action, digest, "denied", now, now))
                 return dict(error(403 if isinstance(exc, PermissionError) else 400, str(exc)), operationId=ident)
+            db.execute("DELETE FROM receipts WHERE finished<?", (now - 90 * 86400,))
+            if switch:
+                paused = action == "desktop.wbsm.pause"
+                db.execute("INSERT OR IGNORE INTO ssh_window_pause VALUES(1)" if paused
+                           else "DELETE FROM ssh_window_pause")
+                db.execute("INSERT INTO receipts VALUES(?,?,?,?,?,?)",
+                           (ident, action, digest, "succeeded", now, now))
+                # Waiting for SQLite or the identity check may outlive the
+                # listener. Raising rolls back both the receipt and change.
+                self.ops.check_identity()
+                if (self.stopped.is_set() or not self._ticket or
+                        time.monotonic() >= self._ticket[1] or self._ticket[3] != action):
+                    raise PermissionError("SSH window authorization expired.")
+                db.commit()
+                changed = self.window_paused != paused
+                self.window_paused = paused
+                self.last_event = action
+                return dict(operationId=ident, state="paused" if paused else "enabled", changed=changed)
             if interrupt:
                 # Revocation must not sit behind a download or a long preflight.
                 # Do not replace the in-flight operation or enqueue a second worker.
@@ -463,7 +503,6 @@ class Service:
                 if session and session.account.casefold() == self.ops.account.casefold():
                     session.close()
                 return self._receipt(self._find(db, ident))
-            db.execute("DELETE FROM receipts WHERE finished<?", (now - 90 * 86400,))
             db.execute("INSERT INTO receipts VALUES(?,?,?,?,?,NULL)", (ident, action, digest, "running", now))
         self.active = ident
         self.last_event = action

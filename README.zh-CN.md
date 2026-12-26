@@ -215,7 +215,7 @@ python .\remote_cli.py office --manage status
 
 如果提示「未共享 · 无可用窗口」，本次没有创建连接，也不会打开测试窗口。仅有托盘图标、窗口被隐藏或已经提权时，先检查应用状态和运行账号。通过远程管理的 `desktop.info` 可查看 `applicationCounts` 中的数量。程序名只显示在目标机，窗口标题不会写入接入信息。
 
-**截 WBSM 自己的主窗口**。在「远程运维 → 远程管理 → 管理范围」勾选「允许 SSH 账号通过 API 截取本实例主窗口（仅查看）」并保存。此权限对该账号的所有 SSH 登录生效，只能查看本实例主窗口。其他应用共享和键鼠操作另行授权。取消勾选并保存即可撤销。升级只恢复已有授权。
+**截 WBSM 自己的主窗口**。首次在目标机「远程运维 → 远程管理 → 管理范围」勾选「允许 SSH 账号通过 API 截取本实例主窗口（仅查看）」，点「启用远程管理」或「保存范围」。只需授权一次，该账号的所有 SSH 登录均可查看本实例主窗口。取消勾选并保存即撤销。撤销或公钥变更后，须在目标机重新授权，升级或远程恢复命令都不会重新授权。
 
 **开发机诊断与取图**。用当前实例的接入信息登记 SSH 别名（示例为 `office`），在开发机设置 `WBSM_API_KEY` 或 `WBSM_API_KEY_OFFICE`。目标机需启动已鉴权的 API。已确认的默认主密钥可用于 SSH 回环调用，无需独立管理密钥。
 
@@ -223,10 +223,22 @@ python .\remote_cli.py office --manage status
 2. `python remote_cli.py office --cua-status` 用已授权的 SSH 账号检查窗口条件，不验证 API。取图前请确认别名已登记 `remoteManagement.instance`，Cua 已安装，桌面解锁，主窗口可见，WBSM 弹窗已关闭。
 3. `mainWindow: ready` 后运行 `python remote_cli.py office --wbsm-screenshot main.png`，使用新文件名。自定义 API 端口时，第 1、3 步加 `--api-port 端口号`。收到并核对 PNG 后再确认成功。
 
+**暂停或恢复 SSH 截图（v1.3.97）**。控制端请从同版 `wbsm-operations` 发布包一起更新 `remote_cli.py` 和 `management_client.py`。暂停状态在 WBSM 重启后仍保留。两项操作只影响已有的 SSH 主窗口截图授权，其他应用共享、键鼠操作和管理密钥权限均不变。自定义 API 端口时也要加 `--api-port 端口号`。
+
+| 开发机命令 | 目标机回环接口 |
+|---|---|
+| `python remote_cli.py office --pause-wbsm-screenshot` | `POST /remote-access/desktop/wbsm/pause` |
+| `python remote_cli.py office --resume-wbsm-screenshot` | `POST /remote-access/desktop/wbsm/resume` |
+
+两个接口只接受目标机上的回环直连请求。控制端自动提交 API 主密钥和已授权 SSH 账号为本次操作取得的一次性凭证。暂停、恢复和截图的凭证不能互用，管理密钥也不能代替凭证。
+
+**查看诊断结果**。先用 `--desktop-health` 检查管理通道和授权，再用 `--cua-status` 确认窗口状态。
+
 | 返回状态 | 下一步 |
 |---|---|
 | `gui: not-reporting` | 核对 WBSM 和 API 是否在同一安装目录、同一 Windows 用户及登录会话运行。 |
-| `listenerState: off` 或 `windowGrant: not-configured` | 检查目标实例是否已启用远程管理并保存授权。 |
+| `listenerState: off` 或 `windowGrant: not-configured` | 远程管理未启用或未配置。请在目标机核对并保存授权。 |
+| `windowGrant: paused` 或 `mainWindow: paused` | SSH 截图已暂停。仅在需要恢复时执行恢复命令，再检查窗口状态。 |
 | `listenerState: retrying` 或 `failed` | 恢复中请等待，勿重复提交。失败时查看 `listenerReason` 和目标机「远程管理」提示。 |
 | `windowGrant: not-granted` 或 `keys-changed` | 由管理员核对 SSH 账号和公钥，再明确授权并保存。 |
 | `windowGrant: saved` | 已保存授权，继续检查窗口状态。 |

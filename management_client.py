@@ -29,10 +29,15 @@ WINDOW_ACTIONS = (WINDOW_CAPTURE, SSH_WINDOW_CAPTURE)
 WINDOW_TICKET = re.compile(r"wbsm-w1-([a-f0-9]{20})-([A-Za-z0-9_-]{43})")
 WINDOW_ISSUE = b"wbsm-ssh-window-v1"
 WINDOW_CHECK = b"wbsm-ssh-window-check-v1"
+WINDOW_SWITCHES = {
+    b"wbsm-ssh-window-pause-v1": "desktop.wbsm.pause",
+    b"wbsm-ssh-window-resume-v1": "desktop.wbsm.resume",
+}
+WINDOW_CONTROLS = tuple(WINDOW_SWITCHES.values())
 # Only these fixed states can cross the SSH readiness channel. No image,
 # driver payload, pipe name, application name or credential is returned.
 WINDOW_STATES = frozenset({
-    "ready", "busy", "interactive-desktop-required", "wbsm-window-owner-changed",
+    "ready", "paused", "busy", "interactive-desktop-required", "wbsm-window-owner-changed",
     "wbsm-window-not-visible", "wbsm-dialog-open", "cua-not-installed", "unavailable",
 })
 SHARE_STATES = frozenset({"off", "armed", "starting", "waiting", "connected"})
@@ -187,8 +192,10 @@ def _window_exchange(instance, record, timeout):
 
 def call(key, action, args=None, *, operation_id=None, command=None, timeout=18):
     ticket = WINDOW_TICKET.fullmatch(key) if isinstance(key, str) else None
-    if ticket and action not in (WINDOW_CAPTURE, WINDOW_PART):
+    if ticket and action not in (WINDOW_CAPTURE, WINDOW_PART, *WINDOW_CONTROLS):
         raise PermissionError("A window ticket cannot manage WBSM.")
+    if action in WINDOW_CONTROLS and not ticket:
+        raise PermissionError("SSH window controls require an account proof.")
     instance = ticket[1] if ticket else key_instance(key)
     if not isinstance(action, str) or not ACTION.fullmatch(action):
         raise ValueError("Invalid management action.")
@@ -204,7 +211,7 @@ def call(key, action, args=None, *, operation_id=None, command=None, timeout=18)
                                       "action": action, "args": args})
     if len(record) > MAX_REQUEST:
         raise ValueError("Request too large. Send a smaller batch.")
-    if action in (WINDOW_CAPTURE, WINDOW_PART):
+    if action in (WINDOW_CAPTURE, WINDOW_PART, *WINDOW_CONTROLS):
         if command is not None:
             raise PermissionError("Use the authenticated WBSM window API.")
         reply = _window_exchange(instance, (WINDOW_PREFIX if ticket else b"") + record, timeout)
@@ -276,13 +283,14 @@ def local_worker(root, stdin, stdout):
         payload = json.loads(stdin.readline(32769))
         key = payload["key"]
         ticket = WINDOW_TICKET.fullmatch(key) if isinstance(key, str) else None
-        if ticket and payload.get("action") != WINDOW_CAPTURE:
+        if ticket and payload.get("action") not in (WINDOW_CAPTURE, *WINDOW_CONTROLS):
             raise PermissionError("Invalid window ticket scope.")
         if (ticket[1] if ticket else key_instance(key)) != instance_id(root):
             raise PermissionError("The management key belongs to another instance.")
-        if payload["action"] == WINDOW_CAPTURE:
+        if payload["action"] in (WINDOW_CAPTURE, *WINDOW_CONTROLS):
             if set(payload) - {"key", "id", "action", "args"} or payload.get("args", {}) != {}:
                 raise ValueError("The main window cannot be selected by the caller.")
+        if payload["action"] == WINDOW_CAPTURE:
             data = _window_image(key, payload.get("id"))
         else:
             data = call(key, payload["action"], payload.get("args"), operation_id=payload.get("id"),

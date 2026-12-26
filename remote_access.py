@@ -498,15 +498,20 @@ def _connection_handoff(connection, detected_public_ip=None, *, tailscale=None, 
             "使用控制端 WBSM_API_KEY 运行 python remote_cli.py <alias> --desktop-health。"
             "仅报告本实例的状态，desktopHealth 不授予管理、截图或输入权限。")
     if management and management.get("sshWindowGranted") is True:
+        if management.get("sshWindowState") == "paused":
+            access_help += "SSH 主窗口截图当前已暂停。未收到明确恢复指令时请保持暂停，不要改用其他途径截图。"
         access_help += (
             "本实例已授权 SSH 账号截取 WBSM 主窗口。先运行 python remote_cli.py <alias> --cua-status 核对 mainWindow，"
+            "仅在用户要求时通过 --pause-wbsm-screenshot 暂停或 --resume-wbsm-screenshot 恢复。暂停后不自动恢复，撤销后不可远程重授。"
             "若管理通道无响应，先检查监听原因，勿重复请求截图。"
             "applicationShare 只代表单独的应用共享。就绪后使用已登记的控制端别名和 WBSM_API_KEY 运行 "
             "python remote_cli.py <alias> --wbsm-screenshot main.png，SSH 方式无需管理密钥。"
             "只返回本实例主窗口，不能改截其他应用或用测试图替代。")
-    elif management and management.get("wbsmWindowGranted") is True:
+    elif management and management.get("sshWindowState") == "keys-changed":
+        access_help += "SSH 公钥已变更或无法核实。需要在本机重新确认主窗口截图授权。"
+    if management and management.get("wbsmWindowGranted") is True:
         access_help += (
-            "如需本实例 WBSM 主窗口截图，先核对 status 的 desktop.wbsm.screenshot，"
+            "管理密钥另有独立的主窗口授权，仅在用户指定该方式时使用。先核对 status 的 desktop.wbsm.screenshot，"
             "再用控制端别名和双密钥，向本机 API 提交不带参数的 POST /remote-access/desktop/wbsm/screenshot。"
             "只接受 wbsm-main-window PNG。此授权不包含其他应用、整个桌面或输入。")
     return {
@@ -1955,9 +1960,11 @@ def show_remote_access(parent, get_public_ip=lambda: None, *, get_task_api=None,
     def refresh_management():
         label = tr("远程管理", "Management")
         if manager.active():
-            label += (tr(" · 开 · 主窗口已授权", " · On · SSH window granted")
-                      if manager.ssh_window_granted(connection.get("account"))
-                      else tr(" · 开 · 主窗口未授权", " · On · No SSH window grant"))
+            label += {"saved": tr(" · 开 · SSH 截图已授权", " · On · SSH window granted"),
+                      "paused": tr(" · 开 · SSH 截图已暂停", " · On · SSH snapshots paused"),
+                      "keys-changed": tr(" · 开 · 公钥需复核", " · On · Recheck SSH keys")
+                      }.get(manager.ssh_window_state(connection.get("account")),
+                            tr(" · 开 · SSH 截图未授权", " · On · No SSH window grant"))
         elif manager.settings or manager.fault:
             label += tr(" · 待检查", " · Check")
         else:

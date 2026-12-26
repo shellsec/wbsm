@@ -15,7 +15,7 @@ FIELDS = {
     "listenerState": ("off", "starting", "ready", "retrying", "failed", "stopped"),
     "listenerReason": ("none", "enrollment-unavailable", "authorization-changed", "identity-unavailable",
                        "pipe-unavailable", "audit-unavailable", "listener-exited", "operation-finishing"),
-    "windowGrant": ("not-configured", "not-granted", "keys-changed", "saved", "unknown"),
+    "windowGrant": ("not-configured", "not-granted", "keys-changed", "saved", "paused", "unknown"),
     "worker": ("idle", "starting", "capturing", "ready", "stopping", "closed"),
     "lastCapture": ("none", "cua", "native", "failed"),
 }
@@ -36,6 +36,11 @@ def _frame(manager):
         if isinstance(settings.get("sshWindowRevision"), str):
             from management_actions import ssh_window_allowed
             report["windowGrant"] = "saved" if ssh_window_allowed(settings) else "keys-changed"
+            if report["windowGrant"] == "saved":
+                if report["listenerState"] != "ready":
+                    report["windowGrant"] = "unknown"  # persistent pause may not be loaded yet
+                elif getattr(service, "window_paused", False) is True:
+                    report["windowGrant"] = "paused"
     elif manager.fault:
         report["windowGrant"] = "unknown"
     report.update(worker="idle", lastCapture="none")
