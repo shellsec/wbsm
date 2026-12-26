@@ -77,11 +77,14 @@ def _table(parent, headings, height=8):
     return tree
 
 
-def _selection_buttons(bar, tree, tr):
-    ttk.Button(bar, text=tr("全选", "Select all"),
-               command=lambda: tree.selection_set(tree.get_children())).pack(side="left")
-    ttk.Button(bar, text=tr("取消全选", "Clear selection"),
-               command=lambda: tree.selection_remove(tree.selection())).pack(side="left", padx=4)
+def _selection_buttons(bar, tree, tr, selectable=None):
+    select = ttk.Button(bar, text=tr("全选", "Select all"),
+                        command=lambda: tree.selection_set(selectable() if selectable else tree.get_children()))
+    clear = ttk.Button(bar, text=tr("取消全选", "Clear selection"),
+                       command=lambda: tree.selection_remove(tree.selection()))
+    select.pack(side="left")
+    clear.pack(side="left", padx=4)
+    return select, clear
 
 
 class AppTab:
@@ -129,6 +132,9 @@ class AppTab:
             self.tree.insert("", "end", iid=row["id"], values=(row["name"],row["id"],state))
         self.hint.configure(text=tr(f"共 {len(self.rows)} 个应用。修改后请保存。本机暂停只能在这里恢复，API 暂停需通过 API 恢复。",
                                     f"{len(self.rows)} apps. Save to apply. Resume a pause where it was set (here or API)."))
+        if not self.rows and not self.known:
+            self.hint.configure(text=tr("这里显示已添加的应用。请点「添加应用」查看可选窗口，修改后请保存。",
+                                        "This list shows your grants. Choose Add apps to see available windows. Save to apply."))
 
     def edit(self, paused):
         ids = self.tree.selection()
@@ -172,31 +178,70 @@ class AppTab:
         child.protocol("WM_DELETE_WINDOW", close)
         panel = ttk.Frame(child, padding=12)
         panel.pack(fill="both", expand=True)
-        ttk.Label(panel, wraplength=580, justify="left", text=tr(
-            "仅选择不含敏感信息的普通应用。全选仅限本次列表，不包含以后新开的应用。只显示未授权、非管理员、可见且窗口唯一的应用。浏览器、终端和登录窗口等不支持。",
-            "Choose only non-sensitive windows. Select all covers this list only. New apps are never added automatically. Only visible, single-window, standard apps are eligible. Browsers, shells and login windows are excluded.")).pack(anchor="w")
-        tree = _table(panel, [(tr("应用", "App"),195),(tr("当前标题（仅本机）", "Current title (local only)"),380)],10)
-        summary = ttk.Label(panel, wraplength=575)
+        ttk.Label(panel, wraplength=650, justify="left", text=tr(
+            "仅选择不含敏感信息的普通应用。「全选」仅选中当前可添加项。灰色项不可选。WBSM 主窗口请在「管理范围」中授权。",
+            "Select only non-sensitive windows. Select all includes eligible rows only. Gray rows are unavailable. For WBSM itself, use Scope.")).pack(anchor="w")
+        tree = _table(panel, [(tr("应用", "App"),180), (tr("状态 / 处理建议", "Status / Next step"),245),
+                              (tr("当前标题（仅本机）", "Title (local only)"),240)],10)
+        tree.tag_configure("blocked", foreground="#666666")
+        summary = ttk.Label(panel, wraplength=650)
         summary.pack(anchor="w", pady=4)
         bar = ttk.Frame(panel)
         bar.pack(fill="x")
-        _selection_buttons(bar, tree, tr)
         items = {}
+        select, clear = _selection_buttons(bar, tree, tr, lambda: tuple(items))
+        reasons = {
+            "added": tr("已添加，请返回查看", "Already added"),
+            "minimized": tr("已最小化，请还原窗口", "Minimized · restore window"),
+            "hidden": tr("不可见，请切回该桌面", "Hidden · show on this desktop"),
+            "untitled": tr("窗口没有标题", "No window title"),
+            "protected": tr("受保护或不支持的应用", "Protected or unsupported"),
+            "multiple-windows": tr("多个窗口，请只保留一个", "Keep one window open"),
+            "restricted": tr("需同一用户的普通权限主窗口", "Requires a standard-user main window"),
+            "cannot-verify": tr("无法核实应用，请刷新", "Cannot verify app · refresh"),
+            "desktop-locked": tr("请解锁并连接当前桌面", "Unlock and connect this desktop"),
+            "inventory-unavailable": tr("无法读取应用列表，请重试", "Cannot read apps · retry"),
+        }
+
         def refresh():
             tree.delete(*tree.get_children())
             items.clear()
             skip = {r["path"].casefold() for r in self.rows}
-            for entry in apps.candidates():
-                path = entry[2].casefold()
-                if path not in skip:
-                    items[tree.insert("", "end", values=(Path(entry[2]).name, entry[4]))] = entry
+            blocked = set()
+            try:
+                entries = apps.candidates(blocked=blocked)
+            except (OSError, RuntimeError, ValueError):
+                entries = []
+                blocked.add(("", "inventory-unavailable"))
+            for entry in entries:
+                name = Path(entry[2]).name
+                if entry[2].casefold() in skip:
+                    blocked.add((name, "added"))
+                else:
+                    iid = tree.insert("", "end", values=(name, tr("可添加", "Available"), entry[4]))
+                    items[iid] = entry
+            for name, reason in sorted(blocked, key=lambda row: (row[1] == "protected", row[0].casefold())):
+                tree.insert("", "end", values=(name or "—",reasons[reason],"—"),tags=("blocked",))
+            if not items and not blocked:
+                tree.insert("", "end", values=("—", tr("当前桌面未检测到应用窗口", "No app windows detected"),"—"), tags=("blocked",))
+            select.configure(state="normal" if items else "disabled")
             update()
+
         def update(*_):
+            invalid = tuple(i for i in tree.selection() if i not in items)
+            if invalid:
+                tree.selection_remove(invalid)
             n = len(tree.selection())
-            summary.configure(text=tr(f"已选 {n} / {len(items)} 个应用，添加后请保存。",f"{n} of {len(items)} selected. Save after adding."))
+            if items:
+                text = tr(f"已选 {n} / {len(items)} 个可添加应用，添加后请保存。",f"{n} of {len(items)} available apps selected. Save after adding.")
+            else:
+                text = tr("暂无可添加应用。请在当前桌面打开或还原普通应用，保留一个窗口后点「刷新」。",
+                          "No apps available. Open or restore one standard-user window on this desktop, then select Refresh.")
+            summary.configure(text=text)
+            clear.configure(state="normal" if n else "disabled")
             add.configure(state="normal" if n else "disabled")
         def accept():
-            selected = [items[i] for i in tree.selection()]
+            selected = [items[i] for i in tree.selection() if i in items]
             if not selected or len(self.rows)+len(selected)>apps.MAX_GRANTS:
                 messagebox.showwarning("WBSM",tr("最多授权 32 个应用。","Limit: 32 apps."),parent=child)
                 return

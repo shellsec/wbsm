@@ -53,6 +53,23 @@ def _windows():
     return frames
 
 
+def _empty_helper(handle):
+    """Ignore only a non-activating tool window that cannot display content."""
+    hwnd = w.HWND(handle)
+    style = cs.user.GetWindowLongW(hwnd, -20)  # GWL_EXSTYLE
+    tool = 0x08000080  # WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW
+    if style & tool != tool or cs.user.IsIconic(hwnd) or cs.user.GetWindowTextLengthW(hwnd):
+        return False
+    bounds, cls = w.RECT(), c.create_unicode_buffer(128)
+    return bool(cs.user.GetWindowRect(hwnd, c.byref(bounds))
+                and (bounds.right == bounds.left or bounds.bottom == bounds.top)
+                and cs.user.GetClassNameW(hwnd, cls, len(cls)) and cls.value != "#32770")
+
+
+def _app_frames(handles):
+    return [handle for handle in handles if not _empty_helper(handle)]
+
+
 def _window(process, frames):
     if len(frames) != 1:
         raise RuntimeError("multiple-windows")
@@ -65,9 +82,11 @@ def _window(process, frames):
         raise RuntimeError(reason)
     pid = w.DWORD()
     cs.user.GetWindowThreadProcessId(hwnd, c.byref(pid))
+    if _PRIVATE.search(title.value):
+        raise PermissionError("protected")
     if (pid.value != process.pid or not process.is_running() or not cs.standard.standard_target(process.pid)
             or not cs.user.IsWindowEnabled(hwnd) or not cs.user.IsWindowVisible(hwnd)
-            or not 0 < count < len(title)-1 or _PRIVATE.search(title.value)
+            or not 0 < count < len(title)-1
             or not cs.user.GetClassNameW(hwnd, cls, len(cls)) or cls.value == "#32770"
             or cs.user.GetWindow(hwnd, 4)):  # GW_OWNER, e.g. an owned dialog
         raise PermissionError("restricted")
@@ -97,31 +116,67 @@ def _digest(path):
     return digest.hexdigest()
 
 
-def candidates():
-    """Called by the local picker only. Never publish the set of running apps."""
-    if not cs.desktop_open() or not cs.psutil:
+def candidates(*, blocked=None):
+    """Local picker only. Ineligible rows never carry a title, path or window handle."""
+    def reject(name, reason):
+        if blocked is not None:
+            blocked.add((name, reason))
+
+    if not cs.psutil:
+        reject("", "inventory-unavailable")
         return []
-    windows = _windows()
-    entries = []
-    for pid, proc in cs.session_apps().items():
-        try:
-            path = proc.exe()
-            _file(path)
-            hwnd, cls, title = _window(proc, windows.get(pid, []))
-            entries.append((proc, hwnd, path, cls, title))
-        except (cs.psutil.Error, OSError, ValueError, RuntimeError):
+    if not cs.desktop_open():
+        reject("", "desktop-locked")
+        return []
+    try:
+        eligible = cs.session_apps()
+        owner = cs.psutil.Process().username().casefold()
+    except cs.psutil.Error:
+        reject("", "inventory-unavailable")
+        return []
+    groups = {}
+    for pid, handles in _windows().items():
+        frames = _app_frames(handles)
+        if not frames:
             continue
-    counts = {}
-    for row in entries:
-        path = row[2].casefold()
-        counts[path] = counts.get(path, 0) + 1
-    return sorted((row for row in entries if counts[row[2].casefold()] == 1), key=lambda item: item[2].casefold())
+        try:
+            proc = eligible.get(pid) or cs.psutil.Process(pid)
+            if proc.username().casefold() != owner:
+                continue
+            name = proc.name()
+            if not safe_name(name):
+                if any(cs.user.GetWindowTextLengthW(w.HWND(h)) for h in frames):
+                    reject(name, "protected")
+                continue
+            path = proc.exe()
+            groups.setdefault(os.path.normcase(path), []).append((proc, path, frames))
+        except cs.psutil.Error:
+            reject("", "cannot-verify")
+    entries = []
+    for group in groups.values():
+        proc, path, frames = group[0]
+        name = Path(path).name
+        if len(group) != 1 or len(frames) != 1:
+            reject(name, "multiple-windows")
+            continue
+        try:
+            _file(path)
+            hwnd, cls, title = _window(proc, frames)
+            if eligible.get(proc.pid) != proc:
+                reject(name, "restricted")
+                continue
+            entries.append((proc, hwnd, path, cls, title))
+        except (cs.psutil.Error, OSError, ValueError, RuntimeError) as exc:
+            reason = str(exc)
+            reject(name, reason if reason in {"protected", "minimized", "hidden", "untitled", "restricted"}
+                   else "cannot-verify")
+    return sorted(entries, key=lambda item: item[2].casefold())
 
 
 def enroll(entry, revision):
     proc, hwnd, path, cls, title = entry
     if (not cs.desktop_open() or revision != cs.grant_revision()
-            or proc.exe() != path or _window(proc, _windows().get(proc.pid, [])) != (hwnd, cls, title)):
+            or proc.exe() != path or _window(proc, _app_frames(_windows().get(proc.pid, []))) != (hwnd, cls, title)):
         raise PermissionError("Application changed. Refresh the list.")
     if not isinstance(revision, str) or not safe_name(Path(path).name):
         raise PermissionError("restricted")
@@ -155,7 +210,9 @@ def resolve(entry, *, verify_binary=False):
                 continue
             if os.path.normcase(process.exe()) != os.path.normcase(entry["path"]):
                 continue
-            matches.append((process, frames))
+            frames = _app_frames(frames)
+            if frames:
+                matches.append((process, frames))
         except cs.psutil.Error:
             continue
     if not matches:

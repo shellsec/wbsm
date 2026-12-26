@@ -38,8 +38,17 @@ using System;
 using System.Drawing;
 using System.Windows.Forms;
 class InventoryDemo {
-    [STAThread] static void Main() {
+    [System.Runtime.InteropServices.DllImport("user32.dll", CharSet=System.Runtime.InteropServices.CharSet.Unicode)]
+    static extern IntPtr CreateWindowEx(int ex, string cls, string title, uint style, int x, int y,
+        int w, int h, IntPtr owner, IntPtr menu, IntPtr instance, IntPtr data);
+    [STAThread] static void Main(string[] args) {
         Form form = new Form { Text="Inventory Demo", Width=640, Height=410 };
+        if (args.Length != 0) {
+            // WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE. This helper has no pixels or title.
+            var helper = CreateWindowEx(0x08000080, "STATIC", "", 0x90000000, 0, 0, 0, 0,
+                IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
+            if (helper == IntPtr.Zero) throw new Exception("No helper");
+        }
         form.BackColor = Color.AliceBlue;
         form.Paint += (s,e) => {
             e.Graphics.DrawString("Sample inventory", new Font("Arial",20), Brushes.Navy,32,32);
@@ -51,8 +60,8 @@ class InventoryDemo {
 """,encoding="utf8")
     compiler = Path(os.environ["WINDIR"]) / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
     subprocess.run([str(compiler),"/nologo","/target:winexe","/out:"+str(program),str(source)],check=True)
-    def launch(*, duplicate=False):
-        process = subprocess.Popen([str(program)])
+    def launch(*, duplicate=False, helper=False):
+        process = subprocess.Popen([str(program)] + (["helper"] if helper else []))
         stack.callback(stop,process)
         for _ in range(45):
             time.sleep(.2)
@@ -61,6 +70,12 @@ class InventoryDemo {
                     assert all(Path(e[2]) != program for e in app_snapshots.candidates())
                     return process,None
                 continue
+            if helper and process.pid in cs.session_apps():
+                frames = app_snapshots._windows().get(process.pid, [])
+                assert len(frames) == 2, len(frames)
+                rows = [e for e in app_snapshots.candidates() if e[0].pid == process.pid]
+                assert len(rows) == 1, f"One ordinary app plus empty helper: {len(rows)} candidates"
+                return process, rows[0]
             for candidate in app_snapshots.candidates():
                 if candidate[0].pid == process.pid and Path(candidate[2]) == program:
                     return process,candidate
@@ -89,7 +104,7 @@ def check(ssh, archive=None, native=False, no_listener=False, apps=False):
             if apps:
                 import app_snapshots
                 launch = fixture_app(work,stack)
-                target, candidate = launch()
+                target, candidate = launch(helper=True)
                 entry = app_snapshots.enroll(candidate,cs.grant_revision())
                 policy["appSnapshots"] = [entry]
                 grant = entry["id"]
@@ -215,7 +230,7 @@ def check(ssh, archive=None, native=False, no_listener=False, apps=False):
                 assert remote_cli._window_api(args,profile,"resume",grant)["changed"]
                 stop(target)
                 assert status()=="not-open"
-                target,_ = launch()
+                target,_ = launch(helper=True)
                 duplicate,_ = launch(duplicate=True)
                 assert status()=="multiple-windows"
                 stop(duplicate)

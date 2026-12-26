@@ -104,9 +104,31 @@ def check(snapshot=lambda name, dialog: None):
         entries = [(None,1,"DemoOne.exe","DemoClass","Demo One"),(None,2,"DemoTwo.exe","DemoClass","Demo Two")]
         def enroll(entry,revision):
             return dict(id=f"{entry[1]:016x}", name=entry[2], path=entry[2], revision=revision, paused=False)
-        with patch.object(app_snapshots,"candidates",return_value=entries),patch.object(app_snapshots,"enroll",side_effect=enroll):
+        available = []
+        rejected = set()
+        def scan(*, blocked=None):
+            if blocked is not None:
+                blocked.update(rejected)
+            return available
+        with patch.object(app_snapshots,"candidates",side_effect=scan),patch.object(app_snapshots,"enroll",side_effect=enroll):
             click("添加应用")
+            picker = button("添加选中").winfo_toplevel()
+            choices = next(w for w in widgets(picker) if isinstance(w, ttk.Treeview))
+            assert "未检测到应用窗口" in str(choices.item(choices.get_children()[0],"values"))
+            assert button("全选").instate(["disabled"])
+            rejected.update({("ClosedDemo.exe","minimized"),("PrivateDemo.exe","protected")})
+            click("刷新")
+            assert len(choices.get_children()) == 2, "Empty picker hides the reasons for rejected apps"
+            assert any("最小化" in str(choices.item(row,"values")) for row in choices.get_children())
+            assert button("添加选中").instate(["disabled"])
+            available.extend(entries)
+            click("刷新")
+            assert len(choices.get_children())==4
             click("全选")
+            assert len(choices.selection())==2
+            choices.selection_add(choices.get_children()[-1])
+            root.update()
+            assert len(choices.selection())==2
             add = button("添加选中")
             assert add.instate(["!disabled"])
             click("取消全选")

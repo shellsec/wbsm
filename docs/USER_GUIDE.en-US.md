@@ -434,6 +434,8 @@ Each instance supports up to 32 grants. New apps are never selected automaticall
 
 The CLI obtains a single-use SSH proof bound to the action and grant for the target's loopback API. It uses `POST /remote-access/desktop/apps` and `POST /remote-access/desktop/apps/{grant}/{screenshot|pause|resume}`. Only saved grants are listed. The API cannot add apps, select a process or capture the entire desktop.
 
+**If no app is selectable**, check **Status / Next step**. Gray rows show why an app is unavailable and are skipped by **Select all**. Restore a minimized window, keep a single standard-user window open and select **Refresh**. Empty non-activating helper windows no longer count as extra windows. Use **Scope** for WBSM itself. Blocked entries stay on the target machine.
+
 **Temporary app sharing.** Open a titled, standard-user window on the target desktop and restore it if minimized. For screenshots, choose **More → View only**. Check the eligible apps shown in WBSM, then choose **Allow viewing & copy Codex command**. The agent searches within this grant with `find_app`, requests `view` through `request_app` and captures the selected app with `computer({})`. You can reconnect to the same app while the grant is active.
 
 **Not shared · No eligible window** means WBSM created no connection and opened no test window. Check for a tray-only, hidden or elevated app. With management access, `desktop.info` reports counts in `applicationCounts`. Executable names in the preview stay on the target and the handoff omits window titles.
