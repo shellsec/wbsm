@@ -13,7 +13,7 @@ import cua_session
 import program_update
 import remote_access as ra
 import runtime_checks
-from management_client import WINDOW_CAPTURE
+from management_client import WINDOW_CAPTURE, SSH_WINDOW_CAPTURE, WINDOW_ACTIONS
 from version import __version__
 
 
@@ -114,6 +114,17 @@ def _page(rows, args):
     return part, result
 
 
+def ssh_window_allowed(policy):
+    """A saved management-key grant never implicitly delegates to all SSH logins."""
+    saved = policy.get("sshWindowRevision")
+    if not isinstance(saved, str):
+        return False
+    try:
+        return saved == cua_session.grant_revision()
+    except OSError:
+        return False
+
+
 class Operations:
     def __init__(self, core, policy, share=lambda: None, maintenance=lambda: False,
                  enrollment_current=lambda: True, main_widget=None):
@@ -137,8 +148,11 @@ class Operations:
         actions = set(READ)
         if not self.maintenance() and not approvals_required(self.root):
             actions.update(BASE | ADMIN)
-            if self.policy.get("wbsmWindow") is True and self.main_widget and cua_runtime.supported():
-                actions.add(WINDOW_CAPTURE)
+            if self.main_widget and cua_runtime.supported():
+                if self.policy.get("wbsmWindow") is True:
+                    actions.add(WINDOW_CAPTURE)
+                if ssh_window_allowed(self.policy):
+                    actions.add(SSH_WINDOW_CAPTURE)
             for scope, names in OPTIONAL.items():
                 if self.policy.get(scope):
                     actions.update(names)
@@ -175,6 +189,7 @@ class Operations:
                 "browser": ra._browser_handoff(self.account)["status"],
                 "desktop": {"installed": desktop["installed"], "version": desktop["version"],
                             "wbsmWindowGranted": self.policy.get("wbsmWindow") is True,
+                            "sshWindowGranted": SSH_WINDOW_CAPTURE in self.available(),
                             "controlAllowed": desktop["controlAllowed"], "permission": desktop.get("permission"),
                             "state": ("not-shared" if desktop["remote"] == "requires-local-share" else desktop["remote"]),
                             "interactiveDesktop": desktop.get("interactiveDesktop", False),
@@ -437,10 +452,10 @@ class Operations:
         return desktop
 
     def run(self, action, args, report):
-        if action == WINDOW_CAPTURE:
+        if action in WINDOW_ACTIONS:
             def authorize():
                 self.check_identity()
-                self.validate(WINDOW_CAPTURE, args)
+                self.validate(action, args)
             authorize()
             report("desktop.wbsm.capture")
             try:

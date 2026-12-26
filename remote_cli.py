@@ -149,6 +149,8 @@ def _enroll(target, source, endpoint, identity):
     pin = secrets.token_hex(16)
     profile = dict(machine=info["host"], host=host, port=int(port), account=info["account"], pin=pin,
                    instance=(info.get("remoteManagement") or {}).get("instance"))
+    if (info.get("remoteManagement") or {}).get("sshWindowGranted") is True:
+        profile["sshWindowGranted"] = True
     if identity:
         profile["identity"] = str(identity.resolve(strict=True))
     _endpoint(target, profile)
@@ -245,7 +247,23 @@ $req.AllowAutoRedirect=$false
 $req.Proxy=$null
 $req.Timeout=120000
 $req.Headers['X-API-Key']=$inputInfo.primary
-$req.Headers['X-WBSM-Management-Key']=$inputInfo.management
+if ($inputInfo.management) {
+    $req.Headers['X-WBSM-Management-Key']=$inputInfo.management
+} else {
+    $id=$inputInfo.instance
+    if ($id -cnotmatch '^[0-9a-f]{20}$') { exit 47 }
+    $p=[IO.Pipes.NamedPipeClientStream]::new('.',('wbsm-maintenance-'+$id),3,0,[Security.Principal.TokenImpersonationLevel]::Identification)
+    try {
+        $p.Connect(4000)
+        $msg=[Text.Encoding]::ASCII.GetBytes('wbsm-ssh-window-v1'+[char]10)
+        $p.Write($msg,0,$msg.Length)
+        $proof=([IO.StreamReader]::new($p)).ReadLine()
+    } catch { exit 47 } finally { $p.Dispose() }
+    if ($proof -ceq 'scope-denied') {exit 48}
+    if ($proof -ceq 'busy') {exit 49}
+    if ($proof -cnotmatch ('^wbsm-w1-'+$id+'-[A-Za-z0-9_-]{43}$')) {exit 50}
+    $req.Headers['X-WBSM-SSH-Window']=$proof
+}
 try { $res=$req.GetResponse() }
 catch [Net.WebException] {
     if ($_.Exception.Response) {
@@ -273,14 +291,19 @@ try {
 
 def _wbsm_screenshot(args, profile):
     """One fixed local API request through a fingerprint-pinned SSH profile."""
-    if not profile or not profile.get("instance"):
+    if not profile or not re.fullmatch(r"[a-f0-9]{20}", profile.get("instance") or ""):
         raise PermissionError("Enroll the current remote management handoff so the instance and host are pinned.")
-    owner = _management_key(args, profile)
     suffix = re.sub("[^A-Z0-9]", "_", args.target.upper())
+    # Use the account proof by default. Never retry with a more privileged
+    # credential after denial. Retain the management-key route for older grants.
+    owner = None
+    if not profile.get("sshWindowGranted") and (os.environ.get("WBSM_MANAGEMENT_KEY_"+suffix)
+                                                or os.environ.get("WBSM_MANAGEMENT_KEY")):
+        owner = _management_key(args, profile)
     primary = os.environ.get("WBSM_API_KEY_"+suffix) or os.environ.get("WBSM_API_KEY", "")
     if len(primary) < 16 or any(ch.isspace() for ch in primary):
         raise ValueError("Set WBSM_API_KEY or the alias-specific API key in the controller's secret environment.")
-    if secrets.compare_digest(primary.encode(), owner.encode()):
+    if owner and secrets.compare_digest(primary.encode(), owner.encode()):
         raise PermissionError("The management and primary API keys must be different.")
     out = args.wbsm_screenshot
     if out.suffix.casefold() != ".png" or out.exists() or not out.parent.is_dir():
@@ -288,16 +311,25 @@ def _wbsm_screenshot(args, profile):
     cmd = command_arguments(args.target, _WINDOW_HTTP, profile=profile,
                             connect_timeout=management.DESKTOP_SSH_TIMEOUT)
     cmd[2:2] = ["-o","ClearAllForwardings=yes","-o","ForwardAgent=no","-o","ForwardX11=no"]
-    payload = json.dumps(dict(primary=primary, management=owner, machine=profile["machine"],
-                              port=args.api_port or 8765), ensure_ascii=True).encode("ascii")
+    request = dict(primary=primary, machine=profile["machine"], instance=profile["instance"], port=args.api_port or 8765)
+    if owner:
+        request["management"] = owner
+    payload = json.dumps(request, ensure_ascii=True).encode("ascii")
     proc = subprocess.run(cmd, input=payload+b"\n", capture_output=True, env=_client_env(),
                           timeout=args.timeout or 160, shell=False,
                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     raw = proc.stdout.strip()
     if proc.returncode:
+        if not owner and proc.returncode in (47,48,49,50):
+            raise ConnectionError({
+                47:"WBSM management is not active for this SSH account and instance. Check the saved grant and running GUI.",
+                48:"This instance has not authorized SSH snapshots or the grant changed. Check Remote management → Scope.",
+                49:"A snapshot or another operation is still in progress.",
+                50:"Unable to verify the authorized SSH account on this instance.",
+            }[proc.returncode])
         raise ConnectionError({
             b"http 401":"Primary API key rejected.",
-            b"http 403":"Check management key, local opt-in, approval policy and instance.",
+            b"http 403":"Check window permission, approval policy, instance and API authentication.",
             b"http 404":"Upgrade the WBSM API script to a version supporting main-window capture.",
             b"http 409":"Unlock and restore WBSM, close its dialogs, and check Cua availability.",
         }.get(raw, "WBSM capture failed. Check the verified SSH endpoint, API and Cua status."))

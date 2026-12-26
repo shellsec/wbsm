@@ -1,0 +1,110 @@
+"""Loopback SSH account → local API → disposable WBSM GUI. No production registry writes."""
+import argparse
+import base64
+from contextlib import closing, ExitStack
+import json
+import os
+from pathlib import Path
+import secrets
+import shutil
+import socket
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+from types import SimpleNamespace
+from unittest.mock import patch
+from urllib.request import build_opener, ProxyHandler
+
+from smoke_wbsm_window import ROOT, cs, rt, remote_cli, wire, Enrollment, PUBLIC_DEFAULT_KEY
+import smoke_management
+
+
+def stop(process):
+    if process.poll() is None:
+        process.terminate()
+    process.wait(timeout=10)
+
+
+def check(ssh, archive):
+    with tempfile.TemporaryDirectory(dir=ROOT / "build") as tmp, ExitStack() as stack:
+        work = Path(tmp).resolve()
+        local = work / "profile"
+        app = work / "WBSM GUI"
+        app.mkdir()
+        local.mkdir()
+        for src in ROOT.glob("*.py"):
+            shutil.copyfile(src, app / src.name)
+        rt.install(local / "WindowsBatchScriptManager" / "Cua", lambda *_: None, offline=archive.resolve())
+        # A separate sshd runs as the test user on 127.0.0.1. Only the disposable
+        # GUI receives its fixture account instead of the machine's registry identity.
+        info = stack.enter_context(smoke_management.loopback(work, ssh))
+        store = Enrollment(app, local)
+        policy = dict(account=info["account"], sid=cs.identity()[0], sshWindowRevision=cs.grant_revision(),
+                      forwarding=[], ports=[], directories=[], wbsmWindow=False)
+        store.save(policy)
+        with socket.socket() as s:
+            s.bind(("127.0.0.1",0))
+            port = s.getsockname()[1]
+        (app / "api_config.json").write_text(json.dumps(dict(
+            auth=dict(enabled=True,key=PUBLIC_DEFAULT_KEY,default_key_confirmed=True),
+            access_scope="local",launch_on_app_start=False,port=port)))
+        (app / "app_config.json").write_text('{"start_minimized":false}')
+        env = dict(wire.client_env(),LOCALAPPDATA=str(local),PYTHONUTF8="1",API_KEY=PUBLIC_DEFAULT_KEY)
+        setup = ("import remote_access, main\nfrom unittest.mock import patch\n"
+                 "with patch.object(remote_access,'_load_connection_info',return_value="+repr(info)+"):\n"
+                 "    main.BatchManagerApp().run()\n")
+        options = dict(cwd=app,env=env,stdin=subprocess.DEVNULL,creationflags=subprocess.CREATE_NO_WINDOW)
+        gui = subprocess.Popen([sys.executable, "-c", setup], **options)
+        stack.callback(stop, gui)
+        api = subprocess.Popen([sys.executable,"WindowsBatchScriptManager_api_server.py",
+                                "--port",str(port),"--host","127.0.0.1"], **options)
+        stack.callback(stop, api)
+        http = build_opener(ProxyHandler({}))
+        deadline = time.monotonic()+30
+        while time.monotonic()<deadline and api.poll() is None and gui.poll() is None:
+            if store.database.exists():
+                try:
+                    with http.open(f"http://127.0.0.1:{port}/health",timeout=1) as response:
+                        assert response.status==200
+                    break
+                except OSError:
+                    pass
+            time.sleep(.2)
+        else:
+            raise AssertionError(("No GUI/API",gui.poll(),api.poll()))
+        time.sleep(1)
+        pin = secrets.token_hex(16)
+        (work/(pin+".known_hosts")).write_text("wbsm-"+pin+" "+(work/"host.pub").read_text())
+        profile = dict(host="127.0.0.1",machine=info["host"],port=info["ports"][0],pin=pin,
+                       account=info["account"],identity=str(work/"client"),instance=store.instance)
+        args = SimpleNamespace(target="qa",wbsm_screenshot=work/"main.png",api_port=port,timeout=135)
+        with patch.object(remote_cli,"_profile_path",return_value=work/"qa.json"), \
+                patch.object(remote_cli,"_tool",return_value=str(ssh/"ssh.exe")), \
+                patch.dict(os.environ,dict(wire.client_env(),WBSM_API_KEY_QA=PUBLIC_DEFAULT_KEY),clear=True):
+            receipt = remote_cli._wbsm_screenshot(args,profile)
+            png = args.wbsm_screenshot.read_bytes()
+            rt._check_png_frame({"content":[{"type":"image","data":base64.b64encode(png).decode()}]},2560,4096)
+            with closing(sqlite3.connect(store.database)) as db:
+                row=db.execute("SELECT action,state FROM receipts WHERE id=?",(receipt["operationId"],)).fetchone()
+                assert row == (wire.SSH_WINDOW_CAPTURE,"succeeded"),row
+            print("SSH + default API key, no management key, main window PNG",len(png),"bytes, receipt verified.")
+            store.save(dict(policy,sshWindowRevision=None))
+            args.wbsm_screenshot=work/"after-revocation.png"
+            try:
+                remote_cli._wbsm_screenshot(args,profile)
+            except ConnectionError as exc:
+                assert "not authorized SSH snapshots" in str(exc),str(exc)
+                assert not args.wbsm_screenshot.exists()
+            else:
+                raise AssertionError("Revoked scope was accepted")
+            print("Revoked grant denied.")
+
+
+if __name__=="__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("ssh",type=Path)
+    parser.add_argument("archive",type=Path)
+    args=parser.parse_args()
+    check(args.ssh.resolve(),args.archive.resolve())

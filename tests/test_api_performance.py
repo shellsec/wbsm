@@ -121,6 +121,43 @@ class Performance(unittest.TestCase):
                 run.return_value = subprocess.CompletedProcess([], 0, json.dumps(result).encode())
                 self.assertEqual(self.call(path,{},key,headers=headers)[0],expected)
 
+    def test_ssh_window_proof_is_only_for_one_local_route(self):
+        path = "/remote-access/desktop/wbsm/screenshot"
+        key = api.PUBLIC_DEFAULT_KEY
+        token = b"wbsm-w1-" + b"e"*20 + b"-" + b"f"*43
+        header = (b"x-wbsm-ssh-window",token)
+        png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDRdataIEND\xaeB\x60\x82"
+
+        def worker(argv, **kw):
+            self.assertNotIn(token.decode(), " ".join(argv))
+            body = json.loads(kw["input"])
+            self.assertEqual(body["key"], token.decode())
+            self.assertEqual(body["action"], "desktop.wbsm.screenshot")
+            self.assertEqual(set(body), {"key","action","id"})
+            data = dict(operationId=body["id"], target="wbsm-main-window", data=base64.b64encode(png).decode())
+            return subprocess.CompletedProcess(argv, 0, json.dumps(data).encode())
+
+        with patch.object(api,"API_KEY",key), patch.object(api.subprocess,"run",side_effect=worker) as run:
+            self.app = api.create_app()
+            self.assertEqual(self.call(path,{},key,headers=[header])[0],403)
+            self.app = api.create_app(allow_default_key=True)
+            for headers in ([],[header,header],[(header[0],b"bad")],[(b"x-wbsm-management-key",token)],
+                            [header,(b"x-wbsm-management-key",b"x")],
+                            [header,(b"x-forwarded-for",b"127.0.0.1")], [header,(b"forwarded",b"for=localhost")]):
+                self.assertEqual(self.call(path,{},key,headers=headers)[0],403)
+            self.assertEqual(self.call(path,{},key,client="192.0.2.1",headers=[header])[0],403)
+            self.assertEqual(self.call(path,{"id":"other"},key,headers=[header])[0],400)
+            self.assertEqual(self.call(path+"?window=1",{},key,headers=[header])[0],400)
+            self.assertEqual(self.call("/remote-access/status",None,key,headers=[header])[0],403)
+            with patch.object(api,"task_approval_required",return_value=True):
+                self.assertEqual(self.call(path,{},key,headers=[header])[0],403)
+            run.assert_not_called()
+            code, image, reply = self.call(path,{},key,headers=[header])
+            self.assertEqual((code,image), (200,png))
+            self.assertNotIn(token, repr(reply).encode())
+            self.assertEqual(reply[b"cache-control"], b"no-store")
+            run.assert_called_once()
+
     def test_confirmed_default_is_local_and_does_not_replace_management_or_approval(self):
         key, path = api.PUBLIC_DEFAULT_KEY, self.root / "api_config.json"
         with patch.object(api, "API_KEY", key), patch.object(api, "run_cli", return_value=("{}", "", 0)) as run:

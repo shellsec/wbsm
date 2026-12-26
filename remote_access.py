@@ -489,7 +489,12 @@ def _connection_handoff(connection, detected_public_ip=None, *, tailscale=None, 
         "已授权桌面断线时可用 desktop.info 查看可重连状态。管理密钥本身不授予桌面权限。"
         if management else ""
     )
-    if management and management.get("wbsmWindowGranted") is True:
+    if management and management.get("sshWindowGranted") is True:
+        access_help += (
+            "本实例已授权 SSH 账号截取 WBSM 主窗口。使用已登记的控制端别名和 WBSM_API_KEY 运行 "
+            "python remote_cli.py <alias> --wbsm-screenshot main.png，SSH 方式无需管理密钥。"
+            "只返回本实例主窗口，不能改截其他应用或用测试图替代。")
+    elif management and management.get("wbsmWindowGranted") is True:
         access_help += (
             "如需本实例 WBSM 主窗口截图，先核对 status 的 desktop.wbsm.screenshot，"
             "再用控制端别名和双密钥，向本机 API 提交不带参数的 POST /remote-access/desktop/wbsm/screenshot。"

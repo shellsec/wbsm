@@ -18,7 +18,7 @@ def build_plugin(output, mcp_url):
     output.mkdir(parents=True, exist_ok=False)
     manifest = {
         "name": "wbsm-operations",
-        "version": "0.4.10",
+        "version": "0.4.11",
         "description": "Windows task receipts and approved maintenance workflows for WBSM.",
     }
     schema = "https://agent-plugins.org/schemas/1.0.0/"

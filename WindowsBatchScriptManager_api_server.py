@@ -105,7 +105,7 @@ from pathlib import Path
 try:
     from version import __version__
 except ImportError:
-    __version__ = "1.3.93"
+    __version__ = "1.3.94"
 
 ROOT = Path(__file__).resolve().parent
 # 主程序：有 main.py 时用当前 Python 跑 CLI，避免拉起需 UAC 的 GUI exe（WinError 740）
@@ -841,9 +841,15 @@ def management_available():
             and not hmac.compare_digest(API_KEY.encode(), _management_key.get().encode()))
 
 
-def management_request(body, *, window=False):
-    """Only the instance owner with an independent management key may call this bridge."""
-    if not management_available():
+def management_request(body, *, window=False, window_ticket=None):
+    """The SSH credential can only be used by the dedicated main-window endpoint."""
+    if window_ticket is not None:
+        if (not window or not _can_test_capture() or _management_key.get() is not None
+                or not re.fullmatch(r"wbsm-w1-[a-f0-9]{20}-[A-Za-z0-9_-]{43}", window_ticket)):
+            raise HTTPException(status_code=403, detail="Invalid SSH main-window proof.")
+    elif not management_available():
+        if window:
+            raise HTTPException(status_code=403, detail="Use the enrolled SSH account and local API, or provide X-WBSM-Management-Key.")
         raise HTTPException(status_code=403, detail="Provide X-WBSM-Management-Key with the primary API key over loopback or HTTPS. A confirmed public default key requires loopback.")
     if (not isinstance(body, dict) or set(body) - {"action", "args", "id"} or
             not isinstance(body.get("action"), str) or not isinstance(body.get("args", {}), dict)):
@@ -860,7 +866,7 @@ def management_request(body, *, window=False):
             "status", "history", "operation", "desktop.info", "desktop.verify", "api.verify", "browser.info",
             "ssh.keys", "ssh.logs", "directories.list", "program.check"}:
         raise HTTPException(status_code=403, detail=APPROVAL_REQUIRED_MESSAGE)
-    payload = json.dumps(dict(body, key=_management_key.get()), ensure_ascii=True).encode()
+    payload = json.dumps(dict(body, key=window_ticket or _management_key.get()), ensure_ascii=True).encode()
     if len(payload) > 32768:
         raise HTTPException(status_code=413, detail="Management request is too large.")
     if not _management_slots.acquire(blocking=False):
@@ -876,7 +882,7 @@ def management_request(body, *, window=False):
         if action == "status" and isinstance(result.get("actions"),list):
             result["postPaths"] = {name: "/remote-access/" + name.replace(".", "/")
                                    for name in MANAGEMENT_POSTS if name in result["actions"]}
-            if _WINDOW_ACTION in result["actions"]:
+            if _WINDOW_ACTION in result["actions"] or "desktop.wbsm.ssh" in result["actions"]:
                 result["postPaths"][_WINDOW_ACTION] = _WINDOW_ROUTE
         return result
     except (ValueError, OSError, subprocess.SubprocessError):
@@ -885,14 +891,14 @@ def management_request(body, *, window=False):
         _management_slots.release()
 
 
-def _wbsm_window_response():
+def _wbsm_window_response(window_ticket=None):
     """A request has one target, one receipt, and no retrievable image URL."""
     if not _window_slot.acquire(blocking=False):
         raise HTTPException(status_code=409, detail="Another WBSM window snapshot is in progress.")
     try:
         ident = os.urandom(16).hex()
         headers = {"Cache-Control": "no-store", "X-WBSM-Operation-Id": ident}
-        result = management_request({"action": _WINDOW_ACTION, "id": ident}, window=True)
+        result = management_request({"action": _WINDOW_ACTION, "id": ident}, window=True, window_ticket=window_ticket)
         if result.get("error") and result.get("status") in (400, 403, 404, 409, 503):
             raise HTTPException(status_code=result["status"], detail=result["error"], headers=headers)
         try:
@@ -1610,7 +1616,7 @@ DOCS_HTML = r"""<!DOCTYPE html>
   <tr><td>GET</td><td><code>/capabilities</code></td><td>Execution inventory</td></tr>
   <tr><td>GET</td><td><code>/task-runs</code></td><td>Run history and approvals</td></tr>
   <tr><td>GET</td><td><code>/remote-access/status</code></td><td>可用操作和地址 · primary X-API-Key + X-WBSM-Management-Key via loopback or HTTPS. Confirmed default requires loopback.</td></tr>
-  <tr><td>POST</td><td><code>/remote-access/desktop/wbsm/screenshot</code></td><td>本实例主窗口 PNG，须预先授权并提供双密钥 · Main window only, both keys, no parameters</td></tr>
+  <tr><td>POST</td><td><code>/remote-access/desktop/wbsm/screenshot</code></td><td>本实例主窗口 PNG，授权 SSH 账号 + API 主密钥，兼容原双密钥方式 · Main window only, approved SSH account and local API, no parameters</td></tr>
   <tr><td>POST</td><td><code>/remote-access/desktop/{install,verify,start,info,stop}</code></td><td>Cua 安装、验收、按本次授权启用、查询、停止</td></tr>
   <tr><td>POST</td><td><code>/remote-access/browser/{install,verify,start,info,stop}</code></td><td>Browser runtime and capture controls</td></tr>
   <tr><td>POST</td><td><code>/remote-access/ssh/{start,restart}</code></td><td>启动或重启 OpenSSH 并核验监听，可能断开 SSH</td></tr>
@@ -2054,15 +2060,20 @@ def create_app(*, allow_default_key=False):
                         headers={"Cache-Control": "no-store", "X-WBSM-Capture-Target": "wbsm-test-window"})
 
     @app.post(_WINDOW_ROUTE, response_class=Response,
-              summary="Read this instance's main window after explicit local opt-in (both keys required)",
+              summary="Read this instance's main window with enrolled SSH and local API, or an existing management grant",
               responses={200: {"content": {"image/png": {}}},
-                         403: {"description": "Missing management credentials or local authorization"},
+                         403: {"description": "Missing SSH proof, management credentials or local authorization"},
                          409: {"description": "Window, desktop or Cua unavailable"}})
     def wbsm_screenshot(request: Request, body: object = Body(None), x_api_key: str = Header(None, alias="X-API-Key")):
         require_api_key(x_api_key)
         if request.query_params or (body is not None and body != {}):
             raise HTTPException(status_code=400, detail="This window endpoint takes no parameters.")
-        return _wbsm_window_response()
+        proofs = request.headers.getlist("X-WBSM-SSH-Window")
+        if proofs and (len(proofs) != 1 or not request.client or request.client.host not in ("127.0.0.1", "::1")
+                       or any(k in request.headers for k in ("forwarded", "x-forwarded-for", "x-real-ip",
+                                                             "x-wbsm-management-key"))):
+            raise HTTPException(status_code=403, detail="SSH window proof requires direct loopback.")
+        return _wbsm_window_response(proofs[0] if proofs else None)
 
     @app.get("/remote-access/status")
     def access_status(x_api_key: str = Header(None, alias="X-API-Key")):

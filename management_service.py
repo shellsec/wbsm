@@ -101,6 +101,32 @@ def _window_peer(pipe):
         return False
 
 
+def _account_peer(pipe, expected_sid):
+    """Read only the Windows identity of the last local pipe writer."""
+    if pipe is None:
+        return False
+    import cua_session as pipes
+    token = w.HANDLE()
+    if not pipes.adv.ImpersonateNamedPipeClient(pipe):
+        return False
+    try:
+        # Identification SQOS. Only open the token for a query. Do no I/O
+        # and perform no work on behalf of the client while impersonating.
+        opened = pipes.adv.OpenThreadToken(w.HANDLE(-2), 8, True, c.byref(token))
+    finally:
+        if not pipes.adv.RevertToSelf():
+            # Terminate this pipe listener rather than continue as the peer.
+            raise RuntimeError("Failed to restore pipe worker identity.")
+    if not opened:
+        return False
+    try:
+        size, buf = w.DWORD(), c.create_string_buffer(512)
+        return bool(pipes.adv.GetTokenInformation(token, 1, buf, len(buf), c.byref(size))
+                    and pipes.sid_text(c.c_void_p.from_buffer(buf).value) == expected_sid)
+    finally:
+        pipes.kernel.CloseHandle(token)
+
+
 class Service:
     """One short authenticated exchange per connection. Slow work runs separately."""
 
@@ -119,6 +145,7 @@ class Service:
         self.results = OrderedDict()
         self._frame = None
         self._expiry = None
+        self._ticket = None
         self.progress = ""
         self.last_event = ""
 
@@ -137,6 +164,7 @@ class Service:
     def close(self):
         self.stopped.set()
         with self.lock:
+            self._ticket = None
             self._clear_frame()
         if self.thread and self.thread is not threading.current_thread():
             self.thread.join(1)
@@ -151,20 +179,20 @@ class Service:
             if self._frame and self._frame[0] == ident:
                 self._clear_frame()
 
-    def _window_part(self, db, args):
+    def _window_part(self, db, args, ssh=False):
         """Never persist images or expose them in operation results or history."""
         if (set(args) != {"id", "offset"} or not isinstance(args["id"], str)
                 or not wire.IDENT.fullmatch(args["id"]) or type(args["offset"]) is not int):
             return error(400, "Invalid main window request.")
         ident, offset = args["id"], args["offset"]
         row = self._find(db, ident)
-        if not row or row[1] != wire.WINDOW_CAPTURE:
+        if not row or row[1] != (wire.SSH_WINDOW_CAPTURE if ssh else wire.WINDOW_CAPTURE):
             return error(404, "Unknown window request.")
         if row[2] == "running":
             return {"status": 202}
         if row[2] != "succeeded":
             return self._receipt(row, True)
-        self.ops.validate(wire.WINDOW_CAPTURE, {})
+        self.ops.validate(row[1], {})
         if not self._frame or self._frame[:2] != (ident, offset):
             return error(409, "Window image expired or already delivered.")
         data = self._frame[2]
@@ -236,26 +264,70 @@ class Service:
                     break
             return
 
+    def _issue_ticket(self, pipe):
+        if self.stopped.is_set() or not _account_peer(pipe, self.sid):
+            return b"denied"
+        try:
+            self.ops.check_identity()
+            self.ops.validate(wire.SSH_WINDOW_CAPTURE, {})
+        except (PermissionError, ValueError, OSError):
+            return b"scope-denied"
+        if self.active or self._frame or (self._ticket and self._ticket[1] > time.monotonic()):
+            return b"busy"
+        key = "wbsm-w1-" + wire.key_instance(self.key) + "-" + secrets.token_urlsafe(32)
+        self._ticket = (key, time.monotonic() + 30, None)
+        return key.encode("ascii")
+
     def handle(self, record, *, pipe=None):
-        body = wire.verify(self.key, b"request:", record)
+        if record == wire.WINDOW_ISSUE:
+            with self.lock:
+                return self._issue_ticket(pipe)
+        ssh = record.startswith(wire.WINDOW_PREFIX)
+        if ssh:
+            with self.lock:
+                ticket = self._ticket
+                if not ticket or time.monotonic() >= ticket[1] or not _window_peer(pipe):
+                    raise PermissionError("Invalid window ticket.")
+            key = ticket[0]
+            record = record[len(wire.WINDOW_PREFIX):]
+        else:
+            key = self.key
+        body = wire.verify(key, b"request:", record)
         nonce = body.get("nonce")
         if not isinstance(nonce, str) or not wire.IDENT.fullmatch(nonce):
             raise ValueError("Invalid nonce.")
         with self.lock:
+            if ssh:
+                if self._ticket is not ticket or time.monotonic() >= ticket[1]:
+                    raise PermissionError("Expired window ticket.")
+                if (ticket[2] is None and body.get("action") == wire.WINDOW_CAPTURE
+                        and body.get("args") == {} and isinstance(body.get("id"), str)
+                        and wire.IDENT.fullmatch(body["id"])):
+                    self._ticket = (key, time.monotonic() + 100, body["id"])
+                    body["action"] = wire.SSH_WINDOW_CAPTURE
+                elif not (ticket[2] and body.get("action") == wire.WINDOW_PART
+                          and isinstance(body.get("args"), dict) and body["args"].get("id") == ticket[2]):
+                    raise PermissionError("Window ticket cannot be reused.")
+            elif body.get("action") == wire.SSH_WINDOW_CAPTURE:
+                raise PermissionError("Use the enrolled SSH account.")
             try:
-                result = self._dispatch(body, pipe)
+                result = self._dispatch(body, pipe, ssh=ssh)
             except (ValueError, TypeError, KeyError):
                 result = error(400, "Invalid operation or arguments.")
             except PermissionError as exc:
                 result = error(403, str(exc))
             except (OSError, sqlite3.Error):
                 result = error(503, "Cannot verify WBSM state or write the audit trail.")
-        reply = wire.sign(self.key, b"response:", dict(result, nonce=nonce))
+            if ssh and (result.get("error") or result.get("last") is True):
+                if self._frame and self._frame[0] == self._ticket[2]:
+                    self._clear_frame()
+                self._ticket = None
+        reply = wire.sign(key, b"response:", dict(result, nonce=nonce))
         if len(reply) > wire.MAX_RESPONSE:
-            reply = wire.sign(self.key, b"response:", dict(error(413, "Use a smaller result page."), nonce=nonce))
+            reply = wire.sign(key, b"response:", dict(error(413, "Use a smaller result page."), nonce=nonce))
         return reply
 
-    def _dispatch(self, body, pipe):
+    def _dispatch(self, body, pipe, *, ssh=False):
         now = int(time.time())
         if type(body["time"]) is not int or abs(now - body["time"]) > wire.CLOCK_SKEW:
             return error(400, "Check the clocks on both machines. Request expired.")
@@ -271,10 +343,10 @@ class Service:
                                   (body["nonce"], body["time"] + wire.CLOCK_SKEW))
             if not inserted.rowcount:
                 return error(409, "Request already received.")
-            if action in (wire.WINDOW_CAPTURE, wire.WINDOW_PART) and not _window_peer(pipe):
+            if not ssh and action in (*wire.WINDOW_ACTIONS, wire.WINDOW_PART) and not _window_peer(pipe):
                 return error(403, "Use the API worker of this WBSM instance in the same Windows session.")
             if action == wire.WINDOW_PART:
-                return self._window_part(db, args)
+                return self._window_part(db, args, ssh)
             if action == "status" and not args:
                 return dict(self.ops.status(), instance=wire.key_instance(self.key),
                             activeOperation=self.active, progress=self.progress)
@@ -290,10 +362,10 @@ class Service:
                 if prior[5] != digest:
                     return error(409, "Operation ID already used with different arguments.")
                 return self._receipt(prior, True)
-            if action == wire.WINDOW_CAPTURE and self._frame:
+            if action in wire.WINDOW_ACTIONS and self._frame:
                 return error(409, "A WBSM window image is still in transit.")
             interrupt = (self.active and action == "desktop.stop" and
-                         self._find(db, self.active)[1] in ("desktop.install","desktop.start",wire.WINDOW_CAPTURE))
+                         self._find(db, self.active)[1] in ("desktop.install","desktop.start",*wire.WINDOW_ACTIONS))
             if self.active and not interrupt:
                 return dict(error(409, "Wait for the current operation."), activeOperation=self.active)
             try:
@@ -346,7 +418,7 @@ class Service:
             if self.stopped.is_set():
                 raise PermissionError("Management disabled.")
             result = self.ops.run(action, args, self._progress)
-            if action == wire.WINDOW_CAPTURE:
+            if action in wire.WINDOW_ACTIONS:
                 if not isinstance(result, str) or not 0 < len(result) <= wire.MAX_WINDOW_DATA:
                     raise ValueError("Invalid main window frame.")
                 frame = result
@@ -356,7 +428,7 @@ class Service:
             json.dumps(data, allow_nan=False)
             state = "succeeded"
         except Exception as exc:
-            if action == wire.WINDOW_CAPTURE:
+            if action in wire.WINDOW_ACTIONS:
                 reason = str(exc)
                 if isinstance(exc, PermissionError):
                     data = error(403, "WBSM window authorization changed or was revoked.")
@@ -371,7 +443,9 @@ class Service:
             state = "failed"
         with self.lock:
             try:
-                if frame and self.stopped.is_set():
+                abandoned = (action == wire.SSH_WINDOW_CAPTURE and
+                             (not self._ticket or self._ticket[2] != ident or time.monotonic() >= self._ticket[1]))
+                if frame and (self.stopped.is_set() or abandoned):
                     data = error(403, "WBSM window authorization changed or was revoked.")
                     state = "failed"
                 with closing(sqlite3.connect(self.db)) as db, db:

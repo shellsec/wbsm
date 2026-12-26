@@ -1,4 +1,5 @@
 import ctypes
+import io
 import json
 import os
 from pathlib import Path
@@ -46,6 +47,121 @@ class ProtocolTests(unittest.TestCase):
         while self.server.active and time.monotonic() < deadline:
             time.sleep(.01)
         self.assertIsNone(self.server.active)
+
+    def ssh_ticket(self):
+        with patch.object(service, "_account_peer", return_value=True) as peer:
+            ticket = self.server.handle(wire.WINDOW_ISSUE, pipe=17).decode("ascii")
+            peer.assert_called_once_with(17, self.policy["sid"])
+        self.assertEqual(wire.WINDOW_TICKET.fullmatch(ticket)[1], wire.instance_id(self.root))
+        return ticket
+
+    def test_ssh_ticket_requires_enrolled_pipe_peer_and_current_scope(self):
+        self.assertEqual(self.server.handle(wire.WINDOW_ISSUE), b"denied")
+        with patch.object(service, "_account_peer", return_value=False):
+            self.assertEqual(self.server.handle(wire.WINDOW_ISSUE, pipe=17), b"denied")
+        self.ops.check_identity.assert_not_called()
+        with patch.object(service, "_account_peer", return_value=True):
+            for method in (self.ops.check_identity, self.ops.validate):
+                method.side_effect = PermissionError("revoked")
+                self.assertEqual(self.server.handle(wire.WINDOW_ISSUE, pipe=17), b"scope-denied")
+                self.assertIsNone(self.server._ticket)
+                method.side_effect = None
+            self.ops.validate.assert_called_once_with(wire.SSH_WINDOW_CAPTURE, {})
+            self.ssh_ticket()
+            self.assertEqual(self.server.handle(wire.WINDOW_ISSUE, pipe=17), b"busy")
+            self.server.close()
+            self.assertIsNone(self.server._ticket)
+            self.assertEqual(self.server.handle(wire.WINDOW_ISSUE, pipe=17), b"denied")
+        self.ops.run.assert_not_called()
+
+    def test_ssh_ticket_is_instance_bound_and_never_a_management_credential(self):
+        ticket = self.ssh_ticket()
+        with patch.object(wire, "_window_exchange") as exchange, patch.object(wire, "_bridge_exchange") as bridge:
+            for root, action, args, status in (
+                    (self.root / "other", wire.WINDOW_CAPTURE, {}, 403),
+                    (self.root, "status", {}, 403),
+                    (self.root, wire.WINDOW_PART, {}, 403),
+                    (self.root, wire.WINDOW_CAPTURE, {"pid": 1}, 400)):
+                stdin = io.StringIO(json.dumps(dict(key=ticket, action=action, args=args)))
+                stdout = io.StringIO()
+                wire.local_worker(root, stdin, stdout)
+                self.assertEqual(json.loads(stdout.getvalue())["status"], status)
+            self.assertRaises(PermissionError, wire.call, ticket, "status")
+            self.assertRaises(PermissionError, wire.call, ticket, wire.WINDOW_CAPTURE, command=["ssh"])
+            exchange.assert_not_called()
+            bridge.assert_not_called()
+        with patch.object(service, "_window_peer", return_value=True):
+            self.assertRaises(PermissionError, self.run_request, wire.SSH_WINDOW_CAPTURE)
+            for action, args in (("status", {}), ("api.start", {}), (wire.SSH_WINDOW_CAPTURE, {}),
+                                 (wire.WINDOW_CAPTURE, {"target": 1}), (wire.WINDOW_PART, {"id": "a"*32})):
+                data = dict(action=action, args=args, id="b"*32, nonce=secrets.token_hex(16), time=int(time.time()))
+                record = wire.sign(ticket, b"request:", data)
+                self.assertRaises(PermissionError, self.server.handle, wire.WINDOW_PREFIX + record)
+                self.assertRaises(PermissionError, self.server.handle, record)
+        self.ops.run.assert_not_called()
+        self.ops.status.assert_not_called()
+
+    def test_ssh_ticket_expires_and_cannot_authorize_a_later_request(self):
+        with patch.object(service, "time", wraps=time) as clock, patch.object(service, "_window_peer", return_value=True), \
+                patch.object(wire, "_window_exchange", side_effect=lambda _, record, t: self.server.handle(record)):
+            clock.monotonic.return_value = 10
+            ticket = self.ssh_ticket()
+            clock.monotonic.return_value = 41
+            self.assertRaises(PermissionError, wire.call, ticket, wire.WINDOW_CAPTURE)
+            self.assertNotEqual(ticket, self.ssh_ticket())
+            self.assertRaises(PermissionError, wire.call, ticket, wire.WINDOW_CAPTURE)
+        self.ops.run.assert_not_called()
+
+    def test_ssh_ticket_allows_only_one_worker_capture_and_its_own_chunks(self):
+        ticket = self.ssh_ticket()
+        self.ops.run.return_value = "A" * wire.WINDOW_PART_SIZE + "private-frame"
+        with patch.object(wire, "_window_exchange", side_effect=lambda _, record, t: self.server.handle(record)), \
+                patch.object(service, "_window_peer", return_value=False) as worker:
+            self.assertRaises(PermissionError, wire.call, ticket, wire.WINDOW_CAPTURE)
+            self.ops.run.assert_not_called()
+            worker.return_value = True
+            ident = wire.call(ticket, wire.WINDOW_CAPTURE)["operationId"]
+            self.done()
+            self.assertRaises(PermissionError, wire.call, ticket, wire.WINDOW_CAPTURE)
+            self.assertRaises(PermissionError, wire.call, ticket, wire.WINDOW_PART, dict(id="f"*32, offset=0))
+            args = dict(id=ident, offset=0)
+            self.assertEqual(self.run_request(wire.WINDOW_PART, args)["status"], 404)
+            worker.return_value = False
+            self.assertRaises(PermissionError, wire.call, ticket, wire.WINDOW_PART, args)
+            worker.return_value = True
+            self.assertFalse(wire.call(ticket, wire.WINDOW_PART, args)["last"])
+            args["offset"] = wire.WINDOW_PART_SIZE
+            self.assertEqual(wire.call(ticket, wire.WINDOW_PART, args)["data"], "private-frame")
+            self.assertRaises(PermissionError, wire.call, ticket, wire.WINDOW_PART, args)
+            self.assertRaises(PermissionError, wire.call, ticket, wire.WINDOW_CAPTURE)
+        self.ops.run.assert_called_once()
+        self.assertIsNone(self.server._frame)
+        self.assertIsNone(self.server._ticket)
+        receipt, = self.run_request("history")["operations"]
+        self.assertEqual((receipt["operationId"], receipt["action"], receipt["state"]),
+                         (ident, wire.SSH_WINDOW_CAPTURE, "succeeded"))
+        detail = self.run_request("operation", {"id": ident})
+        for secret in (ticket, "private-frame"):
+            self.assertNotIn(secret, json.dumps(detail))
+            self.assertNotIn(secret.encode(), self.database.read_bytes())
+
+    def test_ssh_ticket_cannot_finish_a_download_after_revocation(self):
+        ticket = self.ssh_ticket()
+        self.ops.run.return_value = "A" * (wire.WINDOW_PART_SIZE + 1)
+        with patch.object(wire, "_window_exchange", side_effect=lambda _, record, t: self.server.handle(record)), \
+                patch.object(service, "_window_peer", return_value=True):
+            ident = wire.call(ticket, wire.WINDOW_CAPTURE)["operationId"]
+            self.done()
+            self.assertFalse(wire.call(ticket, wire.WINDOW_PART, dict(id=ident, offset=0))["last"])
+            self.ops.check_identity.side_effect = PermissionError("enrollment revoked")
+            args = dict(id=ident, offset=wire.WINDOW_PART_SIZE)
+            reply = wire.call(ticket, wire.WINDOW_PART, args)
+            self.assertEqual(reply["status"], 403)
+            self.assertNotIn("data", reply)
+            self.assertIsNone(self.server._frame)
+            self.assertIsNone(self.server._ticket)
+            self.ops.check_identity.side_effect = None
+            self.assertRaises(PermissionError, wire.call, ticket, wire.WINDOW_PART, args)
 
     def test_window_download_is_single_use_signed_chunked_and_not_archived(self):
         payload = "A" * (wire.WINDOW_PART_SIZE * 2) + "nonpublic-frame"
@@ -393,6 +509,52 @@ class ProtocolTests(unittest.TestCase):
 
 @unittest.skipUnless(os.name == "nt", "Windows management actions")
 class ScopeTests(unittest.TestCase):
+    def test_ssh_pipe_requires_the_exact_windows_sid_and_reverts_impersonation(self):
+        session = self.act.cua_session
+        with patch.object(session, "adv") as adv, patch.object(session, "kernel") as kernel, \
+                patch.object(session, "sid_text", return_value=self.policy["sid"]) as sid:
+            self.assertFalse(service._account_peer(17, "S-1-5-8"))
+            adv.ImpersonateNamedPipeClient.assert_called_once_with(17)
+            adv.RevertToSelf.assert_called_once()
+            kernel.CloseHandle.assert_called_once()
+            self.assertTrue(service._account_peer(17, self.policy["sid"]))
+            adv.OpenThreadToken.return_value = False
+            self.assertFalse(service._account_peer(17, self.policy["sid"]))
+            self.assertEqual(adv.RevertToSelf.call_count, 3)
+            self.assertEqual(sid.call_count, 2)
+            adv.RevertToSelf.return_value = False
+            self.assertRaises(RuntimeError, service._account_peer, 17, self.policy["sid"])
+
+    def test_ssh_window_grant_is_separate_and_rechecks_key_revision_during_capture(self):
+        self.ops.main_widget = object()
+        self.policy["wbsmWindow"] = True
+        with patch.object(self.act.cua_runtime, "supported", return_value=True), \
+                patch.object(self.act.cua_session, "grant_revision", return_value="old") as revision, \
+                patch.object(self.ops, "check_identity"), \
+                patch.object(self.act.cua_session, "capture_main_window") as capture:
+            self.ops.validate(wire.WINDOW_CAPTURE, {})
+            self.assertNotIn(wire.SSH_WINDOW_CAPTURE, self.ops.available())
+            self.policy.update(wbsmWindow=False, sshWindowRevision="old")
+            self.assertNotIn(wire.WINDOW_CAPTURE, self.ops.available())
+            self.ops.validate(wire.SSH_WINDOW_CAPTURE, {})
+            self.assertRaises(ValueError, self.ops.validate, wire.SSH_WINDOW_CAPTURE, {"window": 123})
+            with patch.object(self.act, "approvals_required", return_value=True):
+                self.assertNotIn(wire.SSH_WINDOW_CAPTURE, self.ops.available())
+            with patch.object(self.ops, "maintenance", return_value=True):
+                self.assertNotIn(wire.SSH_WINDOW_CAPTURE, self.ops.available())
+
+            def revoke(widget, authorize):
+                self.assertIs(widget, self.ops.main_widget)
+                revision.return_value = "changed"
+                authorize()
+
+            capture.side_effect = revoke
+            self.assertRaises(PermissionError, self.ops.run, wire.SSH_WINDOW_CAPTURE, {}, Mock())
+            capture.assert_called_once()
+            self.assertNotIn(wire.SSH_WINDOW_CAPTURE, self.ops.available())
+            revision.side_effect = OSError()
+            self.assertNotIn(wire.SSH_WINDOW_CAPTURE, self.ops.available())
+
     def test_main_window_requires_explicit_consent_current_owner_and_zero_arguments(self):
         ops = self.act.Operations(self.core, self.policy, main_widget=1)
         with patch.object(self.act.cua_runtime, "supported", return_value=True), \

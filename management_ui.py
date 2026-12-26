@@ -9,10 +9,10 @@ import time
 import tkinter as tk
 from tkinter import messagebox, ttk
 
-from management_client import WINDOW_CAPTURE
+from management_client import WINDOW_ACTIONS
 from management_service import Enrollment, Service
 from management_actions import (Operations, approved_directory, approved_targets, custom_api,
-                                confirmed_default_api, approvals_required)
+                                confirmed_default_api, approvals_required, ssh_window_allowed)
 import cua_session
 import remote_access as ra
 from managed_dialog import ManagedDialog
@@ -48,7 +48,7 @@ class Management:
 
     def configure(self, settings, *, rotate=False):
         if (self.service and self.service.active and
-                self.service.last_event != WINDOW_CAPTURE):
+                self.service.last_event not in WINDOW_ACTIONS):
             raise RuntimeError("请等待当前操作完成。 / Wait for the active operation.")
         saved = self.store.save(settings, rotate=rotate)
         self.close()
@@ -77,6 +77,7 @@ class Management:
             return None
         return {"instance": self.store.instance, "transport": "SSH", "keyEnvironment": "WBSM_MANAGEMENT_KEY",
                 "wbsmWindowGranted": self.settings.get("wbsmWindow") is True,
+                "sshWindowGranted": ssh_window_allowed(self.settings),
                 "enrollCommand": "python remote_cli.py <alias> --enroll -",
                 "statusCommand": "python remote_cli.py <alias> --manage status",
                 "operationsCommand": "python remote_cli.py <alias> --manage history",
@@ -167,15 +168,23 @@ def show(manager, parent, account, tr, changed):
     keys = top.variable(tk.BooleanVar, bool(saved.get("keys")))
     updates = top.variable(tk.BooleanVar, bool(saved.get("updates")))
     main_view = top.variable(tk.BooleanVar, saved.get("wbsmWindow") is True)
+    ssh_view = top.variable(tk.BooleanVar, ssh_window_allowed(saved))
+    try:
+        revision = cua_session.grant_revision()
+    except OSError:
+        revision = None
     ttk.Checkbutton(basic, text=tr("允许添加和撤销 SSH 公钥（保留最后一把）", "Allow SSH key changes (keep the last key)"),
                     variable=keys).pack(anchor="w")
     ttk.Checkbutton(basic, text=tr("允许请求 WBSM 官方更新", "Allow official WBSM update requests"),
                     variable=updates).pack(anchor="w")
-    ttk.Checkbutton(basic, text=tr("允许通过 API 截取本实例主窗口（仅查看）",
-                                   "Allow read-only snapshots of this WBSM window via API"),
-                    variable=main_view).pack(anchor="w", pady=(5, 0))
-    label(basic, "保存后持有管理密钥和 API 主密钥的控制端可按需查看主窗口，包括任务、地址和日志。取消勾选并保存可撤销。不共享其他窗口。",
-          "After saving, a controller with both keys can see this main window, including tasks, addresses and logs. Uncheck and save to revoke. Other windows are excluded.")
+    ttk.Checkbutton(basic, text=tr("允许 SSH 账号通过 API 截取本实例主窗口（仅查看）",
+                                   "Allow SSH account + local API to view this WBSM window"),
+                    variable=ssh_view).pack(anchor="w", pady=(5, 0))
+    ttk.Checkbutton(basic, text=tr("允许管理密钥通过 API 截取本实例主窗口（仅查看）",
+                                   "Allow management key + API to view this WBSM window"),
+                    variable=main_view).pack(anchor="w")
+    label(basic, "两种方式任选，均需 API 主密钥。SSH 方式适用于该账号的所有登录，公钥变更后需重新授权。截图含任务、地址和日志。取消勾选并保存可撤销。",
+          "Choose either method. Both need the primary API key. SSH covers all logins to this account until its keys change. Images may show tasks, addresses and logs. Uncheck and save to revoke.")
     label(tunnel, "允许中转的目标，每行一个主机名或 IPv4 和端口，如 linux.example.com:22。留空禁止远程调整转发。保存管理范围不会立即修改 SSH。",
           "Enter one allowed host:port per line, e.g. linux.example.com:22. Leave empty to disallow remote forwarding changes. Saving this scope does not modify SSH.")
     targets = tk.Text(tunnel, height=6, width=54, wrap="none")
@@ -306,11 +315,18 @@ def show(manager, parent, account, tr, changed):
             for item in grants:
                 if approved_directory(item["path"], manager.core.CONFIG_PATH.parent)["identity"] != item["identity"]:
                     raise ValueError(tr("目录已变化，请重新选择。", "A directory changed. Select it again."))
+            if ssh_view.get() and (not isinstance(revision, str) or revision != cua_session.grant_revision()):
+                raise ValueError(tr("公钥授权已变化或无法核对，请重新打开远程管理。", "SSH enrollment changed or unavailable. Reopen Remote management."))
             manager.configure(dict(account=account, sid=cua_session.account_sid(account), keys=keys.get(),
                                    updates=updates.get(), forwarding=values, ports=sorted(set(map(int, ports_text))),
-                                   directories=grants, wbsmWindow=main_view.get()), rotate=renew or bool(manager.fault))
-            note.set(tr("请单独复制管理密钥，保存在控制端的 WBSM_MANAGEMENT_KEY 中。接入提示词不包含它。",
-                        "Copy the management key separately to WBSM_MANAGEMENT_KEY on the controller. It is excluded from AI handoffs."))
+                                   directories=grants, wbsmWindow=main_view.get(),
+                                   sshWindowRevision=revision if ssh_view.get() else None), rotate=renew or bool(manager.fault))
+            if ssh_view.get():
+                note.set(tr("已授权 SSH 账号截图。关闭本工具的对话框并保持主窗口可见，截图无需管理密钥。",
+                            "SSH snapshots enabled. Close WBSM dialogs and keep the main window visible. No management key needed for SSH snapshots."))
+            else:
+                note.set(tr("请单独复制管理密钥，保存在控制端的 WBSM_MANAGEMENT_KEY 中。接入提示词不包含它。",
+                            "Copy the management key separately to WBSM_MANAGEMENT_KEY on the controller. It is excluded from AI handoffs."))
             finish()
         except (ValueError, RuntimeError, OSError) as exc:
             note.set(str(exc))

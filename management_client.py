@@ -24,6 +24,11 @@ MAX_RESPONSE = 60000
 CLOCK_SKEW = 120
 PIPE_PREFIX = "wbsm-maintenance-"
 WINDOW_CAPTURE = "desktop.wbsm.screenshot"
+SSH_WINDOW_CAPTURE = "desktop.wbsm.ssh"
+WINDOW_ACTIONS = (WINDOW_CAPTURE, SSH_WINDOW_CAPTURE)
+WINDOW_TICKET = re.compile(r"wbsm-w1-([a-f0-9]{20})-([A-Za-z0-9_-]{43})")
+WINDOW_ISSUE = b"wbsm-ssh-window-v1"
+WINDOW_PREFIX = b"wbsm-window:"
 WINDOW_PART = "desktop.wbsm.frame"
 # Both the frame and the signed envelope use base64. Keep each envelope under
 # MAX_RESPONSE and the existing 64 KiB named pipe limit.
@@ -173,7 +178,10 @@ def _window_exchange(instance, record, timeout):
 
 
 def call(key, action, args=None, *, operation_id=None, command=None, timeout=18):
-    instance = key_instance(key)
+    ticket = WINDOW_TICKET.fullmatch(key) if isinstance(key, str) else None
+    if ticket and action not in (WINDOW_CAPTURE, WINDOW_PART):
+        raise PermissionError("A window ticket cannot manage WBSM.")
+    instance = ticket[1] if ticket else key_instance(key)
     if not isinstance(action, str) or not ACTION.fullmatch(action):
         raise ValueError("Invalid management action.")
     if args is None:
@@ -191,10 +199,12 @@ def call(key, action, args=None, *, operation_id=None, command=None, timeout=18)
     if action in (WINDOW_CAPTURE, WINDOW_PART):
         if command is not None:
             raise PermissionError("Use the authenticated WBSM window API.")
-        reply = _window_exchange(instance, record, timeout)
+        reply = _window_exchange(instance, (WINDOW_PREFIX if ticket else b"") + record, timeout)
     else:
         reply = _bridge_exchange(command, instance, record, timeout, request)
     if reply == b"denied":
+        if ticket:
+            raise PermissionError("SSH window authorization denied or expired.")
         raise PermissionError("Management key rejected. Check the saved key for this instance.")
     if len(reply) > MAX_RESPONSE:
         raise ValueError("Management response too large.")
@@ -257,7 +267,10 @@ def local_worker(root, stdin, stdout):
     try:
         payload = json.loads(stdin.readline(32769))
         key = payload["key"]
-        if key_instance(key) != instance_id(root):
+        ticket = WINDOW_TICKET.fullmatch(key) if isinstance(key, str) else None
+        if ticket and payload.get("action") != WINDOW_CAPTURE:
+            raise PermissionError("Invalid window ticket scope.")
+        if (ticket[1] if ticket else key_instance(key)) != instance_id(root):
             raise PermissionError("The management key belongs to another instance.")
         if payload["action"] == WINDOW_CAPTURE:
             if set(payload) - {"key", "id", "action", "args"} or payload.get("args", {}) != {}:
