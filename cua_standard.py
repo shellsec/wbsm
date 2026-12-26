@@ -271,18 +271,30 @@ def can_interact(elevated):
         return False
 
 
-def standard_target(pid):
+def target_restriction(pid):
+    """Explain an ordinary-window denial locally. No token or account data leaves the desktop."""
     handle = kernel.OpenProcess(0x1000, False, pid)  # QUERY_LIMITED_INFORMATION
     if not handle:
-        return False
+        return "cannot-verify"
     try:
         with process_token(handle) as token, process_token(kernel.GetCurrentProcess()) as own:
-            validate_worker(own, token)
-            return True
+            try:
+                validate_worker(own, token)
+            except PermissionError:
+                if not same_session_user(own, token):
+                    return "different-session"
+                if number(token, 20):  # TokenElevation
+                    return "elevated"
+                return "restricted"
+            return ""
     except OSError:
-        return False
+        return "cannot-verify"
     finally:
         kernel.CloseHandle(handle)
+
+
+def standard_target(pid):
+    return target_restriction(pid) == ""
 
 
 class Startup(c.Structure):

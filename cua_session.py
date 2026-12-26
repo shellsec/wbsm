@@ -187,11 +187,11 @@ def session_inventory(account, share):
     return data
 
 
-def _window_unavailable(hwnd, title):
+def _window_unavailable(hwnd, title, *, for_picker=False):
     """Mirror Cua's Win32 title filter and require a currently capturable frame."""
     if not title.strip():
         return "untitled"
-    if user.IsIconic(hwnd):
+    if not for_picker and user.IsIconic(hwnd):
         return "minimized"
     bounds, cloaked = w.RECT(), w.DWORD()
     if (not user.GetWindowRect(hwnd, c.byref(bounds)) or bounds.right <= bounds.left
@@ -202,7 +202,7 @@ def _window_unavailable(hwnd, title):
     return ""
 
 
-def windows(query="", *, counts=None):
+def windows(query="", *, counts=None, for_picker=False):
     if psutil is None:
         raise RuntimeError("共享应用需要 psutil / Install psutil for app sharing")
     found = {}
@@ -214,7 +214,7 @@ def windows(query="", *, counts=None):
             user.GetWindowThreadProcessId(hwnd, c.byref(pid))
             if pid.value and pid.value != os.getpid() and pid.value not in found:
                 user.GetWindowTextW(hwnd, title, len(title))
-                reason = _window_unavailable(hwnd, title.value)
+                reason = _window_unavailable(hwnd, title.value, for_picker=for_picker)
                 if reason:
                     if counts is not None:
                         counts[reason] = counts.get(reason, 0) + 1
@@ -459,12 +459,14 @@ class Request:
         self.done.set()
 
 
-def session_apps(*, counts=None):
+def session_apps(*, counts=None, for_picker=False):
     """Freeze the set on the local enable click. A restarted process needs fresh consent."""
     apps = {}
     if counts is not None:
         counts.update(excluded=0, restricted=0, minimized=0, untitled=0, hidden=0)
-    for process, _ in (windows(counts=counts) if counts is not None else windows()):
+    visible = windows(counts=counts, for_picker=True) if for_picker else (
+        windows(counts=counts) if counts is not None else windows())
+    for process, _ in visible:
         try:
             if process.name().casefold() in {
                 "wbsm.exe", "cmd.exe", "powershell.exe", "powershell_ise.exe", "pwsh.exe",

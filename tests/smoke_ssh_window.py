@@ -43,7 +43,8 @@ class InventoryDemo {
         int w, int h, IntPtr owner, IntPtr menu, IntPtr instance, IntPtr data);
     [STAThread] static void Main(string[] args) {
         Form form = new Form { Text="Inventory Demo", Width=640, Height=410 };
-        if (args.Length != 0) {
+        if (args.Length != 0 && args[0] == "other") form.Text = "Other Sample";
+        if (args.Length != 0 && args[0] == "helper") {
             // WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE. This helper has no pixels or title.
             var helper = CreateWindowEx(0x08000080, "STATIC", "", 0x90000000, 0, 0, 0, 0,
                 IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
@@ -60,8 +61,8 @@ class InventoryDemo {
 """,encoding="utf8")
     compiler = Path(os.environ["WINDIR"]) / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
     subprocess.run([str(compiler),"/nologo","/target:winexe","/out:"+str(program),str(source)],check=True)
-    def launch(*, duplicate=False, helper=False):
-        process = subprocess.Popen([str(program)] + (["helper"] if helper else []))
+    def launch(*, duplicate=False, helper=False, other=False):
+        process = subprocess.Popen([str(program)] + (["helper"] if helper else ["other"] if other else []))
         stack.callback(stop,process)
         for _ in range(45):
             time.sleep(.2)
@@ -105,7 +106,20 @@ def check(ssh, archive=None, native=False, no_listener=False, apps=False):
                 import app_snapshots
                 launch = fixture_app(work,stack)
                 target, candidate = launch(helper=True)
-                entry = app_snapshots.enroll(candidate,cs.grant_revision())
+                handle = cs.w.HWND(candidate[1])
+                cs.user.ShowWindow(handle, 6)  # SW_MINIMIZE our own disposable fixture
+                assert cs.user.IsIconic(handle)
+                assert target.pid not in cs.session_apps()
+                rows = [e for e in app_snapshots.candidates() if e[0].pid == target.pid]
+                assert len(rows) == 1, "Minimized ordinary window missing from picker"
+                entry = app_snapshots.enroll(rows[0],cs.grant_revision())
+                try:
+                    app_snapshots.resolve(entry)
+                except RuntimeError as exc:
+                    assert str(exc) == "minimized", exc
+                else:
+                    raise AssertionError("Minimized window should not be capturable")
+                print("Approved minimized test app locally. Capture remains unavailable until restored.")
                 policy["appSnapshots"] = [entry]
                 grant = entry["id"]
             store.save(policy)
@@ -212,6 +226,8 @@ def check(ssh, archive=None, native=False, no_listener=False, apps=False):
                     row = reply["applications"][0]
                     assert row["app"] == "InventoryDemo.exe" and row["grant"] == grant
                     return row["state"]
+                assert status()=="minimized"
+                cs.user.ShowWindow(handle, 9)  # SW_RESTORE
                 assert status()=="ready"
                 args.wbsm_screenshot=work/"approved.png"
                 assert remote_cli._window_api(args,profile,"pause",grant)["changed"]
@@ -234,6 +250,17 @@ def check(ssh, archive=None, native=False, no_listener=False, apps=False):
                 duplicate,_ = launch(duplicate=True)
                 assert status()=="multiple-windows"
                 stop(duplicate)
+                assert status()=="ready"
+                second, other = launch(other=True)
+                assert other[4] == "Other Sample"
+                assert not app_snapshots.matches_entry(entry, other)
+                assert app_snapshots.resolve(entry)[0].pid == target.pid
+                try:
+                    app_snapshots.resolve(dict(entry, exactWindow=False))
+                except RuntimeError as exc:
+                    assert str(exc) == "multiple-windows"
+                else:
+                    raise AssertionError("Legacy single-window grant was expanded")
                 assert status()=="ready"
                 print("App list, pause, resume, restart, missing and duplicate windows OK")
                 shot = remote_cli._wbsm_screenshot(args,profile,grant)

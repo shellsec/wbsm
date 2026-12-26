@@ -103,7 +103,10 @@ def check(snapshot=lambda name, dialog: None):
         notebook.select(4)
         entries = [(None,1,"DemoOne.exe","DemoClass","Demo One"),(None,2,"DemoTwo.exe","DemoClass","Demo Two")]
         def enroll(entry,revision):
-            return dict(id=f"{entry[1]:016x}", name=entry[2], path=entry[2], revision=revision, paused=False)
+            if entry[1] == 3:
+                raise RuntimeError("window-changed")
+            return dict(id=f"{entry[1]:016x}", name=entry[2], path=entry[2], revision=revision, paused=False,
+                        titleId=app_snapshots._title_id(entry[4]), windowClass=entry[3])
         available = []
         rejected = set()
         def scan(*, blocked=None):
@@ -116,14 +119,18 @@ def check(snapshot=lambda name, dialog: None):
             choices = next(w for w in widgets(picker) if isinstance(w, ttk.Treeview))
             assert "未检测到应用窗口" in str(choices.item(choices.get_children()[0],"values"))
             assert button("全选").instate(["disabled"])
-            rejected.update({("ClosedDemo.exe","minimized"),("PrivateDemo.exe","protected")})
+            rejected.update({("ClosedDemo.exe","minimized"),("PrivateDemo.exe","protected"),
+                             ("iOA.exe","security-client"), ("AdminDemo.exe","elevated"),
+                             ("Dialog.exe","dialog"), ("SessionDemo.exe","different-session")})
             click("刷新")
-            assert len(choices.get_children()) == 2, "Empty picker hides the reasons for rejected apps"
+            assert len(choices.get_children()) == len(rejected), "Empty picker hides the reasons for rejected apps"
             assert any("最小化" in str(choices.item(row,"values")) for row in choices.get_children())
             assert button("添加选中").instate(["disabled"])
+            assert button("添加全部").instate(["disabled"])
+            assert any("安全客户端" in str(choices.item(row,"values")) for row in choices.get_children())
             available.extend(entries)
             click("刷新")
-            assert len(choices.get_children())==4
+            assert len(choices.get_children())==len(rejected)+len(entries)
             click("全选")
             assert len(choices.selection())==2
             choices.selection_add(choices.get_children()[-1])
@@ -133,10 +140,24 @@ def check(snapshot=lambda name, dialog: None):
             assert add.instate(["!disabled"])
             click("取消全选")
             assert add.instate(["disabled"])
-            click("全选")
-            with patch.object(ui.messagebox,"askyesno",return_value=True) as ask:
-                click("添加选中")
+            with patch.object(ui.messagebox,"askyesno",return_value=False) as ask:
+                click("添加全部")
+                ask.assert_called_once()
+                assert not choices.selection()
+            available.append((None,3,"Closing.exe","DemoClass","Closing"))
+            click("刷新")
+            with patch.object(ui.messagebox,"askyesno",return_value=True) as ask, \
+                    patch.object(ui.messagebox,"showwarning") as warning:
+                click("添加全部")
                 assert all(e[2] in ask.call_args.args[1] for e in entries)
+                assert all(name not in ask.call_args.args[1] for name,_ in rejected)
+                assert "Closing.exe" in warning.call_args.args[1]
+            available.pop()
+            click("添加应用")
+            assert button("添加全部").instate(["disabled"])
+            picker = button("添加全部").winfo_toplevel()
+            picker.tk.call(picker.protocol("WM_DELETE_WINDOW"))
+            root.update()
         assert not manager.settings
         click("全选")
         click("暂停选中")

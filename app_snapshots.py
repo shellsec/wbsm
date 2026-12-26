@@ -23,8 +23,11 @@ _PRIVATE = re.compile(
     r"password|passkey|credential|authenticat|verification code|sign[\s-]?in|log[\s-]?in|"
     r"qr[\s-]?code|(?:^|\W)(?:mfa|otp|2fa|sso|ioa)(?:$|\W)|"
     r"登录|登陆|二维码|扫码|口令|密码|凭据|验证码|身份验证|安全认证|令牌|密钥", re.I)
+# Avoid treating the end of "audio" or "studio" plus the next word's
+# initial "A" as the name of a security client.
+_SECURITY_CLIENT = re.compile(r"(?<!aud)(?<!stud)ioa", re.I)
 _EXCLUDED = re.compile(
-    r"ioa|keepass|bitwarden|1password|authenticator|credential|logonui|securityhealth|"
+    r"keepass|bitwarden|1password|authenticator|credential|logonui|securityhealth|"
     r"chrome|msedge|firefox|brave|^opera(?:_gx)?\.exe$|iexplore|vivaldi|browser|webview|"
     r"mstsc|msrdc|rdclient|teamviewer|anydesk|rustdesk|todesk|sunlogin|"
     r"powershell|terminal|putty|conhost|^(?:pwsh|cmd|wscript|cscript|rundll32|"
@@ -32,9 +35,18 @@ _EXCLUDED = re.compile(
 _NAME = re.compile(r"[\w .()+-]{1,72}\.exe", re.I)
 
 
+def name_restriction(name):
+    if not isinstance(name, str) or not _NAME.fullmatch(name):
+        return "protected"
+    if _SECURITY_CLIENT.search(name):
+        return "security-client"
+    if _EXCLUDED.search(name) or _PRIVATE.search(name):
+        return "protected"
+    return ""
+
+
 def safe_name(name):
-    return (isinstance(name, str) and bool(_NAME.fullmatch(name))
-            and not _EXCLUDED.search(name) and not _PRIVATE.search(name))
+    return not name_restriction(name)
 
 
 def _windows():
@@ -70,26 +82,28 @@ def _app_frames(handles):
     return [handle for handle in handles if not _empty_helper(handle)]
 
 
-def _window(process, frames):
+def _window(process, frames, *, for_picker=False):
     if len(frames) != 1:
         raise RuntimeError("multiple-windows")
     handle = frames[0]
     hwnd = w.HWND(handle)
     title, cls = c.create_unicode_buffer(512), c.create_unicode_buffer(128)
     count = cs.user.GetWindowTextW(hwnd, title, len(title))
-    reason = cs._window_unavailable(hwnd, title.value)
+    reason = cs._window_unavailable(hwnd, title.value, for_picker=for_picker)
     if reason:
         raise RuntimeError(reason)
     pid = w.DWORD()
     cs.user.GetWindowThreadProcessId(hwnd, c.byref(pid))
     if _PRIVATE.search(title.value):
         raise PermissionError("protected")
-    if (pid.value != process.pid or not process.is_running() or not cs.standard.standard_target(process.pid)
-            or not cs.user.IsWindowEnabled(hwnd) or not cs.user.IsWindowVisible(hwnd)
-            or not 0 < count < len(title)-1
-            or not cs.user.GetClassNameW(hwnd, cls, len(cls)) or cls.value == "#32770"
-            or cs.user.GetWindow(hwnd, 4)):  # GW_OWNER, e.g. an owned dialog
-        raise PermissionError("restricted")
+    if (pid.value != process.pid or not process.is_running() or not cs.user.IsWindowVisible(hwnd)
+            or not 0 < count < len(title)-1 or not cs.user.GetClassNameW(hwnd, cls, len(cls))):
+        raise PermissionError("cannot-verify")
+    restriction = cs.standard.target_restriction(process.pid)
+    if restriction:
+        raise PermissionError(restriction)
+    if not cs.user.IsWindowEnabled(hwnd) or cls.value == "#32770" or cs.user.GetWindow(hwnd, 4):
+        raise PermissionError("dialog")
     return handle, cls.value, title.value
 
 
@@ -116,6 +130,23 @@ def _digest(path):
     return digest.hexdigest()
 
 
+def _distinct_windows(matches):
+    """Keep exact, unambiguous titles, including across separate Notepad processes."""
+    by_title = {}
+    for proc, frames in matches:
+        for handle in frames:
+            title = c.create_unicode_buffer(512)
+            count = cs.user.GetWindowTextW(w.HWND(handle), title, len(title))
+            if count and count < len(title)-1 and title.value.strip():
+                by_title.setdefault(_title_id(title.value), []).append((proc, handle))
+    return by_title
+
+
+def matches_entry(saved, entry):
+    return (saved["path"].casefold() == entry[2].casefold()
+            and saved["windowClass"] == entry[3] and saved["titleId"] == _title_id(entry[4]))
+
+
 def candidates(*, blocked=None):
     """Local picker only. Ineligible rows never carry a title, path or window handle."""
     def reject(name, reason):
@@ -129,7 +160,7 @@ def candidates(*, blocked=None):
         reject("", "desktop-locked")
         return []
     try:
-        eligible = cs.session_apps()
+        eligible = cs.session_apps(for_picker=True)
         owner = cs.psutil.Process().username().casefold()
     except cs.psutil.Error:
         reject("", "inventory-unavailable")
@@ -144,9 +175,10 @@ def candidates(*, blocked=None):
             if proc.username().casefold() != owner:
                 continue
             name = proc.name()
-            if not safe_name(name):
+            restriction = name_restriction(name)
+            if restriction:
                 if any(cs.user.GetWindowTextLengthW(w.HWND(h)) for h in frames):
-                    reject(name, "protected")
+                    reject(name, restriction)
                 continue
             path = proc.exe()
             groups.setdefault(os.path.normcase(path), []).append((proc, path, frames))
@@ -154,35 +186,45 @@ def candidates(*, blocked=None):
             reject("", "cannot-verify")
     entries = []
     for group in groups.values():
-        proc, path, frames = group[0]
+        path = group[0][1]
         name = Path(path).name
-        if len(group) != 1 or len(frames) != 1:
-            reject(name, "multiple-windows")
-            continue
-        try:
-            _file(path)
-            hwnd, cls, title = _window(proc, frames)
-            if eligible.get(proc.pid) != proc:
-                reject(name, "restricted")
-                continue
-            entries.append((proc, hwnd, path, cls, title))
-        except (cs.psutil.Error, OSError, ValueError, RuntimeError) as exc:
-            reason = str(exc)
-            reject(name, reason if reason in {"protected", "minimized", "hidden", "untitled", "restricted"}
-                   else "cannot-verify")
+        if len(group) == 1 and len(group[0][2]) == 1:
+            targets = [(group[0][0], group[0][2][0], None)]
+        else:
+            distinct = _distinct_windows((p, frames) for p, _, frames in group)
+            targets = [(rows[0][0], rows[0][1], key) for key, rows in distinct.items() if len(rows) == 1]
+            if not targets or len(targets) < len(distinct):
+                reject(name, "multiple-windows")
+        for proc, handle, key in targets:
+            try:
+                _file(path)
+                hwnd, cls, title = _window(proc, [handle], for_picker=True)
+                if key and key != _title_id(title):
+                    reject(name, "cannot-verify")
+                    continue
+                if eligible.get(proc.pid) != proc:
+                    reject(name, "restricted")
+                    continue
+                entries.append((proc, hwnd, path, cls, title))
+            except (cs.psutil.Error, OSError, ValueError, RuntimeError) as exc:
+                reason = str(exc)
+                reject(name, reason if reason in {"protected", "minimized", "hidden", "untitled", "restricted",
+                                                  "dialog", "different-session", "elevated"}
+                       else "cannot-verify")
     return sorted(entries, key=lambda item: item[2].casefold())
 
 
 def enroll(entry, revision):
     proc, hwnd, path, cls, title = entry
     if (not cs.desktop_open() or revision != cs.grant_revision()
-            or proc.exe() != path or _window(proc, _app_frames(_windows().get(proc.pid, []))) != (hwnd, cls, title)):
+            or proc.exe() != path
+            or _window(proc, [hwnd], for_picker=True) != (hwnd, cls, title)):
         raise PermissionError("Application changed. Refresh the list.")
     if not isinstance(revision, str) or not safe_name(Path(path).name):
         raise PermissionError("restricted")
     saved = dict(id=secrets.token_hex(8), name=Path(path).name, path=path, sha256=_digest(path),
-                 titleId=_title_id(title), windowClass=cls, revision=revision, paused=False)
-    if resolve(saved)[:2] != (proc, hwnd):
+                 titleId=_title_id(title), windowClass=cls, revision=revision, paused=False, exactWindow=True)
+    if resolve(saved, for_picker=True)[:2] != (proc, hwnd):
         raise PermissionError("window-changed")
     return saved
 
@@ -199,7 +241,7 @@ def authorized(policy, grant):
     return entry
 
 
-def resolve(entry, *, verify_binary=False):
+def resolve(entry, *, verify_binary=False, for_picker=False):
     if not cs.desktop_open():
         raise RuntimeError("desktop-locked")
     matches = []
@@ -217,11 +259,19 @@ def resolve(entry, *, verify_binary=False):
             continue
     if not matches:
         raise RuntimeError("not-open")
-    if len(matches) != 1:
-        raise RuntimeError("multiple-windows")
-    process, frames = matches[0]
+    if len(matches) == 1 and len(matches[0][1]) == 1:
+        process, frames = matches[0]
+    else:
+        # Preserve the single-window rule for grants from older versions.
+        if entry.get("exactWindow") is not True:
+            raise RuntimeError("multiple-windows")
+        found = _distinct_windows(matches).get(entry["titleId"], [])
+        if len(found) != 1:
+            raise RuntimeError("multiple-windows" if found else "window-changed")
+        process, handle = found[0]
+        frames = [handle]
     try:
-        hwnd, cls, title = _window(process, frames)
+        hwnd, cls, title = _window(process, frames, for_picker=for_picker)
         if cls != entry["windowClass"] or _title_id(title) != entry["titleId"]:
             raise RuntimeError("window-changed")
         stamp = _file(entry["path"])
