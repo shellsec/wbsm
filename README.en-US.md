@@ -211,7 +211,18 @@ Send a unique `id` of 32 lowercase hexadecimal characters for each new operation
 
 ### Built-in Cua desktop tool
 
-**Capture a business application.** Open a titled, standard-user window on the target desktop and restore it if minimized. For screenshots, choose **More → View only**. Check the eligible apps shown in WBSM, then choose **Allow viewing & copy Codex command**. The agent searches within this grant with `find_app`, requests `view` through `request_app` and captures the selected app with `computer({})`. You can reconnect to the same app while the grant is active.
+**Approve ordinary apps once and request individual screenshots**
+
+1. Install Cua and enable SSH and authenticated local API access on the target. Open **Remote Access → Remote management → App snapshots → Add apps**. Choose one or more standard-user apps. **Select all** selects this list only. **Clear selection** resets it. Review the count and names, click **Add selected**, then **Save scope** or **Enable management** on first use.
+2. Close both dialogs. Keep WBSM, the API and the application running on a signed-in, unlocked desktop with the target visible and restored. Grants survive restarts. The executable path and contents, window class and title, and SSH key enrollment must still match. Multiple windows of the same app block capture.
+3. Use the enrolled alias and `WBSM_API_KEY` on the controller. Run `python remote_cli.py office --app-snapshots`, identify the requested app with state `ready`, then run `python remote_cli.py office --app-screenshot <grant> app.png` with a new filename. A four-second notice on the target lets the operator cancel. No per-request click is needed. Only the controller saves the image. Audit receipts omit images.
+4. The saved list also supports **Select all**. Save after pausing, resuming or revoking grants. Use `--pause-app-screenshot <grant>` and `--resume-app-screenshot <grant>` for API pauses. Only the local operator can lift a local pause or add a revoked app again.
+
+Each instance supports up to 32 grants. New apps are never selected automatically. All keys for the enrolled SSH account share these permissions. Content can change without a title change. Select only stable, non-sensitive windows. Browsers, terminals, login prompts and elevated windows are excluded. This read-only scope is separate from WBSM main-window access and temporary control.
+
+The CLI obtains a single-use SSH proof bound to the action and grant for the target's loopback API. It uses `POST /remote-access/desktop/apps` and `POST /remote-access/desktop/apps/{grant}/{screenshot|pause|resume}`. Only saved grants are listed. The API cannot add apps, select a process or capture the entire desktop.
+
+**Temporary app sharing.** Open a titled, standard-user window on the target desktop and restore it if minimized. For screenshots, choose **More → View only**. Check the eligible apps shown in WBSM, then choose **Allow viewing & copy Codex command**. The agent searches within this grant with `find_app`, requests `view` through `request_app` and captures the selected app with `computer({})`. You can reconnect to the same app while the grant is active.
 
 **Not shared · No eligible window** means WBSM created no connection and opened no test window. Check for a tray-only, hidden or elevated app. With management access, `desktop.info` reports counts in `applicationCounts`. Executable names in the preview stay on the target and the handoff omits window titles.
 
@@ -244,7 +255,7 @@ Both endpoints require a direct loopback connection on the target. The client au
 | `listenerState: retrying` or `failed` | Wait during recovery without replaying requests. On failure, check `listenerReason` and the target's Remote management panel. |
 | `windowGrant: not-granted` or `keys-changed` | Have the owner verify the SSH account and keys before granting access and saving. |
 | `windowGrant: saved` | The grant is saved. Continue with the window check. |
-| `applicationShare: off` | No other app is shared. The main window grant still works independently. |
+| `applicationShare: off` | Temporary sharing is off. Saved app grants are independent. The main window grant still works independently. |
 
 The client obtains a single-use credential over SSH and calls `POST /remote-access/desktop/wbsm/screenshot`. WBSM uses Cua first. Only a driver communication failure can trigger native Windows Graphics Capture on supported 64-bit systems running Windows 10 build 18362 or later. Both methods stop on a locked desktop, an open WBSM dialog or denied access. The target keeps no image. The PNG may show tasks, addresses and logs. Existing management-key access has a separate opt-in.
 

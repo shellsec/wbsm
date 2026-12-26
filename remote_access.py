@@ -509,6 +509,11 @@ def _connection_handoff(connection, detected_public_ip=None, *, tailscale=None, 
             "只返回本实例主窗口，不能改截其他应用或用测试图替代。")
     elif management and management.get("sshWindowState") == "keys-changed":
         access_help += "SSH 公钥已变更或无法核实。需要在本机重新确认主窗口截图授权。"
+    if management and management.get("appSnapshots"):
+        access_help += (
+            "普通应用截图请用已登记的 SSH 别名和本机 API 主密钥 WBSM_API_KEY，运行 python remote_cli.py <alias> --app-snapshots。"
+            "只在用户明确要求且 grant 对应的应用唯一、状态为 ready 时，执行 python remote_cli.py <alias> --app-screenshot <grant> app.png。"
+            "本机有取消提示。不要截取登录、验证码或敏感内容。暂停或撤销后停止，不自行恢复或改截其他窗口。")
     if management and management.get("wbsmWindowGranted") is True:
         access_help += (
             "管理密钥另有独立的主窗口授权，仅在用户指定该方式时使用。先核对 status 的 desktop.wbsm.screenshot，"

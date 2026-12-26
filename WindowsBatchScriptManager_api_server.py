@@ -105,7 +105,7 @@ from pathlib import Path
 try:
     from version import __version__
 except ImportError:
-    __version__ = "1.3.98"
+    __version__ = "1.3.99"
 
 ROOT = Path(__file__).resolve().parent
 # 主程序：有 main.py 时用当前 Python 跑 CLI，避免拉起需 UAC 的 GUI exe（WinError 740）
@@ -756,6 +756,9 @@ _confirmed_local_default = ContextVar("wbsm_confirmed_local_default", default=Fa
 _management_slots = threading.BoundedSemaphore(2)
 _capture_slot = threading.BoundedSemaphore(1)
 _window_slot = threading.BoundedSemaphore(1)
+_APP_LIST = "desktop.apps.list"
+_APP_CAPTURE = "desktop.apps.screenshot"
+_APP_CONTROLS = ("desktop.apps.pause", "desktop.apps.resume")
 _WINDOW_ACTION = "desktop.wbsm.screenshot"
 _WINDOW_ROUTE = "/remote-access/desktop/wbsm/screenshot"
 _WINDOW_CONTROLS = ("desktop.wbsm.pause", "desktop.wbsm.resume")
@@ -869,7 +872,7 @@ def management_available():
 
 
 def management_request(body, *, window=False, window_ticket=None):
-    """The SSH credential can only be used by the dedicated main-window endpoint."""
+    """The SSH proof is for one dedicated window endpoint and one target."""
     if window_ticket is not None:
         if (not window or not _can_test_capture() or _management_key.get() is not None
                 or not re.fullmatch(r"wbsm-w1-[a-f0-9]{20}-[A-Za-z0-9_-]{43}", window_ticket)):
@@ -882,9 +885,19 @@ def management_request(body, *, window=False, window_ticket=None):
             not isinstance(body.get("action"), str) or not isinstance(body.get("args", {}), dict)):
         raise HTTPException(status_code=400, detail="Expected action, optional args object and optional operation id.")
     action = body["action"]
-    if action in _WINDOW_CONTROLS and not window_ticket:
+    if action.startswith("desktop.apps."):
+        if not window or not window_ticket:
+            raise HTTPException(status_code=403, detail="Use a dedicated application endpoint and SSH proof.")
+        args = body.get("args", {})
+        if action == _APP_LIST and args == {}:
+            pass
+        elif (action not in (_APP_CAPTURE, *_APP_CONTROLS) or not isinstance(args,dict)
+              or set(args) != {"grant"} or not isinstance(args["grant"],str)
+              or not re.fullmatch("[a-f0-9]{16}",args["grant"])):
+            raise HTTPException(status_code=400, detail="Use a locally granted application ID.")
+    elif action in _WINDOW_CONTROLS and not window_ticket:
         raise HTTPException(status_code=403, detail="Use a fresh SSH account proof for this operation.")
-    if (window and (action not in (_WINDOW_ACTION, *_WINDOW_CONTROLS) or body.get("args", {}) != {})) or (
+    elif (window and (action not in (_WINDOW_ACTION, *_WINDOW_CONTROLS) or body.get("args", {}) != {})) or (
             not window and action.startswith("desktop.wbsm.")):
         raise HTTPException(status_code=400, detail="Use the dedicated WBSM window endpoint without arguments.")
     if "id" in body and (not isinstance(body["id"], str) or not re.fullmatch("[0-9a-f]{32}",body["id"])):
@@ -920,18 +933,21 @@ def management_request(body, *, window=False, window_ticket=None):
         _management_slots.release()
 
 
-def _wbsm_window_response(window_ticket=None):
+def _wbsm_window_response(window_ticket=None, grant=None):
     """A request has one target, one receipt, and no retrievable image URL."""
     if not _window_slot.acquire(blocking=False):
         raise HTTPException(status_code=409, detail="Another WBSM window snapshot is in progress.")
     try:
         ident = os.urandom(16).hex()
         headers = {"Cache-Control": "no-store", "X-WBSM-Operation-Id": ident}
-        result = management_request({"action": _WINDOW_ACTION, "id": ident}, window=True, window_ticket=window_ticket)
+        target = "app-" + grant if grant else "wbsm-main-window"
+        command = ({"action": _APP_CAPTURE, "args":{"grant":grant}, "id":ident}
+                   if grant else {"action": _WINDOW_ACTION, "id": ident})
+        result = management_request(command, window=True, window_ticket=window_ticket)
         if result.get("error") and result.get("status") in (400, 403, 404, 409, 503):
             raise HTTPException(status_code=result["status"], detail=result["error"], headers=headers)
         try:
-            if (result.get("operationId") != ident or result.get("target") != "wbsm-main-window"
+            if (result.get("operationId") != ident or result.get("target") != target
                     or not isinstance(result.get("data"), str) or len(result["data"]) > 5_000_000):
                 raise ValueError
             png = base64.b64decode(result["data"], validate=True)
@@ -939,7 +955,7 @@ def _wbsm_window_response(window_ticket=None):
                 raise ValueError
         except (ValueError, RecursionError):
             raise HTTPException(status_code=503, detail="Invalid WBSM window response.", headers=headers)
-        headers["X-WBSM-Capture-Target"] = "wbsm-main-window"
+        headers["X-WBSM-Capture-Target"] = target
         return Response(png, media_type="image/png", headers=headers)
     finally:
         _window_slot.release()
@@ -1646,6 +1662,8 @@ DOCS_HTML = r"""<!DOCTYPE html>
   <tr><td>GET</td><td><code>/task-runs</code></td><td>Run history and approvals</td></tr>
   <tr><td>GET</td><td><code>/remote-access/status</code></td><td>可用操作和地址 · primary X-API-Key + X-WBSM-Management-Key via loopback or HTTPS. Confirmed default requires loopback.</td></tr>
   <tr><td>GET</td><td><code>/remote-access/desktop/readiness</code></td><td>本机鉴权查询桌面管理通道，不截图 · Local desktop diagnostics without capture</td></tr>
+  <tr><td>POST</td><td><code>/remote-access/desktop/apps</code></td><td>已授权应用状态 · Approved applications only (SSH + local API)</td></tr>
+  <tr><td>POST</td><td><code>/remote-access/desktop/apps/&lt;grant&gt;/screenshot | pause | resume</code></td><td>按本机授权编号截图、暂停或恢复 · Scoped SSH proof required</td></tr>
   <tr><td>POST</td><td><code>/remote-access/desktop/wbsm/screenshot</code></td><td>本实例主窗口 PNG，授权 SSH 账号 + API 主密钥，兼容原双密钥方式 · Main window only, approved SSH account and local API, no parameters</td></tr>
   <tr><td>POST</td><td><code>/remote-access/desktop/{install,verify,start,info,stop}</code></td><td>Cua 安装、验收、按本次授权启用、查询、停止</td></tr>
   <tr><td>POST</td><td><code>/remote-access/browser/{install,verify,start,info,stop}</code></td><td>Browser runtime and capture controls</td></tr>
@@ -2118,18 +2136,48 @@ def create_app(*, allow_default_key=False):
     def wbsm_screenshot(request: Request, body: object = Body(None), x_api_key: str = Header(None, alias="X-API-Key")):
         return _wbsm_window_response(window_proof(request, body, x_api_key))
 
-    def window_switch(request, body, x_api_key, action):
+    @app.post("/remote-access/desktop/apps", summary="Check locally approved snapshot grants over SSH")
+    def snapshot_apps(request: Request, body: object = Body(None), x_api_key: str = Header(None, alias="X-API-Key")):
+        proof = window_proof(request, body, x_api_key)
+        if not proof:
+            raise HTTPException(status_code=403, detail="Use a fresh SSH account proof.")
+        result = management_request({"action": _APP_LIST, "id": os.urandom(16).hex()}, window=True, window_ticket=proof)
+        rows = result.get("applications")
+        if (not isinstance(rows,list) or len(rows)>32 or any(
+                not isinstance(row,dict) or set(row)!={"grant","app","state"}
+                or not all(isinstance(value,str) for value in row.values())
+                or not re.fullmatch("[0-9a-f]{16}",row["grant"]) or not re.fullmatch("[a-z-]{1,40}",row["state"])
+                or not re.fullmatch(r"[\w .()+-]{1,72}\.exe",row["app"],re.I) for row in rows)):
+            raise HTTPException(status_code=503, detail="Cannot verify application grants.")
+        return JSONResponse({"applications":rows}, headers={"Cache-Control":"no-store"})
+
+    @app.post("/remote-access/desktop/apps/{grant}/{operation}", summary="Read, pause or resume a local snapshot grant")
+    def snapshot_app(request: Request, grant: str, operation: str, body: object = Body(None),
+                     x_api_key: str = Header(None, alias="X-API-Key")):
+        if not re.fullmatch("[a-f0-9]{16}",grant) or operation not in ("screenshot","pause","resume"):
+            raise HTTPException(status_code=400, detail="Invalid grant or operation.")
+        if operation == "screenshot":
+            proof = window_proof(request, body, x_api_key)
+            if not proof:
+                raise HTTPException(status_code=403, detail="Use a fresh SSH account proof.")
+            return _wbsm_window_response(proof, grant)
+        return window_switch(request,body,x_api_key,"desktop.apps."+operation,grant)
+
+    def window_switch(request, body, x_api_key, action, grant=None):
         proof = window_proof(request, body, x_api_key)
         if not proof:
             raise HTTPException(status_code=403, detail="An enrolled SSH account and a saved window grant are required.")
         ident = os.urandom(16).hex()
-        result = management_request({"action": action, "id": ident}, window=True, window_ticket=proof)
+        command = {"action": action, "id": ident}
+        if grant:
+            command["args"] = {"grant":grant}
+        result = management_request(command, window=True, window_ticket=proof)
         if result.get("error"):
             code = result.get("status")
             raise HTTPException(status_code=code if code in (400, 403, 409, 503) else 503,
                                 detail="Cannot change SSH snapshot state. Check grant, instance and operation status.")
         if (result.get("operationId") != ident or type(result.get("changed")) is not bool
-                or result.get("state") != ("paused" if action == "desktop.wbsm.pause" else "enabled")):
+                or result.get("state") != ("paused" if action.endswith(".pause") else "enabled")):
             raise HTTPException(status_code=503, detail="Invalid window control receipt.")
         return JSONResponse(dict(operationId=ident, state=result["state"], changed=result["changed"]),
                             headers={"Cache-Control": "no-store"})

@@ -58,6 +58,64 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(wire.WINDOW_TICKET.fullmatch(ticket)[1], wire.instance_id(self.root))
         return ticket
 
+    def test_ssh_application_proof_is_bound_to_one_grant_and_operation(self):
+        grant = "a" * 16
+        args = {"grant": grant}
+        self.assertRaises(PermissionError, self.run_request, wire.APP_CAPTURE, args)
+        self.assertRaises(PermissionError, wire.call, self.key, wire.APP_LIST)
+        with patch.object(wire, "_window_exchange", side_effect=lambda _,record,t:self.server.handle(record)), \
+                patch.object(service, "_window_peer", return_value=True):
+            proof = self.ssh_ticket(b"wbsm-app-v1:pause:" + grant.encode())
+            for action, other in [(wire.WINDOW_CAPTURE, {}), (wire.APP_CAPTURE,args), (wire.APP_LIST,{}),
+                                  (wire.APP_CONTROLS[0],{"grant":"b"*16}), (wire.APP_CONTROLS[0],dict(args,pid=9))]:
+                self.assertRaises(PermissionError,wire.call,proof,action,other)
+            self.assertTrue(wire.call(proof,wire.APP_CONTROLS[0],args)["changed"])
+            self.assertRaises(PermissionError,wire.call,proof,wire.APP_CONTROLS[0],args)
+            self.server.close()
+            self.prepare_server()
+            self.assertEqual(self.server.paused_apps,{grant})
+            self.assertFalse(self.server.window_paused)
+            with patch.object(service,"_account_peer",return_value=True):
+                self.assertEqual(self.server.handle(b"wbsm-app-v1:screenshot:"+grant.encode()),b"paused")
+                self.assertEqual(self.server.handle(b"wbsm-app-v1:list:"+grant.encode()),b"denied")
+                self.assertEqual(self.server.handle(b"wbsm-app-v1:screenshot:-"),b"denied")
+            proof = self.ssh_ticket(b"wbsm-app-v1:resume:" + grant.encode())
+            self.assertTrue(wire.call(proof,wire.APP_CONTROLS[1],args)["changed"])
+            self.assertFalse(self.server.paused_apps)
+            self.ops.run.assert_not_called()
+
+    def test_app_ticket_rechecks_target_on_delivery_and_never_stores_frame(self):
+        grant = "a"*16
+        with patch.object(wire, "_window_exchange", side_effect=lambda _,record,t:self.server.handle(record)), \
+                patch.object(service, "_window_peer", return_value=True):
+            proof = self.ssh_ticket(b"wbsm-app-v1:screenshot:" + grant.encode())
+            self.ops.run.return_value = "private-frame"
+            self.ops.check_app_delivery.side_effect = PermissionError()
+            data = wire._window_image(proof,None,grant)
+            self.assertEqual(data["status"],403)
+            self.assertIsNone(self.server._frame)
+            self.assertIsNone(self.server._ticket)
+            self.ops.check_window_delivery.assert_not_called()
+            self.assertNotIn(b"private-frame", self.database.read_bytes())
+
+    def test_application_grant_checks_keys_and_local_pause(self):
+        import app_snapshots as apps
+        grant = "8"*16
+        item = dict(id=grant, name="Demo.exe", path="Demo.exe", paused=False, revision="old")
+        policy = dict(appSnapshots=[item])
+        with patch.object(apps.cs,"grant_revision",return_value="old") as revision:
+            self.assertEqual(apps.authorized(policy,grant),item)
+            self.assertEqual(set(apps.summary(policy,set())[0]),{"app","grant","state"})
+            item["paused"]=True
+            self.assertRaises(PermissionError,apps.authorized,policy,grant)
+            self.assertEqual(apps.summary(policy,set())[0]["state"],"local-pause")
+            item["paused"]=False
+            revision.return_value="new"
+            self.assertRaises(PermissionError,apps.authorized,policy,grant)
+            self.assertEqual(apps.summary(policy,set())[0]["state"],"keys-changed")
+        for name in ("wbsm.exe","ioa.exe","cmd.exe","firefox.exe","putty.exe","1password.exe","authenticator.exe"):
+            self.assertFalse(apps.safe_name(name))
+
     def test_ssh_window_switch_tickets_are_single_use_and_action_bound(self):
         with patch.object(wire, "_window_exchange", side_effect=lambda _, record, t: self.server.handle(record)), \
                 patch.object(service, "_window_peer", return_value=True) as worker:

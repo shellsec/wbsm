@@ -9,7 +9,9 @@ import time
 import tkinter as tk
 from tkinter import messagebox, ttk
 
-from management_client import WINDOW_ACTIONS
+from management_client import WINDOW_ACTIONS, APP_CAPTURE
+from app_snapshot_ui import AppTab, Notices
+import app_snapshots
 from management_service import Enrollment, Service
 from management_actions import (Operations, approved_directory, approved_targets, custom_api,
                                 confirmed_default_api, approvals_required, ssh_window_allowed)
@@ -29,6 +31,7 @@ class Management:
         self.api_settings = api_settings
         self.store = Enrollment(core.CONFIG_PATH.parent, data)
         self.share = lambda: None
+        self.notices = Notices()
         self.settings = None
         self.service = None
         self.fault = ""
@@ -46,9 +49,11 @@ class Management:
         # Capture this policy, never a later edit or another instance's policy.
         settings = self.settings
         def operations():
-            return Operations(self.core, settings, lambda: self.share(), self.maintenance,
+            ops = Operations(self.core, settings, lambda: self.share(), self.maintenance,
                               enrollment_current=lambda: self.store.read() == settings,
                               main_widget=self.main_widget)
+            ops.app_notice = lambda name: self.notices.request(name, settings["account"])
+            return ops
         self.service = Service(settings, self.store.database, operations_factory=operations)
         self.service.start()
 
@@ -101,7 +106,7 @@ class Management:
 
     def configure(self, settings, *, rotate=False):
         if (self.service and self.service.active and
-                self.service.last_event not in WINDOW_ACTIONS):
+                self.service.last_event not in (*WINDOW_ACTIONS, APP_CAPTURE)):
             raise RuntimeError("请等待当前操作完成。 / Wait for the active operation.")
         saved = self.store.save(settings, rotate=rotate)
         self.close()
@@ -146,10 +151,12 @@ class Management:
         if not self.active() or self.settings["account"] != account:
             return None
         window = self.ssh_window_state(account)
+        applications = app_snapshots.summary(self.settings, getattr(self.service,"paused_apps", ()))
         return {"instance": self.store.instance, "transport": "SSH", "keyEnvironment": "WBSM_MANAGEMENT_KEY",
                 "wbsmWindowGranted": self.settings.get("wbsmWindow") is True,
                 "sshWindowGranted": window in ("saved", "paused"),
                 "sshWindowState": window,
+                **({"appSnapshots": applications} if applications else {}),
                 "enrollCommand": "python remote_cli.py <alias> --enroll -",
                 "statusCommand": "python remote_cli.py <alias> --manage status",
                 "operationsCommand": "python remote_cli.py <alias> --manage history",
@@ -204,6 +211,9 @@ def show(manager, parent, account, tr, changed):
                         (directories, tr("工作目录", "Folders")), (history, tr("操作记录", "History"))]:
         tabs.add(pane, text=label)
 
+    applications = ttk.Frame(tabs, padding=10)
+    tabs.add(applications, text=tr("应用截图", "App snapshots"))
+
     def label(pane, zh, en):
         ttk.Label(pane, text=tr(zh, en), wraplength=535, justify="left").pack(anchor="w", pady=(0, 7))
 
@@ -247,6 +257,7 @@ def show(manager, parent, account, tr, changed):
         revision = cua_session.grant_revision()
     except OSError:
         revision = None
+    app_tab = AppTab(top, applications, saved, manager, account, revision, tr)
     ttk.Checkbutton(basic, text=tr("允许添加和撤销 SSH 公钥（保留最后一把）", "Allow SSH key changes (keep the last key)"),
                     variable=keys).pack(anchor="w")
     ttk.Checkbutton(basic, text=tr("允许请求 WBSM 官方更新", "Allow official WBSM update requests"),
@@ -360,7 +371,8 @@ def show(manager, parent, account, tr, changed):
     observed = None
 
     def current_state():
-        return dict(manager.listener_health(), window=manager.ssh_window_state(account))
+        return dict(manager.listener_health(), window=manager.ssh_window_state(account),
+                    app_pauses=getattr(manager.service, "paused_apps", ()))
 
     def display():
         nonlocal observed
@@ -384,6 +396,9 @@ def show(manager, parent, account, tr, changed):
     def observe():
         health = current_state()
         if observed != health:
+            if observed and observed["app_pauses"] != health["app_pauses"]:
+                app_tab.draw()
+                changed()
             if observed and observed["window"] != health["window"] and health["window"] in ("paused", "saved"):
                 note.set(tr("主窗口截图已暂停，远程恢复后可用。", "SSH snapshots paused until resumed.")
                          if health["window"] == "paused" else tr("SSH 主窗口截图已授权。", "SSH snapshots authorized."))
@@ -403,7 +418,11 @@ def show(manager, parent, account, tr, changed):
         if manager.service and not manager.service.ready.is_set():
             top.after(80, finish)
             return
-        if manager.ssh_window_state(account) == "paused":
+        if manager.active() and app_tab.rows:
+            n = len(app_tab.rows)
+            note.set(tr(f"已保存 {n} 个应用的截图设置。可关闭远程运维，请保持 WBSM 和目标应用运行。",
+                        f"Saved snapshot settings for {n} apps. Close Remote Access and keep WBSM and the apps running."))
+        elif manager.ssh_window_state(account) == "paused":
             note.set(tr("已保存授权。主窗口截图仍暂停，可远程恢复。", "Grant saved. SSH snapshots remain paused until resumed."))
         elif manager.ssh_window_granted(account):
             note.set(tr("截图已授权。点「关闭窗口」，再关闭「远程运维」，只保留 WBSM 主窗口可见。",
@@ -431,10 +450,12 @@ def show(manager, parent, account, tr, changed):
                     raise ValueError(tr("目录已变化，请重新选择。", "A directory changed. Select it again."))
             if ssh_view.get() and (not isinstance(revision, str) or revision != cua_session.grant_revision()):
                 raise ValueError(tr("公钥授权已变化或无法核对，请重新打开远程管理。", "SSH enrollment changed or unavailable. Reopen Remote management."))
-            manager.configure(dict(account=account, sid=cua_session.account_sid(account), keys=keys.get(),
+            sid = cua_session.account_sid(account)
+            manager.configure(dict(account=account, sid=sid, keys=keys.get(), appSnapshots=app_tab.policy(sid),
                                    updates=updates.get(), forwarding=values, ports=sorted(set(map(int, ports_text))),
                                    directories=grants, wbsmWindow=main_view.get(),
                                    sshWindowRevision=revision if ssh_view.get() else None), rotate=renew or bool(manager.fault))
+            app_tab.committed()
             note.set(tr("正在检查管理通道…", "Checking management channel…"))
             finish()
         except (ValueError, RuntimeError, OSError) as exc:
@@ -448,11 +469,12 @@ def show(manager, parent, account, tr, changed):
 
     def disable():
         if messagebox.askyesno(tr("停用远程管理", "Disable remote management"), tr(
-                "要停用远程管理并作废管理密钥吗？本实例的管理授权和主窗口截图授权将被移除。SSH/SFTP 不受影响，已开始的操作可能继续完成。\n\n只想关闭窗口？请选择「否」，再点「关闭窗口」或右上角 ×。",
-                "Disable management and revoke its key? This removes management and main-window snapshot grants for this instance. SSH/SFTP stays unchanged. In-flight work may finish.\n\nTo keep access, choose No, then Close window or ×."),
+                "要停用远程管理并作废管理密钥吗？本实例的管理授权、应用及主窗口截图授权将被移除。SSH/SFTP 不受影响，已开始的操作可能继续完成。\n\n只想关闭窗口？请选择「否」，再点「关闭窗口」或右上角 ×。",
+                "Disable management and revoke its key? This removes management, app and main-window snapshot grants for this instance. SSH/SFTP stays unchanged. In-flight work may finish.\n\nTo keep access, choose No, then Close window or ×."),
                 default="no", parent=top):
             try:
                 manager.disable()
+                app_tab.committed(disabled=True)
                 note.set(tr("远程管理已关闭，旧密钥已失效。", "Management disabled and key revoked."))
                 finish()
             except OSError as exc:

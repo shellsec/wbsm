@@ -422,7 +422,7 @@ try {
 """
 
 
-def _window_api(args, profile, switch=None):
+def _window_api(args, profile, switch=None, app=None):
     """One fixed local API request through a fingerprint-pinned SSH profile."""
     if not profile or not re.fullmatch(r"[a-f0-9]{20}", profile.get("instance") or ""):
         raise PermissionError("Enroll the current remote management handoff so the instance and host are pinned.")
@@ -430,7 +430,9 @@ def _window_api(args, profile, switch=None):
     # Use the account proof by default. Never retry with a more privileged
     # credential after denial. Retain the management-key route for older grants.
     owner = None
-    if not switch and not profile.get("sshWindowGranted") and (os.environ.get("WBSM_MANAGEMENT_KEY_"+suffix)
+    if app is not None and not (app == "-" if switch == "list" else management.APP_ID.fullmatch(app)):
+        raise ValueError("Use a saved application grant ID from --app-snapshots.")
+    if not app and not switch and not profile.get("sshWindowGranted") and (os.environ.get("WBSM_MANAGEMENT_KEY_"+suffix)
                                                 or os.environ.get("WBSM_MANAGEMENT_KEY")):
         owner = _management_key(args, profile)
     primary = os.environ.get("WBSM_API_KEY_"+suffix) or os.environ.get("WBSM_API_KEY", "")
@@ -444,16 +446,25 @@ def _window_api(args, profile, switch=None):
             raise ValueError("Choose a new local .png file in an existing folder.")
         script = _WINDOW_HTTP
     else:
-        if switch not in ("pause", "resume"):
-            raise ValueError("Only pause and resume are supported.")
-        proof = next(k for k,v in management.WINDOW_SWITCHES.items() if v == "desktop.wbsm." + switch)
-        script = _WINDOW_REQUEST.replace("@operation@", switch).replace("@proof@", proof.decode("ascii")) + r"""
+        if switch not in ("pause", "resume") and not (app and switch == "list"):
+            raise ValueError("Unsupported window operation.")
+        proof = ("wbsm-app-v1:" + switch + ":" + app if app else
+                 next(k.decode("ascii") for k,v in management.WINDOW_SWITCHES.items() if v == "desktop.wbsm." + switch))
+        script = _WINDOW_REQUEST.replace("@operation@", switch).replace("@proof@", proof) + r"""
 try {
     if ([int]$res.StatusCode -ne 200 -or $res.ContentType -notlike 'application/json*' -or
         $res.ContentLength -lt 1 -or $res.ContentLength -gt 512) { exit 46 }
     [Console]::WriteLine(([IO.StreamReader]::new($res.GetResponseStream())).ReadToEnd())
 } finally { $res.Close() }
 """
+    if app:
+        if switch == "list":
+            script = script.replace("/wbsm/list", "/apps").replace("-gt 512", "-gt 16384")
+        else:
+            script = script.replace("/wbsm/", "/apps/" + app + "/")
+            if not switch:
+                script = script.replace("wbsm-main-window", "app-" + app).replace(
+                    management.WINDOW_ISSUE.decode("ascii"), "wbsm-app-v1:screenshot:" + app)
     cmd = command_arguments(args.target, script, profile=profile,
                             connect_timeout=management.DESKTOP_SSH_TIMEOUT)
     cmd[2:2] = ["-o","ClearAllForwardings=yes","-o","ForwardAgent=no","-o","ForwardX11=no"]
@@ -466,16 +477,30 @@ try {
                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     raw = proc.stdout.strip()
     if proc.returncode:
+        if app and proc.returncode in (48,52):
+            raise ConnectionError("Application snapshots paused." if proc.returncode == 52 else
+                                  "Application not granted or locally paused. Check --app-snapshots.")
+        if app and raw == b"http 409":
+            raise ConnectionError("Application capture cancelled or unavailable. Check --app-snapshots and Cua. Do not retry automatically.")
         if proc.returncode == 44 or (not owner and proc.returncode in _WINDOW_ERRORS):
             raise ConnectionError(_WINDOW_ERRORS[proc.returncode])
         raise ConnectionError({
             b"http 401":"Primary API key rejected.",
             b"http 403":"Check window permission, approval policy, instance and API authentication.",
-            b"http 404":"Upgrade the WBSM API script to a version supporting this main-window operation.",
+            b"http 404":"Upgrade the WBSM API script to a version supporting this snapshot operation.",
             b"http 409":"Check for pending operations." if switch else "Unlock and restore WBSM, close its dialogs, and check Cua availability.",
         }.get(raw, "WBSM window request failed. Check --desktop-health before retrying."))
     if switch:
         reply = json.loads(raw)
+        if switch == "list":
+            rows = reply.get("applications") if isinstance(reply,dict) and set(reply)=={"applications"} else None
+            if (not isinstance(rows,list) or len(rows)>32 or any(
+                    not isinstance(row,dict) or set(row)!={"grant","app","state"}
+                    or not all(isinstance(value,str) for value in row.values())
+                    or not management.APP_ID.fullmatch(row["grant"]) or not re.fullmatch("[a-z-]{1,40}",row["state"])
+                    or not re.fullmatch(r"[\w .()+-]{1,72}\.exe",row["app"],re.I) for row in rows)):
+                raise ValueError("Invalid application list.")
+            return reply
         if (not isinstance(reply, dict) or set(reply) != {"operationId", "state", "changed"}
                 or reply["state"] != ("paused" if switch == "pause" else "enabled")
                 or type(reply["changed"]) is not bool or not isinstance(reply["operationId"], str)
@@ -485,8 +510,8 @@ try {
     return raw
 
 
-def _wbsm_screenshot(args, profile):
-    raw = _window_api(args, profile)
+def _wbsm_screenshot(args, profile, app=None):
+    raw = _window_api(args, profile, app=app) if app is not None else _window_api(args, profile)
     out = args.wbsm_screenshot
     ident, _, encoded = raw.partition(b" ")
     if not re.fullmatch(b"[a-f0-9]{32}",ident) or not 0 < len(encoded) <= management.MAX_WINDOW_DATA:
@@ -496,7 +521,7 @@ def _wbsm_screenshot(args, profile):
         raise ValueError("Invalid screenshot data.")
     with open(out, "xb", opener=lambda path, flags: os.open(path, flags, 0o600)) as stream:
         stream.write(data)
-    return dict(operationId=ident.decode("ascii"),target="wbsm-main-window",path=str(out.resolve()))
+    return dict(operationId=ident.decode("ascii"),target="app-"+app if app else "wbsm-main-window",path=str(out.resolve()))
 
 
 def _manage(args, profile):
@@ -612,6 +637,10 @@ def main():
                       help="Pause the existing SSH main-window grant across restarts")
     mode.add_argument("--resume-wbsm-screenshot", dest="window_switch", action="store_const", const="resume",
                       help="Resume a paused SSH main-window grant without granting new access")
+    mode.add_argument("--app-snapshots", action="store_true", help="Check locally approved applications only")
+    mode.add_argument("--app-screenshot", nargs=2, metavar=("GRANT", "FILE.png"), help="Request one visible read-only application snapshot")
+    mode.add_argument("--pause-app-screenshot", metavar="GRANT", help="Pause an existing application grant")
+    mode.add_argument("--resume-app-screenshot", metavar="GRANT", help="Undo an API pause; cannot override a local pause")
     mode.add_argument("--wbsm-screenshot", type=Path, metavar="FILE.png", help="Read the opted-in WBSM main window via SSH and its local API")
     mode.add_argument("--manage", metavar="ACTION", help="Use the WBSM management channel over SSH. Begin with status.")
     mode.add_argument("--probe", action="store_true", help="Inspect runtimes and Docker connectivity")
@@ -623,9 +652,10 @@ def main():
         parser.error("target must be an OpenSSH host alias")
     if args.timeout is not None and args.timeout < 1:
         parser.error("timeout must be a positive number of seconds")
-    if args.api_port is not None and (not (args.wbsm_screenshot or args.desktop_health or args.window_switch) or not 1 <= args.api_port <= 65535):
+    app_mode = args.app_snapshots or args.app_screenshot or args.pause_app_screenshot or args.resume_app_screenshot
+    if args.api_port is not None and (not (app_mode or args.wbsm_screenshot or args.desktop_health or args.window_switch) or not 1 <= args.api_port <= 65535):
         parser.error("--api-port requires a WBSM snapshot or GUI health operation and a valid port")
-    if ((args.cua_status or args.desktop_health or args.window_switch or args.wbsm_screenshot)
+    if ((app_mode or args.cua_status or args.desktop_health or args.window_switch or args.wbsm_screenshot)
             and (args.directory is not None or args.password_prompt or args.request_id is not None
                  or args.no_wait or args.data is not None)):
         parser.error("Desktop checks and snapshots do not accept command or management arguments.")
@@ -648,6 +678,16 @@ def main():
             result = _cua_status(args, profile)
         elif args.desktop_health:
             result = _desktop_health(args, profile)
+        elif args.app_snapshots:
+            result = _window_api(args,profile,"list","-")
+        elif args.app_screenshot:
+            grant, output = args.app_screenshot
+            args.wbsm_screenshot = Path(output)
+            result = _wbsm_screenshot(args,profile,grant)
+        elif args.pause_app_screenshot is not None or args.resume_app_screenshot is not None:
+            pause = args.pause_app_screenshot is not None
+            result = _window_api(args,profile,"pause" if pause else "resume",
+                                 args.pause_app_screenshot if pause else args.resume_app_screenshot)
         elif args.window_switch:
             result = _window_api(args, profile, args.window_switch)
         elif args.wbsm_screenshot:

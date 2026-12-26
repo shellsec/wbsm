@@ -28,7 +28,47 @@ def stop(process):
     process.wait(timeout=10)
 
 
-def check(ssh, archive=None, native=False, no_listener=False):
+def fixture_app(work, stack):
+    """An ordinary Windows GUI with only non-sensitive, synthetic content."""
+    import app_snapshots
+    program = work / "InventoryDemo.exe"
+    source = work / "InventoryDemo.cs"
+    source.write_text("""
+using System;
+using System.Drawing;
+using System.Windows.Forms;
+class InventoryDemo {
+    [STAThread] static void Main() {
+        Form form = new Form { Text="Inventory Demo", Width=640, Height=410 };
+        form.BackColor = Color.AliceBlue;
+        form.Paint += (s,e) => {
+            e.Graphics.DrawString("Sample inventory", new Font("Arial",20), Brushes.Navy,32,32);
+            for(int i=0;i<6;i++) e.Graphics.FillRectangle(Brushes.Teal, 38+i*92, 135+20*i,70,180-20*i);
+        };
+        Application.Run(form);
+    }
+}
+""",encoding="utf8")
+    compiler = Path(os.environ["WINDIR"]) / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
+    subprocess.run([str(compiler),"/nologo","/target:winexe","/out:"+str(program),str(source)],check=True)
+    def launch(*, duplicate=False):
+        process = subprocess.Popen([str(program)])
+        stack.callback(stop,process)
+        for _ in range(45):
+            time.sleep(.2)
+            if duplicate:
+                if process.pid in cs.session_apps():
+                    assert all(Path(e[2]) != program for e in app_snapshots.candidates())
+                    return process,None
+                continue
+            for candidate in app_snapshots.candidates():
+                if candidate[0].pid == process.pid and Path(candidate[2]) == program:
+                    return process,candidate
+        raise AssertionError("No eligible test window on current desktop")
+    return launch
+
+
+def check(ssh, archive=None, native=False, no_listener=False, apps=False):
     with tempfile.TemporaryDirectory(dir=ROOT / "build") as tmp, ExitStack() as stack:
         work = Path(tmp).resolve()
         local = work / "profile"
@@ -46,6 +86,13 @@ def check(ssh, archive=None, native=False, no_listener=False):
         if not no_listener:
             policy = dict(account=info["account"], sid=cs.identity()[0], sshWindowRevision=cs.grant_revision(),
                           forwarding=[], ports=[], directories=[], wbsmWindow=False)
+            if apps:
+                import app_snapshots
+                launch = fixture_app(work,stack)
+                target, candidate = launch()
+                entry = app_snapshots.enroll(candidate,cs.grant_revision())
+                policy["appSnapshots"] = [entry]
+                grant = entry["id"]
             store.save(policy)
         with socket.socket() as s:
             s.bind(("127.0.0.1",0))
@@ -137,7 +184,55 @@ def check(ssh, archive=None, native=False, no_listener=False):
             outcome = remote_cli._desktop_health(args,profile)
             assert outcome["lastCapture"] == ("native" if native else "cua"), outcome
             print("Live GUI heartbeat confirmed backend:", outcome["lastCapture"])
-            store.save(dict(policy,sshWindowRevision=None))
+            if apps:
+                def status():
+                    reply = remote_cli._window_api(args,profile,"list","-")
+                    assert len(reply["applications"]) == 1,reply
+                    row = reply["applications"][0]
+                    assert row["app"] == "InventoryDemo.exe" and row["grant"] == grant
+                    return row["state"]
+                assert status()=="ready"
+                args.wbsm_screenshot=work/"approved.png"
+                assert remote_cli._window_api(args,profile,"pause",grant)["changed"]
+                stop(gui)
+                gui = subprocess.Popen([sys.executable, "-c", setup], **options)
+                stack.callback(stop, gui)
+                time.sleep(3)
+                assert gui.poll() is None
+                assert status()=="paused"
+                try:
+                    remote_cli._wbsm_screenshot(args,profile,grant)
+                except ConnectionError as exc:
+                    assert "paused" in str(exc)
+                else:
+                    raise AssertionError("Paused app accepted")
+                assert remote_cli._window_api(args,profile,"resume",grant)["changed"]
+                stop(target)
+                assert status()=="not-open"
+                target,_ = launch()
+                duplicate,_ = launch(duplicate=True)
+                assert status()=="multiple-windows"
+                stop(duplicate)
+                assert status()=="ready"
+                print("App list, pause, resume, restart, missing and duplicate windows OK")
+                shot = remote_cli._wbsm_screenshot(args,profile,grant)
+                data = args.wbsm_screenshot.read_bytes()
+                assert shot["target"] == "app-"+grant and data != png
+                rt._check_png_frame({"content":[{"type":"image","data":base64.b64encode(data).decode()}]},2560,4096)
+                with closing(sqlite3.connect(store.database)) as db:
+                    row=db.execute("SELECT action,state FROM receipts WHERE id=?",(shot["operationId"],)).fetchone()
+                    assert row == (wire.APP_CAPTURE,"succeeded"),row
+                print("Application PNG over SSH + API:",len(data),"bytes, receipt verified.")
+                store.save(dict(policy,appSnapshots=[]))
+                args.wbsm_screenshot=work/"revoked.png"
+                try:
+                    remote_cli._wbsm_screenshot(args,profile,grant)
+                except ConnectionError:
+                    assert not args.wbsm_screenshot.exists()
+                else:
+                    raise AssertionError("Removed grant accepted")
+                print("Local app revocation enforced.")
+            store.save(dict(policy,sshWindowRevision=None,appSnapshots=[]))
             try:
                 remote_cli._window_api(args,profile,"resume")
             except ConnectionError as exc:
@@ -160,10 +255,11 @@ if __name__=="__main__":
     parser.add_argument("ssh",type=Path)
     parser.add_argument("archive",type=Path,nargs="?")
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--apps",action="store_true")
     mode.add_argument("--native", action="store_true")
     mode.add_argument("--no-listener", action="store_true",
                       help="Only test API diagnostics, without installing a driver or granting window access")
     args=parser.parse_args()
     if not args.no_listener and not args.archive:
         parser.error("archive is required for capture tests")
-    check(args.ssh.resolve(),args.archive,args.native,args.no_listener)
+    check(args.ssh.resolve(),args.archive,args.native,args.no_listener,args.apps)

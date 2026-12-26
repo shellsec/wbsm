@@ -144,6 +144,35 @@ class Performance(unittest.TestCase):
                 run.return_value = subprocess.CompletedProcess([], 0, json.dumps(result).encode())
                 self.assertEqual(self.call(path,{},key,headers=headers)[0],expected)
 
+    def test_app_api_requires_proof_and_refuses_arbitrary_window_parameters(self):
+        path = "/remote-access/desktop/apps"
+        key = api.PUBLIC_DEFAULT_KEY
+        grant = "a"*16
+        proof = [WINDOW_PROOF]
+        with patch.object(api,"API_KEY",key), patch.object(api.subprocess,"run") as run:
+            self.app = api.create_app(allow_default_key=True)
+            for tail in ("", "/screenshot", "/pause", "/resume"):
+                route = path + ("/" + grant + tail if tail else "")
+                self.assertEqual(self.call(route,{},key)[0],403)
+                self.assertEqual(self.call(route,{},"wrong",headers=proof)[0],401)
+                self.assertEqual(self.call(route,{},key,client="192.0.2.1",headers=proof)[0],403)
+                self.assertEqual(self.call(route,{},key,headers=proof*2)[0],403)
+                self.assertEqual(self.call(route,{"pid":1},key,headers=proof)[0],400)
+                self.assertEqual(self.call(route+"?hwnd=7",{},key,headers=proof)[0],400)
+                with patch.object(api,"task_approval_required",return_value=True):
+                    self.assertEqual(self.call(route,{},key,headers=proof)[0],403)
+            self.assertEqual(self.call(path+"/1/screenshot",{},key,headers=proof)[0],400)
+            self.assertEqual(self.call(path+"/"+grant+"/enable",{},key,headers=proof)[0],400)
+            run.assert_not_called()
+            rows = [{"grant":grant,"app":"Demo.exe","state":"ready"}]
+            run.return_value = subprocess.CompletedProcess([],0,json.dumps(dict(applications=rows)).encode())
+            code,_,headers = self.call(path,{},key,headers=proof)
+            self.assertEqual(code,200)
+            self.assertEqual(headers[b"cache-control"],b"no-store")
+            rows[0]["title"]="private"
+            run.return_value = subprocess.CompletedProcess([],0,json.dumps(dict(applications=rows)).encode())
+            self.assertEqual(self.call(path,{},key,headers=proof)[0],503)
+
     def test_ssh_window_proof_is_only_for_one_local_route(self):
         path = "/remote-access/desktop/wbsm/screenshot"
         key = api.PUBLIC_DEFAULT_KEY

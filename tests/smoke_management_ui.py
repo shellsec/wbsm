@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import sys
 import tempfile
+import threading
 import time
 import tkinter as tk
 from tkinter import ttk
@@ -35,6 +36,7 @@ def check(snapshot=lambda name, dialog: None):
                                    api_key=api_config.get("auth", {}).get("key", "change-me-in-production")),
                                save_api_config=lambda value: config.write_text(json.dumps(value)))
         manager = ui.Management(core, lambda: False, data=folder, api_settings=api_config)
+        manager.notices.poll(root)
         root.wbsm_management = manager
         stack.callback(manager.close)
         info = dict(enabled=True, account="wbsm-demo", host="test-host", addresses=["192.0.2.10"], ports=[22])
@@ -53,6 +55,7 @@ def check(snapshot=lambda name, dialog: None):
 
         def button(text):
             return next((w for w in widgets(root) if isinstance(w, ttk.Button)
+                         and (not root.grab_current() or w.winfo_toplevel() == root.grab_current())
                          and w.winfo_viewable() and w.cget("text").startswith(text)), None)
 
         def until(predicate):
@@ -70,6 +73,17 @@ def check(snapshot=lambda name, dialog: None):
             button(label).invoke()
             root.update()
 
+        cancelled = []
+        def request_notice():
+            try:
+                manager.notices.request("DemoOne.exe", info["account"])
+            except RuntimeError as exc:
+                cancelled.append(str(exc))
+        worker = threading.Thread(target=request_notice)
+        worker.start()
+        click("取消本次只读截图")
+        worker.join(2)
+        assert cancelled == ["local-cancelled"]
         ra.show_remote_access(root)
         click("远程管理")
         top = button("启用远程管理").winfo_toplevel()
@@ -85,6 +99,30 @@ def check(snapshot=lambda name, dialog: None):
         entry = next(w for w in widgets(top) if isinstance(w, ttk.Entry) and w.winfo_viewable())
         entry.insert(0, "22, 5020")
         snapshot("manage-forward", top)
+        import app_snapshots
+        notebook.select(4)
+        entries = [(None,1,"DemoOne.exe","DemoClass","Demo One"),(None,2,"DemoTwo.exe","DemoClass","Demo Two")]
+        def enroll(entry,revision):
+            return dict(id=f"{entry[1]:016x}", name=entry[2], path=entry[2], revision=revision, paused=False)
+        with patch.object(app_snapshots,"candidates",return_value=entries),patch.object(app_snapshots,"enroll",side_effect=enroll):
+            click("添加应用")
+            click("全选")
+            add = button("添加选中")
+            assert add.instate(["!disabled"])
+            click("取消全选")
+            assert add.instate(["disabled"])
+            click("全选")
+            with patch.object(ui.messagebox,"askyesno",return_value=True) as ask:
+                click("添加选中")
+                assert all(e[2] in ask.call_args.args[1] for e in entries)
+        assert not manager.settings
+        click("全选")
+        click("暂停选中")
+        click("全选")
+        click("恢复选中")
+        click("全选")
+        click("取消全选")
+        click("撤销选中")
         click("启用远程管理")
         until(manager.active)
         click("复制管理密钥")
@@ -95,6 +133,8 @@ def check(snapshot=lambda name, dialog: None):
         until(lambda: manager.ssh_window_granted(info["account"]))
         assert any(isinstance(w, ttk.Label) and w.winfo_viewable() and "已保存的授权和密钥继续有效" in str(w.cget("text"))
                    for w in widgets(top))
+        assert len(manager.store.read()["appSnapshots"]) == 2
+        assert not any(r["paused"] for r in manager.store.read()["appSnapshots"])
         original = manager.store.file.read_bytes()
         with patch.object(ui.messagebox, "askyesno", return_value=False) as confirm:
             click("停用管理并作废密钥")
@@ -118,6 +158,8 @@ def check(snapshot=lambda name, dialog: None):
         until(lambda: len(copies) == 1)
         payload = copies.pop()
         assert key not in payload and api_key not in payload and json.loads(payload)["remoteManagement"]["keyIncluded"] is False
+        assert "--app-snapshots" in payload and "DemoOne.exe" in payload and "Demo One" not in payload
+        assert len(json.loads(payload)["remoteManagement"]["appSnapshots"])==2
         app = SimpleNamespace(pid=235, name=lambda:"fixture.exe", is_running=lambda:True)
         with patch.object(ra.cua_session,"session_apps",return_value={app.pid:app}):
             click("允许 API 启动本次控制")
@@ -137,6 +179,7 @@ def check(snapshot=lambda name, dialog: None):
         assert session.stop.is_set()
         assert "desktop.start" not in call(key,"status")["actions"]
         assert pending.isdisjoint(root.tk.call("after", "info"))
+        assert len(manager.handoff(info["account"])["appSnapshots"])==2
         assert call(key, "status")["host"] == info["host"]
         ra.show_remote_access(root, tr=lambda zh, en: en)
         click("Management")

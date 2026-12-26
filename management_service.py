@@ -155,6 +155,8 @@ class Service:
         self._frame_deadline = 0
         self._expiry = None
         self._ticket = None
+        self._ticket_app = None
+        self.paused_apps = frozenset()
         self.window_paused = False
         self.progress = ""
         self.last_event = ""
@@ -167,6 +169,8 @@ class Service:
             # A pause can only restrict an existing local grant. It survives a
             # listener restart and is independent of management-key access.
             db.execute("CREATE TABLE IF NOT EXISTS ssh_window_pause (id INTEGER PRIMARY KEY CHECK(id=1))")
+            db.execute("CREATE TABLE IF NOT EXISTS app_pauses (grant_id TEXT PRIMARY KEY)")
+            self.paused_apps = frozenset(row[0] for row in db.execute("SELECT grant_id FROM app_pauses"))
             self.window_paused = bool(db.execute("SELECT 1 FROM ssh_window_pause").fetchone())
             db.execute("UPDATE receipts SET state='interrupted',finished=? WHERE state='running'",
                        (int(time.time()),))
@@ -231,17 +235,22 @@ class Service:
             return error(400, "Invalid main window request.")
         ident, offset = args["id"], args["offset"]
         row = self._find(db, ident)
-        if not row or row[1] != (wire.SSH_WINDOW_CAPTURE if ssh else wire.WINDOW_CAPTURE):
+        app = self._ticket_app if (ssh and self._ticket and self._ticket[3] == wire.APP_CAPTURE) else None
+        expected = wire.APP_CAPTURE if app else (wire.SSH_WINDOW_CAPTURE if ssh else wire.WINDOW_CAPTURE)
+        if not row or row[1] != expected:
             return error(404, "Unknown window request.")
         if row[2] == "running":
             return {"status": 202}
         if row[2] != "succeeded":
             return self._receipt(row, True)
-        self.ops.validate(row[1], {})
+        self.ops.validate(row[1], {"grant": app} if app else {})
         if not self._frame or self._frame[:2] != (ident, offset):
             return error(409, "Window image expired or already delivered.")
         try:
-            self.ops.check_window_delivery()
+            if app:
+                self.ops.check_app_delivery(app)
+            else:
+                self.ops.check_window_delivery()
         except (PermissionError, OSError, RuntimeError, ValueError):
             self._clear_frame()
             return error(403, "The approved window is no longer available.")
@@ -343,12 +352,17 @@ class Service:
                     break
             return
 
-    def _issue_ticket(self, pipe, *, check_only=False, purpose=wire.WINDOW_CAPTURE):
+    def _issue_ticket(self, pipe, *, check_only=False, purpose=wire.WINDOW_CAPTURE, app=None):
         if self.stopped.is_set() or not _account_peer(pipe, self.sid):
             return b"denied"
         try:
             self.ops.check_identity()
-            self.ops.validate(wire.SSH_WINDOW_CAPTURE, {})
+            if purpose in wire.APP_ACTIONS:
+                self.ops.validate(purpose, {"grant": app} if app else {})
+                if purpose == wire.APP_CAPTURE and app in self.paused_apps:
+                    return b"paused"
+            else:
+                self.ops.validate(wire.SSH_WINDOW_CAPTURE, {})
         except (PermissionError, ValueError, OSError):
             return b"scope-denied"
         busy = self.active or self._frame or (self._ticket and self._ticket[1] > time.monotonic())
@@ -364,10 +378,19 @@ class Service:
         if busy:
             return b"busy"
         key = "wbsm-w1-" + wire.key_instance(self.key) + "-" + secrets.token_urlsafe(32)
+        self._ticket_app = app
         self._ticket = (key, time.monotonic() + 30, None, purpose)
         return key.encode("ascii")
 
     def handle(self, record, *, pipe=None):
+        match = wire.APP_PROOF.fullmatch(record)
+        if match:
+            purpose = "desktop.apps." + match[1].decode("ascii")
+            app = None if match[2] == b"-" else match[2].decode("ascii")
+            if not wire.valid_app_args(purpose, {"grant": app} if app else {}):
+                return b"denied"
+            with self.lock:
+                return self._issue_ticket(pipe, purpose=purpose, app=app)
         if record in (wire.WINDOW_ISSUE, wire.WINDOW_CHECK, *wire.WINDOW_SWITCHES):
             with self.lock:
                 return self._issue_ticket(pipe, check_only=record == wire.WINDOW_CHECK,
@@ -391,15 +414,17 @@ class Service:
                 if self._ticket is not ticket or time.monotonic() >= ticket[1]:
                     raise PermissionError("Expired window ticket.")
                 if (ticket[2] is None and body.get("action") == ticket[3]
-                        and body.get("args") == {} and isinstance(body.get("id"), str)
+                        and body.get("args") == ({"grant": self._ticket_app} if self._ticket_app else {})
+                        and isinstance(body.get("id"), str)
                         and wire.IDENT.fullmatch(body["id"])):
-                    if ticket[3] == wire.WINDOW_CAPTURE:
+                    if ticket[3] in (wire.WINDOW_CAPTURE, wire.APP_CAPTURE):
                         self._ticket = (key, time.monotonic() + 100, body["id"], ticket[3])
-                        body["action"] = wire.SSH_WINDOW_CAPTURE
+                        if ticket[3] == wire.WINDOW_CAPTURE:
+                            body["action"] = wire.SSH_WINDOW_CAPTURE
                 elif not (ticket[2] and body.get("action") == wire.WINDOW_PART
                           and isinstance(body.get("args"), dict) and body["args"].get("id") == ticket[2]):
                     raise PermissionError("Window ticket cannot be reused.")
-            elif body.get("action") in (wire.SSH_WINDOW_CAPTURE, *wire.WINDOW_CONTROLS):
+            elif body.get("action") in (wire.SSH_WINDOW_CAPTURE, *wire.WINDOW_CONTROLS, *wire.APP_ACTIONS):
                 raise PermissionError("Use the enrolled SSH account.")
             try:
                 result = self._dispatch(body, pipe, ssh=ssh)
@@ -409,7 +434,8 @@ class Service:
                 result = error(403, str(exc))
             except (OSError, sqlite3.Error):
                 result = error(503, "Cannot verify WBSM state or write the audit trail.")
-            if ssh and (body["action"] in wire.WINDOW_CONTROLS or result.get("error") or result.get("last") is True):
+            if ssh and (body["action"] in (*wire.WINDOW_CONTROLS, wire.APP_LIST, *wire.APP_CONTROLS)
+                        or result.get("error") or result.get("last") is True):
                 if self._frame and self._frame[0] == ticket[2]:
                     self._clear_frame()
                 self._ticket = None
@@ -436,6 +462,11 @@ class Service:
                 return error(409, "Request already received.")
             if not ssh and action in (*wire.WINDOW_ACTIONS, wire.WINDOW_PART) and not _window_peer(pipe):
                 return error(403, "Use the API worker of this WBSM instance in the same Windows session.")
+            if action in wire.APP_ACTIONS:
+                if not ssh or not wire.valid_app_args(action, args):
+                    return error(403, "Scoped application proof required.")
+                if action == wire.APP_CAPTURE and args["grant"] in self.paused_apps:
+                    return error(409, "Application snapshots paused.")
             if action == wire.WINDOW_PART:
                 return self._window_part(db, args, ssh)
             if action == "status" and not args:
@@ -454,12 +485,12 @@ class Service:
             digest = _digest(action, args)
             prior = self._find(db, ident)
             if prior:
-                if action in wire.WINDOW_CONTROLS:
+                if action in (*wire.WINDOW_CONTROLS, *wire.APP_ACTIONS):
                     return error(409, "Operation already received. Check SSH window state.")
                 if prior[5] != digest:
                     return error(409, "Operation ID already used with different arguments.")
                 return self._receipt(prior, True)
-            if action in (*wire.WINDOW_ACTIONS, *wire.WINDOW_CONTROLS) and self._frame:
+            if action in (*wire.WINDOW_ACTIONS, *wire.WINDOW_CONTROLS, *wire.APP_ACTIONS) and self._frame:
                 return error(409, "A WBSM window image is still in transit.")
             switch = action in wire.WINDOW_CONTROLS
             if switch and (not ssh or args):
@@ -477,10 +508,18 @@ class Service:
                            (ident, action, digest, "denied", now, now))
                 return dict(error(403 if isinstance(exc, PermissionError) else 400, str(exc)), operationId=ident)
             db.execute("DELETE FROM receipts WHERE finished<?", (now - 90 * 86400,))
-            if switch:
-                paused = action == "desktop.wbsm.pause"
-                db.execute("INSERT OR IGNORE INTO ssh_window_pause VALUES(1)" if paused
-                           else "DELETE FROM ssh_window_pause")
+            if action == wire.APP_LIST:
+                return {"applications": self.ops.app_summary(self.paused_apps)}
+            if switch or action in wire.APP_CONTROLS:
+                paused = action.endswith(".pause")
+                if switch:
+                    db.execute("INSERT OR IGNORE INTO ssh_window_pause VALUES(1)" if paused
+                               else "DELETE FROM ssh_window_pause")
+                else:
+                    grant = args["grant"]
+                    db.execute("INSERT OR IGNORE INTO app_pauses VALUES(?)" if paused
+                               else "DELETE FROM app_pauses WHERE grant_id=?", (grant,))
+                    self.ops.validate(action, args)
                 db.execute("INSERT INTO receipts VALUES(?,?,?,?,?,?)",
                            (ident, action, digest, "succeeded", now, now))
                 # Waiting for SQLite or the identity check may outlive the
@@ -490,8 +529,12 @@ class Service:
                         time.monotonic() >= self._ticket[1] or self._ticket[3] != action):
                     raise PermissionError("SSH window authorization expired.")
                 db.commit()
-                changed = self.window_paused != paused
-                self.window_paused = paused
+                if switch:
+                    changed = self.window_paused != paused
+                    self.window_paused = paused
+                else:
+                    changed = (grant in self.paused_apps) != paused
+                    self.paused_apps = self.paused_apps | {grant} if paused else self.paused_apps - {grant}
                 self.last_event = action
                 return dict(operationId=ident, state="paused" if paused else "enabled", changed=changed)
             if interrupt:
@@ -536,7 +579,7 @@ class Service:
             self.ops.validate(action, args)
             if self.stopped.is_set():
                 raise PermissionError("Management disabled.")
-            if action == wire.SSH_WINDOW_CAPTURE:
+            if action in (wire.SSH_WINDOW_CAPTURE, wire.APP_CAPTURE):
                 def lease():
                     ticket = self._ticket
                     return bool(not self.stopped.is_set() and ticket and ticket[2] == ident
@@ -546,19 +589,24 @@ class Service:
                 result = self.ops.run(action, args, self._progress, lease=lease)
             else:
                 result = self.ops.run(action, args, self._progress)
-            if action in wire.WINDOW_ACTIONS:
+            if action in (*wire.WINDOW_ACTIONS, wire.APP_CAPTURE):
                 if not isinstance(result, str) or not 0 < len(result) <= wire.MAX_WINDOW_DATA:
                     raise ValueError("Invalid main window frame.")
                 frame = result
-                result = {"target": "wbsm-main-window", "mimeType": "image/png"}
+                target = "app-" + args["grant"] if action == wire.APP_CAPTURE else "wbsm-main-window"
+                result = {"target": target, "mimeType": "image/png"}
             data = {"result": result}
             # Do not leave a successful but unreadable receipt for a broken adapter.
             json.dumps(data, allow_nan=False)
             state = "succeeded"
         except Exception as exc:
-            if action in wire.WINDOW_ACTIONS:
+            if action in (*wire.WINDOW_ACTIONS, wire.APP_CAPTURE):
                 reason = str(exc)
-                if isinstance(exc, PermissionError):
+                if action == wire.APP_CAPTURE:
+                    from app_snapshots import STATES
+                    data = error(403 if isinstance(exc, PermissionError) else 409,
+                                 reason if reason in STATES else "Application unavailable. Check the grant and Cua.")
+                elif isinstance(exc, PermissionError):
                     data = error(403, "WBSM window authorization changed or was revoked.")
                 elif reason in {"interactive-desktop-required", "wbsm-window-not-visible",
                                 "wbsm-dialog-open", "cua-not-installed", "cua-runtime-busy"}:
@@ -571,7 +619,7 @@ class Service:
             state = "failed"
         with self.lock:
             try:
-                abandoned = (action == wire.SSH_WINDOW_CAPTURE and
+                abandoned = (action in (wire.SSH_WINDOW_CAPTURE, wire.APP_CAPTURE) and
                              (not self._ticket or self._ticket[2] != ident or time.monotonic() >= self._ticket[1]))
                 if frame and (self.stopped.is_set() or abandoned):
                     data = error(403, "WBSM window authorization changed or was revoked.")

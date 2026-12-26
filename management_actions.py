@@ -6,8 +6,11 @@ import os
 from pathlib import Path
 import re
 import stat
+import threading
 import time
 
+import app_snapshots
+import management_client as wire
 import browser_runtime
 import cua_runtime
 import cua_session
@@ -139,9 +142,21 @@ class Operations:
         self._window_worker = WindowWorker(main_widget)
         self._last_capture = "none"
         self._captured_hwnd = None
+        self._app_stop = threading.Event()
+        self._app_target = None
+        self.app_notice = None
 
     def close(self):
+        self._app_stop.set()
         self._window_worker.close()
+
+    def app_summary(self, paused):
+        return app_snapshots.summary(self.policy, paused, live=True)
+
+    def check_app_delivery(self, grant):
+        entry = app_snapshots.authorized(self.policy, grant)
+        if self._app_stop.is_set() or self._app_target != app_snapshots.resolve(entry):
+            raise PermissionError("window-changed")
 
     def window_health(self):
         return dict(worker=self._window_worker.state(), lastCapture=self._last_capture)
@@ -232,6 +247,13 @@ class Operations:
                                                         "captureVerified", "captureDiagnostics") if k in desktop}}}
 
     def validate(self, action, args):
+        if action in wire.APP_ACTIONS:
+            if (not wire.valid_app_args(action, args) or not self.main_widget or self._app_stop.is_set()
+                    or self.maintenance() or approvals_required(self.root)):
+                raise PermissionError("Application snapshots unavailable in this session.")
+            if action != wire.APP_LIST:
+                app_snapshots.authorized(self.policy, args["grant"])
+            return
         if action not in self.available():
             raise PermissionError("Action not available in the current Windows session or management scope.")
         if action in ("ssh.keys", "directories.list", "ssh.logs"):
@@ -487,6 +509,18 @@ class Operations:
         return desktop
 
     def run(self, action, args, report, *, lease=None):
+        if action == wire.APP_CAPTURE:
+            def check():
+                if not (lease and lease() and self.app_notice):
+                    raise PermissionError("notice-unavailable")
+                self.check_identity()
+                self.validate(action, args)
+
+            check()
+            entry = app_snapshots.authorized(self.policy, args["grant"])
+            self._app_target = None
+            png, self._app_target = app_snapshots.capture(entry, check, self.app_notice, self._app_stop)
+            return png
         if action in WINDOW_ACTIONS:
             def authorize():
                 if self._window_worker.state() == "closed" or (action == SSH_WINDOW_CAPTURE and not (lease and lease())):

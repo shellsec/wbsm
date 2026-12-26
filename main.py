@@ -12126,6 +12126,7 @@ class BatchManagerApp(TaskFeatureMixin):
                 api_settings=self._api_config if hasattr(self, "_api_config") else None,
                 main_widget=self.root.winfo_id())
             self._desktop_monitor = Monitor(self._management)
+            self._management.notices.poll(self.root)
             self.root.after(100, self._desktop_monitor.tick, self.root)
             self._refresh_remote_access_title(start_if_configured=not self._maintenance_active)
         restarted = self._restore_restarted_tasks()
