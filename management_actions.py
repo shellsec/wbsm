@@ -1,4 +1,5 @@
 """The exact maintenance operations delegated by the local WBSM owner."""
+import base64
 import ctypes
 import json
 import os
@@ -13,6 +14,7 @@ import cua_session
 import program_update
 import remote_access as ra
 import runtime_checks
+from wbsm_window_worker import WindowWorker, WorkerUnavailable
 from management_client import WINDOW_CAPTURE, SSH_WINDOW_CAPTURE, WINDOW_ACTIONS
 from version import __version__
 
@@ -134,6 +136,20 @@ class Operations:
         self.maintenance = maintenance
         self.enrollment_current = enrollment_current
         self.main_widget = main_widget
+        self._window_worker = WindowWorker(main_widget)
+        self._last_capture = "none"
+        self._captured_hwnd = None
+
+    def close(self):
+        self._window_worker.close()
+
+    def window_health(self):
+        return dict(worker=self._window_worker.state(), lastCapture=self._last_capture)
+
+    def check_window_delivery(self):
+        if (not self._captured_hwnd or self._window_worker.state() == "closed"
+                or self._captured_hwnd != cua_session._main_window(self.main_widget)):
+            raise PermissionError("wbsm-window-changed")
 
     def check_identity(self):
         if not self.enrollment_current():
@@ -470,15 +486,43 @@ class Operations:
             desktop["pipe"] = session.name
         return desktop
 
-    def run(self, action, args, report):
+    def run(self, action, args, report, *, lease=None):
         if action in WINDOW_ACTIONS:
             def authorize():
+                if self._window_worker.state() == "closed" or (action == SSH_WINDOW_CAPTURE and not (lease and lease())):
+                    raise PermissionError("Management stopped.")
                 self.check_identity()
                 self.validate(action, args)
             authorize()
             report("desktop.wbsm.capture")
+            self._last_capture = "failed"
+            self._captured_hwnd = None
             try:
-                return cua_session.capture_main_window(self.main_widget, authorize)
+                hwnd = cua_session._main_window(self.main_widget)
+                try:
+                    png = self._window_worker.capture(authorize)
+                    backend = "cua"
+                except WorkerUnavailable:
+                    # Only a worker transport failure qualifies. Never switch
+                    # targets, retry a denied capture, or bypass an uninstall.
+                    import wbsm_window_capture as native
+                    authorize()
+                    if hwnd != cua_session._main_window(self.main_widget):
+                        raise PermissionError("wbsm-window-changed")
+                    root = cua_runtime.home()
+                    if not cua_runtime.installed(root):
+                        raise RuntimeError("cua-not-installed")
+                    with cua_runtime._runtime_lock(root, usage="wbsm"):
+                        cua_runtime._validate(cua_runtime.executable(root).parent)
+                        report("desktop.wbsm.native")
+                        png = native.capture_main(self.main_widget, authorize)
+                    backend = "native"
+                authorize()
+                if hwnd != cua_session._main_window(self.main_widget):
+                    raise PermissionError("wbsm-window-changed")
+                self._last_capture = backend
+                self._captured_hwnd = hwnd
+                return base64.b64encode(png).decode("ascii")
             except cua_runtime.DriverBusy:
                 raise RuntimeError("cua-runtime-busy") from None
         if action.startswith("api."):

@@ -68,6 +68,27 @@ class Performance(unittest.TestCase):
     def call(self,*args,**kwargs):
         return asyncio.run(request(self.app,*args,**kwargs))
 
+    def test_desktop_health_requires_primary_loopback_and_never_reaches_management(self):
+        health = {"gui":"reporting", "instance":"a"*20, "listenerState":"off",
+                  "listenerReason":"none", "windowGrant":"not-configured",
+                  "worker":"idle", "lastCapture":"none"}
+        with patch.object(api,"run_cli",return_value=(json.dumps(health),"",0)) as cli, \
+                patch.object(api,"management_request") as pipe:
+            path = api._DESKTOP_HEALTH
+            self.assertIn(self.call(path,key="wrong")[0], (401,403))
+            self.assertEqual(self.call(path,client="192.0.2.1")[0],403)
+            self.assertEqual(self.call(path,headers=[(b"x-forwarded-for",b"127.0.0.1")])[0],403)
+            self.assertEqual(self.call(path+"?window=1")[0],400)
+            with patch.object(api,"DISABLE_AUTH",True):
+                self.assertEqual(self.call(path)[0],403)
+            cli.assert_not_called()
+            status, response, headers = self.call(path)
+            self.assertEqual((status,response,headers[b"cache-control"]), (200,health,b"no-store"))
+            cli.assert_called_once_with("--internal-desktop-health",json_out=False,timeout=25)
+            cli.return_value=(json.dumps(dict(health, title="private")),"",0)
+            self.assertEqual(self.call(path)[0],503)
+            pipe.assert_not_called()
+
     def test_wbsm_window_is_dedicated_to_opted_in_owner_and_never_selectable(self):
         path = "/remote-access/desktop/wbsm/screenshot"
         second = b"wbsm-m1-" + b"a"*20 + b"-" + b"x"*43

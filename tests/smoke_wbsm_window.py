@@ -149,6 +149,9 @@ def launch(stack, folder, data, binary, account, enabled):
     else:
         raise AssertionError(("API or GUI unavailable", gui.poll(), server.poll(), store.database.exists(), _window(exe)))
     time.sleep(.8)
+    heartbeat = call(200, secret=None, route="/remote-access/desktop/readiness", method="GET")
+    assert heartbeat["instance"] == store.instance and heartbeat["listenerState"] == "ready", heartbeat
+    assert heartbeat["windowGrant"] == "not-granted", heartbeat
     status = call(200, route="/remote-access/status", method="GET")
     assert status["instance"] == store.instance
     assert status["desktop"]["wbsmWindowGranted"] is enabled

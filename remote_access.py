@@ -442,7 +442,7 @@ def _ssh_endpoints(connection, tailscale=None):
 
 
 def _connection_handoff(connection, detected_public_ip=None, *, tailscale=None, service_status="Unknown", task_api=None,
-                        app_share=None, desktop_endpoint=None, management=None):
+                        app_share=None, desktop_endpoint=None, management=None, health_instance=None):
     addresses = _connection_addresses(connection)
     endpoints = _ssh_endpoints(connection, tailscale)
     # Use the same selection for the SSH copy button, AI handoff and Cua.
@@ -479,6 +479,9 @@ def _connection_handoff(connection, detected_public_ip=None, *, tailscale=None, 
         if detected_ip and detected_ip.is_global and not detected_ip.is_multicast else {}
     )
     mode, forwarding, hint = _forward_handoff(connection)
+    health = {}
+    if health_instance:
+        health = {"instance": health_instance, "command": "python remote_cli.py <alias> --desktop-health"}
     access_help = (
         "\n\n本实例已授权远程管理。使用 wbsm-operations 包的 remote_cli.py 和已验证的 SSH 别名。"
         "首次可从本接入 JSON 登记别名并核对主机指纹，已登记时先 --verify。"
@@ -489,9 +492,15 @@ def _connection_handoff(connection, detected_public_ip=None, *, tailscale=None, 
         "已授权桌面断线时可用 desktop.info 查看可重连状态。管理密钥本身不授予桌面权限。"
         if management else ""
     )
+    if health:
+        access_help += (
+            "\n\n桌面诊断不依赖远程管理通道。若管理未开启或无响应，先用本次接入信息登记 SSH 别名，"
+            "使用控制端 WBSM_API_KEY 运行 python remote_cli.py <alias> --desktop-health。"
+            "仅报告本实例的状态，desktopHealth 不授予管理、截图或输入权限。")
     if management and management.get("sshWindowGranted") is True:
         access_help += (
             "本实例已授权 SSH 账号截取 WBSM 主窗口。先运行 python remote_cli.py <alias> --cua-status 核对 mainWindow，"
+            "若管理通道无响应，先检查监听原因，勿重复请求截图。"
             "applicationShare 只代表单独的应用共享。就绪后使用已登记的控制端别名和 WBSM_API_KEY 运行 "
             "python remote_cli.py <alias> --wbsm-screenshot main.png，SSH 方式无需管理密钥。"
             "只返回本实例主窗口，不能改截其他应用或用测试图替代。")
@@ -503,6 +512,7 @@ def _connection_handoff(connection, detected_public_ip=None, *, tailscale=None, 
     return {
         **forwarding,
         **({"remoteManagement": management} if management else {}),
+        **({"desktopHealth": health} if health else {}),
         "accessStatus": {
             "route": "tailscale" if tailscale else "configured-addresses",
             "openSshService": service_status,
@@ -960,6 +970,7 @@ def show_remote_access(parent, get_public_ip=lambda: None, *, get_task_api=None,
             app_share=get_share(),
             desktop_endpoint=get_desktop_endpoint(),
             management=manager.handoff(info["account"]) if manager else None,
+            health_instance=manager.store.instance if manager else None,
         )
 
     def copy_connection():

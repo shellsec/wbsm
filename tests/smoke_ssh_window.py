@@ -18,6 +18,7 @@ from unittest.mock import patch
 from urllib.request import build_opener, ProxyHandler
 
 from smoke_wbsm_window import ROOT, cs, rt, remote_cli, wire, Enrollment, PUBLIC_DEFAULT_KEY
+from desktop_health import read as read_heartbeat
 import smoke_management
 
 
@@ -27,7 +28,7 @@ def stop(process):
     process.wait(timeout=10)
 
 
-def check(ssh, archive):
+def check(ssh, archive=None, native=False, no_listener=False):
     with tempfile.TemporaryDirectory(dir=ROOT / "build") as tmp, ExitStack() as stack:
         work = Path(tmp).resolve()
         local = work / "profile"
@@ -36,14 +37,16 @@ def check(ssh, archive):
         local.mkdir()
         for src in ROOT.glob("*.py"):
             shutil.copyfile(src, app / src.name)
-        rt.install(local / "WindowsBatchScriptManager" / "Cua", lambda *_: None, offline=archive.resolve())
+        if not no_listener:
+            rt.install(local / "WindowsBatchScriptManager" / "Cua", lambda *_: None, offline=archive.resolve())
         # A separate sshd runs as the test user on 127.0.0.1. Only the disposable
         # GUI receives its fixture account instead of the machine's registry identity.
         info = stack.enter_context(smoke_management.loopback(work, ssh))
         store = Enrollment(app, local)
-        policy = dict(account=info["account"], sid=cs.identity()[0], sshWindowRevision=cs.grant_revision(),
-                      forwarding=[], ports=[], directories=[], wbsmWindow=False)
-        store.save(policy)
+        if not no_listener:
+            policy = dict(account=info["account"], sid=cs.identity()[0], sshWindowRevision=cs.grant_revision(),
+                          forwarding=[], ports=[], directories=[], wbsmWindow=False)
+            store.save(policy)
         with socket.socket() as s:
             s.bind(("127.0.0.1",0))
             port = s.getsockname()[1]
@@ -55,6 +58,11 @@ def check(ssh, archive):
         setup = ("import remote_access, main\nfrom unittest.mock import patch\n"
                  "with patch.object(remote_access,'_load_connection_info',return_value="+repr(info)+"):\n"
                  "    main.BatchManagerApp().run()\n")
+        if native:
+            # Simulate just the driver failure in this disposable GUI, never in product code.
+            setup = ("from wbsm_window_worker import WindowWorker, WorkerUnavailable\n"
+                     "from unittest.mock import patch\n"
+                     "patch.object(WindowWorker, 'capture', side_effect=WorkerUnavailable('eof')).start()\n" + setup)
         options = dict(cwd=app,env=env,stdin=subprocess.DEVNULL,creationflags=subprocess.CREATE_NO_WINDOW)
         gui = subprocess.Popen([sys.executable, "-c", setup], **options)
         stack.callback(stop, gui)
@@ -64,7 +72,7 @@ def check(ssh, archive):
         http = build_opener(ProxyHandler({}))
         deadline = time.monotonic()+30
         while time.monotonic()<deadline and api.poll() is None and gui.poll() is None:
-            if store.database.exists():
+            if read_heartbeat(app).get("gui") == "reporting" and (no_listener or store.database.exists()):
                 try:
                     with http.open(f"http://127.0.0.1:{port}/health",timeout=1) as response:
                         assert response.status==200
@@ -83,6 +91,16 @@ def check(ssh, archive):
         with patch.object(remote_cli,"_profile_path",return_value=work/"qa.json"), \
                 patch.object(remote_cli,"_tool",return_value=str(ssh/"ssh.exe")), \
                 patch.dict(os.environ,dict(wire.client_env(),WBSM_API_KEY_QA=PUBLIC_DEFAULT_KEY),clear=True):
+            health = remote_cli._desktop_health(args,profile)
+            if no_listener:
+                assert health["gui"] == "reporting" and health["listenerState"] == "off", health
+                assert health["windowGrant"] == "not-configured", health
+                assert health["lastCapture"] == "none" and health["worker"] == "idle", health
+                assert not store.file.exists() and not store.database.exists()
+                assert not args.wbsm_screenshot.exists()
+                print("SSH + local API reported listener off and grant not configured. No enrollment or capture.")
+                return
+            assert health["listenerState"] == "ready" and health["windowGrant"] == "saved", health
             readiness = remote_cli._cua_status(args,profile)
             assert readiness == dict(mainWindow="ready", applicationShare="off",
                                      captureReady=True, apiVerified=False), readiness
@@ -94,6 +112,10 @@ def check(ssh, archive):
                 row=db.execute("SELECT action,state FROM receipts WHERE id=?",(receipt["operationId"],)).fetchone()
                 assert row == (wire.SSH_WINDOW_CAPTURE,"succeeded"),row
             print("SSH + default API key, no management key, main window PNG",len(png),"bytes, receipt verified.")
+            time.sleep(1.8)
+            outcome = remote_cli._desktop_health(args,profile)
+            assert outcome["lastCapture"] == ("native" if native else "cua"), outcome
+            print("Live GUI heartbeat confirmed backend:", outcome["lastCapture"])
             store.save(dict(policy,sshWindowRevision=None))
             args.wbsm_screenshot=work/"after-revocation.png"
             try:
@@ -109,6 +131,12 @@ def check(ssh, archive):
 if __name__=="__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("ssh",type=Path)
-    parser.add_argument("archive",type=Path)
+    parser.add_argument("archive",type=Path,nargs="?")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--native", action="store_true")
+    mode.add_argument("--no-listener", action="store_true",
+                      help="Only test API diagnostics, without installing a driver or granting window access")
     args=parser.parse_args()
-    check(args.ssh.resolve(),args.archive.resolve())
+    if not args.no_listener and not args.archive:
+        parser.error("archive is required for capture tests")
+    check(args.ssh.resolve(),args.archive,args.native,args.no_listener)

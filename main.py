@@ -12119,11 +12119,14 @@ class BatchManagerApp(TaskFeatureMixin):
                 self._maintenance_state = "active"
         if sys.platform == "win32":
             from management_ui import Management
+            from desktop_health import Monitor
             self._management = self.root.wbsm_management = Management(
                 sys.modules[__name__], lambda: self._maintenance_active or getattr(self, "_restart_pending", False)
                 or getattr(self, "_update_busy", False) or getattr(self, "_sync_busy", False),
                 api_settings=self._api_config if hasattr(self, "_api_config") else None,
                 main_widget=self.root.winfo_id())
+            self._desktop_monitor = Monitor(self._management)
+            self.root.after(100, self._desktop_monitor.tick, self.root)
             self._refresh_remote_access_title(start_if_configured=not self._maintenance_active)
         restarted = self._restore_restarted_tasks()
         if self._should_start_minimized():
@@ -12156,6 +12159,8 @@ class BatchManagerApp(TaskFeatureMixin):
         finally:
             if manager := getattr(self.root, "wbsm_management", None):
                 manager.close()
+            if monitor := getattr(self, "_desktop_monitor", None):
+                monitor.close()
 
 
 def _running_restart_targets(items, get_pid):
@@ -13097,6 +13102,10 @@ def _read_worker():
 
 
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--internal-desktop-health"]:
+        from desktop_health import read
+        print(json.dumps(read(CONFIG_PATH.parent), ensure_ascii=True))
+        sys.exit(0)
     if sys.argv[1:] == ["--internal-management"]:
         from management_client import local_worker
         sys.exit(local_worker(CONFIG_PATH.parent, sys.stdin, sys.stdout))

@@ -473,22 +473,24 @@ python .\remote_cli.py office --manage history
 
 如果提示「未共享 · 无可用窗口」，本次没有创建连接，也不会打开测试窗口。仅有托盘图标、窗口被隐藏或已经提权时，先检查应用状态和运行账号。通过远程管理的 `desktop.info` 可查看 `applicationCounts` 中的数量。程序名只显示在目标机，窗口标题不会写入接入信息。
 
-**截 WBSM 自己的主窗口**。在「远程运维 → 远程管理 → 管理范围」勾选「允许 SSH 账号通过 API 截取本实例主窗口（仅查看）」并保存。启用已鉴权的 API、安装 Cua，关闭 WBSM 的对话框，保持主窗口可见、桌面解锁。这个权限适用于该 SSH 账号的所有登录。公钥发生变更后需要重新授权。升级不会扩大原有授权。
+**截 WBSM 自己的主窗口**。在「远程运维 → 远程管理 → 管理范围」勾选「允许 SSH 账号通过 API 截取本实例主窗口（仅查看）」并保存。此权限对该账号的所有 SSH 登录生效，只能查看本实例主窗口。其他应用共享和键鼠操作另行授权。取消勾选并保存即可撤销。升级只恢复已有授权。
 
-**先查状态**。已授权 SSH 主窗口截图后，在开发机运行 `python remote_cli.py office --cua-status`，无需独立管理密钥。该命令只查窗口条件，不启动驱动、不申请截图凭据，也不验证 API。
+**开发机诊断与取图**。用当前实例的接入信息登记 SSH 别名（示例为 `office`），在开发机设置 `WBSM_API_KEY` 或 `WBSM_API_KEY_OFFICE`。目标机需启动已鉴权的 API。已确认的默认主密钥可用于 SSH 回环调用，无需独立管理密钥。
+
+1. `python remote_cli.py office --desktop-health` 经 SSH 调用目标机回环接口 `GET /remote-access/desktop/readiness`。即使管理通道未启动也能诊断，不授权、不截图。仅有 `desktopHealth.instance` 的接入信息可用于诊断。
+2. `python remote_cli.py office --cua-status` 用已授权的 SSH 账号检查窗口条件，不验证 API。取图前请确认别名已登记 `remoteManagement.instance`，Cua 已安装，桌面解锁，主窗口可见，WBSM 弹窗已关闭。
+3. `mainWindow: ready` 后运行 `python remote_cli.py office --wbsm-screenshot main.png`，使用新文件名。自定义 API 端口时，第 1、3 步加 `--api-port 端口号`。收到并核对 PNG 后再确认成功。
 
 | 返回状态 | 下一步 |
 |---|---|
-| `mainWindow: ready` | 可以请求截图，收到 PNG 后再确认成功。 |
-| `wbsm-dialog-open` 或 `wbsm-window-not-visible` | 关闭 WBSM 弹窗并还原主窗口。 |
-| `interactive-desktop-required` 或 `cua-not-installed` | 检查交互桌面是否解锁、是否已安装 Cua。 |
-| `applicationShare: off` | 没有共享其他应用，仍可按主窗口授权取图。 |
+| `gui: not-reporting` | 核对 WBSM 和 API 是否在同一安装目录、同一 Windows 用户及登录会话运行。 |
+| `listenerState: off` 或 `windowGrant: not-configured` | 检查目标实例是否已启用远程管理并保存授权。 |
+| `listenerState: retrying` 或 `failed` | 恢复中请等待，勿重复提交。失败时查看 `listenerReason` 和目标机「远程管理」提示。 |
+| `windowGrant: not-granted` 或 `keys-changed` | 由管理员核对 SSH 账号和公钥，再明确授权并保存。 |
+| `windowGrant: saved` | 已保存授权，继续检查窗口状态。 |
+| `applicationShare: off` | 未共享其他应用，不影响已授权的主窗口。 |
 
-如果管理通道无响应，请核对正在运行的实例和「远程管理」按钮上的 SSH 主窗口授权状态。单独启用 Cua 应用共享不会授予 WBSM 主窗口截图权限。重连应用后先用 `computer({})` 重新查看。输入结果不明时先核实，避免重复操作。
-
-**开发机取图**。用包含 `remoteManagement.instance` 的接入信息登记 SSH 别名，在控制端设置 `WBSM_API_KEY` 或该别名专用的 `WBSM_API_KEY_OFFICE`。运行 `python remote_cli.py office --wbsm-screenshot main.png`。文件名须为新文件。自定义端口时加 `--api-port 端口号`。已在 WBSM 确认的默认主密钥可以使用，无需单独配置管理密钥。
-
-控制端通过 SSH 获取一次性凭证，自动调用目标机回环接口 `POST /remote-access/desktop/wbsm/screenshot`。接口只返回本实例的主窗口 PNG，可能包含任务、地址和日志。目标机不保存图片。权限不含键鼠、其他程序或整张桌面。取消勾选并保存即可撤销。已使用管理密钥的用户可以继续使用单独的管理密钥授权。
+控制端通过 SSH 获取一次性凭证，调用 `POST /remote-access/desktop/wbsm/screenshot`。优先使用 Cua，仅在驱动通信故障时，64 位 Windows 10 Build 18362 及以上的兼容环境可尝试原生 Windows Graphics Capture。两种方式都不会绕过锁屏、弹窗或授权拒绝。目标机不保存图片。PNG 可能包含任务、地址和日志。原有管理密钥授权仍可单独使用。
 
 **接口与排障**。SSH 方式由控制端自动使用 `X-API-Key` 和一次性 `X-WBSM-SSH-Window`，凭证须在 30 秒内提交。管理密钥方式继续使用 `X-API-Key` 和 `X-WBSM-Management-Key`。两种方式分别对应 `desktop.sshWindowGranted` 和 `desktop.wbsmWindowGranted`。成功响应包含 `X-WBSM-Capture-Target: wbsm-main-window` 和 `X-WBSM-Operation-Id`。接口不接受 PID、应用名或窗口编号。403 时核对账号、授权、审批策略和实例。409 时检查桌面、最小化状态、其他对话框及 Cua 是否可用。管理历史只记操作元数据。调用 `desktop.info` 可了解 `eligible`、`minimized`、`untitled`、`hidden`、`excluded`、`restricted` 和当前会话的 `availableInGrant`。各字段可能分别按窗口或进程统计，不宜相加。自检请单独使用 `POST /remote-access/desktop/test`，测试窗口取图后自动关闭。
 

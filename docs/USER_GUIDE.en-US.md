@@ -427,22 +427,24 @@ For keys, folders and logs, pass the returned `nextOffset` as `{"offset":32}` to
 
 **Not shared · No eligible window** means WBSM created no connection and opened no test window. Check for a tray-only, hidden or elevated app. With management access, `desktop.info` reports counts in `applicationCounts`. Executable names in the preview stay on the target and the handoff omits window titles.
 
-**Capture WBSM's main window.** In **Remote Access → Remote management → Scope**, select **Allow SSH account + local API to view this WBSM window** and save. Start the authenticated API, install Cua, close WBSM dialogs and leave the main window visible on an unlocked desktop. This covers all logins to the enrolled SSH account until the SSH keys change. Updates preserve existing permissions.
+**Capture WBSM's main window.** In **Remote Access → Remote management → Scope**, select **Allow SSH account + local API to view this WBSM window** and save. This read-only grant covers all logins to that SSH account for this instance's main window. Other apps and input require separate permission. Uncheck and save to revoke. Updates restore only existing grants.
 
-**Check readiness first.** After granting SSH access to the WBSM window, run `python remote_cli.py office --cua-status` on the controller. It needs no management key. It checks the window without starting the driver, requesting a screenshot ticket or testing the API.
+**Diagnose and capture from the controller.** Enroll the SSH alias (`office` below) from the current instance's handoff. Set `WBSM_API_KEY` or `WBSM_API_KEY_OFFICE` on the controller and start the authenticated API on the target. A confirmed default primary key works over SSH through loopback without a separate management key.
+
+1. `python remote_cli.py office --desktop-health` uses SSH to call `GET /remote-access/desktop/readiness` on the target's loopback interface. It works even when the management listener is down, grants no access and takes no image. A handoff with only `desktopHealth.instance` supports diagnostics.
+2. `python remote_cli.py office --cua-status` checks window conditions through the authorized SSH account without testing the API. For capture, enroll the alias with `remoteManagement.instance`, install Cua, unlock the desktop, restore the main window and close WBSM dialogs.
+3. Once `mainWindow: ready` appears, run `python remote_cli.py office --wbsm-screenshot main.png` with a new filename. For a custom API port add `--api-port PORT` in steps 1 and 3. Verify the returned PNG before reporting success.
 
 | State | Next step |
 |---|---|
-| `mainWindow: ready` | Request the screenshot and verify the returned PNG. |
-| `wbsm-dialog-open` or `wbsm-window-not-visible` | Close WBSM dialogs and restore the main window. |
-| `interactive-desktop-required` or `cua-not-installed` | Check that the desktop is unlocked and Cua is installed. |
-| `applicationShare: off` | No other app is shared. The WBSM window grant still works independently. |
+| `gui: not-reporting` | Verify that WBSM and the API run from the same installation under the same Windows user and login session. |
+| `listenerState: off` or `windowGrant: not-configured` | Check that remote management is enabled and the grant was saved for this instance. |
+| `listenerState: retrying` or `failed` | Wait during recovery without replaying requests. On failure, check `listenerReason` and the target's Remote management panel. |
+| `windowGrant: not-granted` or `keys-changed` | Have the owner verify the SSH account and keys before granting access and saving. |
+| `windowGrant: saved` | The grant is saved. Continue with the window check. |
+| `applicationShare: off` | No other app is shared. The main window grant still works independently. |
 
-If management does not respond, verify the running instance and SSH window grant on the Remote management button. App sharing alone does not grant access to WBSM. After reconnecting to a shared app, use `computer({})` to inspect it again. Verify uncertain input before taking further action.
-
-**On the controller**, enroll an SSH alias from a handoff containing `remoteManagement.instance`. Set `WBSM_API_KEY` or `WBSM_API_KEY_OFFICE` for the alias `office`. Run `python remote_cli.py office --wbsm-screenshot main.png` with a new filename. Add `--api-port PORT` for a custom port. The confirmed default API key works through SSH without a separate management key.
-
-The client obtains a single-use credential over SSH and calls `POST /remote-access/desktop/wbsm/screenshot` on the target's loopback interface. The PNG shows only this WBSM main window, including tasks, addresses and logs. No copy is kept on the target. This grants no input, other apps or desktop access. Uncheck and save to revoke. Existing management-key access has a separate opt-in.
+The client obtains a single-use credential over SSH and calls `POST /remote-access/desktop/wbsm/screenshot`. WBSM uses Cua first. Only a driver communication failure can trigger native Windows Graphics Capture on supported 64-bit systems running Windows 10 build 18362 or later. Both methods stop on a locked desktop, an open WBSM dialog or denied access. The target keeps no image. The PNG may show tasks, addresses and logs. Existing management-key access has a separate opt-in.
 
 **API and troubleshooting.** The SSH client sends `X-API-Key` and a one-time `X-WBSM-SSH-Window` proof within 30 seconds. The management-key flow uses `X-API-Key` and `X-WBSM-Management-Key`. The two grants correspond to `desktop.sshWindowGranted` and `desktop.wbsmWindowGranted`. Success headers include `X-WBSM-Capture-Target: wbsm-main-window` and `X-WBSM-Operation-Id`. This endpoint accepts no PID, application name or window handle. For 403 check credentials, consent, approval policy and instance. For 409 check the desktop, minimization, open dialogs and Cua availability. Management history records operation metadata only. `desktop.info` can report `eligible`, `minimized`, `untitled`, `hidden`, `excluded`, `restricted` and `availableInGrant`. Counts may represent windows or processes, so do not sum them. For diagnostics only, use `POST /remote-access/desktop/test`. Its temporary window closes after capture.
 

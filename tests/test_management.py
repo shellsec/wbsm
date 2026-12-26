@@ -568,7 +568,8 @@ class ScopeTests(unittest.TestCase):
         with patch.object(self.act.cua_runtime, "supported", return_value=True), \
                 patch.object(self.act.cua_session, "grant_revision", return_value="old") as revision, \
                 patch.object(self.ops, "check_identity"), \
-                patch.object(self.act.cua_session, "capture_main_window") as capture:
+                patch.object(self.act.cua_session, "_main_window", return_value=22), \
+                patch.object(self.ops._window_worker, "capture") as capture:
             self.ops.validate(wire.WINDOW_CAPTURE, {})
             self.assertNotIn(wire.SSH_WINDOW_CAPTURE, self.ops.available())
             self.policy.update(wbsmWindow=False, sshWindowRevision="old")
@@ -580,13 +581,12 @@ class ScopeTests(unittest.TestCase):
             with patch.object(self.ops, "maintenance", return_value=True):
                 self.assertNotIn(wire.SSH_WINDOW_CAPTURE, self.ops.available())
 
-            def revoke(widget, authorize):
-                self.assertIs(widget, self.ops.main_widget)
+            def revoke(authorize):
                 revision.return_value = "changed"
                 authorize()
 
             capture.side_effect = revoke
-            self.assertRaises(PermissionError, self.ops.run, wire.SSH_WINDOW_CAPTURE, {}, Mock())
+            self.assertRaises(PermissionError, self.ops.run, wire.SSH_WINDOW_CAPTURE, {}, Mock(), lease=lambda:True)
             capture.assert_called_once()
             self.assertNotIn(wire.SSH_WINDOW_CAPTURE, self.ops.available())
             revision.side_effect = OSError()

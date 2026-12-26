@@ -43,9 +43,11 @@ class Enrollment:
         self.database = self.folder / "history.sqlite3"
 
     def read(self):
-        if not self.file.exists():
+        try:
+            data = self.file.read_bytes()
+        except FileNotFoundError:
             return None
-        settings = json.loads(protect(self.file.read_bytes(), decrypt=True))
+        settings = json.loads(protect(data, decrypt=True))
         if wire.key_instance(settings["key"]) != self.instance:
             raise ValueError("Management key belongs to a different WBSM.")
         return settings
@@ -130,20 +132,27 @@ def _account_peer(pipe, expected_sid):
 class Service:
     """One short authenticated exchange per connection. Slow work runs separately."""
 
-    def __init__(self, settings, database, operations):
+    def __init__(self, settings, database, operations=None, *, operations_factory=None):
         self.key = settings["key"]
         self.name = wire.PIPE_PREFIX + wire.key_instance(self.key)
         self.sid = settings["sid"]
         self.db = database
         self.ops = operations
+        self._operations_factory = operations_factory
+        self._cleanup_lock = threading.Lock()
+        self._operations_closed = False
         self.stopped = threading.Event()
+        self.closed = False
         self.ready = threading.Event()
         self.fault = None
+        self.fault_code = None
+        self.ready_at = None
         self.thread = None
         self.lock = threading.RLock()
         self.active = None
         self.results = OrderedDict()
         self._frame = None
+        self._frame_deadline = 0
         self._expiry = None
         self._ticket = None
         self.progress = ""
@@ -159,20 +168,51 @@ class Service:
 
     def start(self):
         self.thread = threading.Thread(target=self._listen, name="WBSM management", daemon=True)
-        self.thread.start()
+        try:
+            self.thread.start()
+        except RuntimeError as exc:
+            self.fault, self.fault_code = str(exc)[:240], "listener-exited"
+            self.stopped.set()
+            self.ready.set()
+            self._close_operations()
 
     def close(self):
+        self.closed = True
         self.stopped.set()
-        with self.lock:
+        self._close_operations()
+        # A readiness check can be waiting on the Tk window thread. Never
+        # block that same thread behind the request lock. The listener's
+        # finally block discards the frame when an exchange is still active.
+        if not self.lock.acquire(blocking=False):
+            return
+        try:
             self._ticket = None
             self._clear_frame()
-        if self.thread and self.thread is not threading.current_thread():
+        finally:
+            self.lock.release()
+        if (self.ready.is_set() and self.thread and self.thread.is_alive()
+                and self.thread is not threading.current_thread()):
             self.thread.join(1)
+
+    def _close_operations(self):
+        # The GUI and listener can observe shutdown concurrently. Never close a
+        # replacement listener's worker or hold a service lock during shutdown.
+        with self._cleanup_lock:
+            if self._operations_closed or self.ops is None:
+                return
+            self._operations_closed = True
+            release = getattr(self.ops, "close", None)
+        if callable(release):
+            try:
+                release()
+            except Exception as exc:
+                self.fault = str(exc)[:240]
 
     def _clear_frame(self):
         if self._expiry:
             self._expiry.cancel()
         self._frame = self._expiry = None
+        self._frame_deadline = 0
 
     def _expire_frame(self, ident):
         with self.lock:
@@ -195,6 +235,16 @@ class Service:
         self.ops.validate(row[1], {})
         if not self._frame or self._frame[:2] != (ident, offset):
             return error(409, "Window image expired or already delivered.")
+        try:
+            self.ops.check_window_delivery()
+        except (PermissionError, OSError, RuntimeError, ValueError):
+            self._clear_frame()
+            return error(403, "The approved window is no longer available.")
+        now = time.monotonic()
+        if (now >= self._frame_deadline or self.stopped.is_set()
+                or (ssh and (not self._ticket or self._ticket[2] != ident or now >= self._ticket[1]))):
+            self._clear_frame()
+            return error(409, "Window image expired or already delivered.")
         data = self._frame[2]
         chunk = data[offset:offset + wire.WINDOW_PART_SIZE]
         end = offset + len(chunk)
@@ -205,11 +255,27 @@ class Service:
         return dict(operationId=ident, offset=offset, data=chunk, last=end == len(data))
 
     def _listen(self):
-        import cua_session as pipes
         handle = None
+        stage = "identity-unavailable"
         try:
+            import cua_session as pipes
+            if self._operations_factory is not None:
+                self.ops = self._operations_factory()
+            if self.stopped.is_set():
+                return
+            # Recheck the exact saved enrollment and current account SID on
+            # every start. Never create a listener from stale in-memory grants.
+            self.ops.check_identity()
+            if self.stopped.is_set():
+                return
+            stage = "pipe-unavailable"
             handle = pipes.create_pipe(self.name, self.sid, owner_sid=pipes.identity()[0])
+            if self.stopped.is_set():
+                return
+            stage = "audit-unavailable"
             self._prepare()
+            stage = "listener-exited"
+            self.ready_at = time.monotonic()
             self.ready.set()
             while not self.stopped.wait(.05):
                 if pipes.kernel.ConnectNamedPipe(handle, None):
@@ -227,11 +293,17 @@ class Service:
                 pipes.kernel.DisconnectNamedPipe(handle)
         except Exception as exc:
             self.fault = str(exc)[:240]
+            self.fault_code = ("authorization-changed" if stage == "identity-unavailable"
+                               and isinstance(exc, PermissionError) else stage)
         finally:
             if handle:
                 pipes.kernel.CloseHandle(handle)
             self.stopped.set()
             self.ready.set()
+            self._close_operations()
+            with self.lock:
+                self._ticket = None
+                self._clear_frame()
 
     def _exchange(self, kernel, handle):
         buf, n = c.create_string_buffer(8192), w.DWORD()
@@ -254,6 +326,8 @@ class Service:
                 response = self.handle(bytes(record).partition(b"\n")[0], pipe=handle) + b"\n"
             except PermissionError:
                 response = b"denied\n"
+            if self.stopped.is_set():
+                return
             if not kernel.WriteFile(handle, response, len(response), c.byref(n), None) or n.value != len(response):
                 return
             # DisconnectNamedPipe discards unread bytes. Wait for the reader to close
@@ -423,7 +497,16 @@ class Service:
             self.ops.validate(action, args)
             if self.stopped.is_set():
                 raise PermissionError("Management disabled.")
-            result = self.ops.run(action, args, self._progress)
+            if action == wire.SSH_WINDOW_CAPTURE:
+                def lease():
+                    ticket = self._ticket
+                    return bool(not self.stopped.is_set() and ticket and ticket[2] == ident
+                                and time.monotonic() < ticket[1])
+                if not lease():
+                    raise PermissionError("Expired window ticket.")
+                result = self.ops.run(action, args, self._progress, lease=lease)
+            else:
+                result = self.ops.run(action, args, self._progress)
             if action in wire.WINDOW_ACTIONS:
                 if not isinstance(result, str) or not 0 < len(result) <= wire.MAX_WINDOW_DATA:
                     raise ValueError("Invalid main window frame.")
@@ -459,6 +542,7 @@ class Service:
                                (state, int(time.time()), ident))
                 if frame and state == "succeeded" and not self.stopped.is_set():
                     self._frame = (ident, 0, frame)
+                    self._frame_deadline = time.monotonic() + 60
                     self._expiry = threading.Timer(60, self._expire_frame, (ident,))
                     self._expiry.daemon = True
                     self._expiry.start()
@@ -467,6 +551,7 @@ class Service:
                     self.results.popitem(last=False)
             except sqlite3.Error:
                 self.fault = "Cannot update management audit history. Check disk space."
+                self.fault_code = "audit-unavailable"
                 self.stopped.set()
             finally:
                 self.last_event = action + " · " + state

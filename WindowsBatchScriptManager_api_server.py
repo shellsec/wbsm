@@ -105,7 +105,7 @@ from pathlib import Path
 try:
     from version import __version__
 except ImportError:
-    __version__ = "1.3.95"
+    __version__ = "1.3.96"
 
 ROOT = Path(__file__).resolve().parent
 # 主程序：有 main.py 时用当前 Python 跑 CLI，避免拉起需 UAC 的 GUI exe（WinError 740）
@@ -758,6 +758,8 @@ _capture_slot = threading.BoundedSemaphore(1)
 _window_slot = threading.BoundedSemaphore(1)
 _WINDOW_ACTION = "desktop.wbsm.screenshot"
 _WINDOW_ROUTE = "/remote-access/desktop/wbsm/screenshot"
+_DESKTOP_HEALTH = "/remote-access/desktop/readiness"
+_health_slot = threading.BoundedSemaphore(1)
 _capture_transport = ContextVar("wbsm_capture_transport", default=False)
 CAPTURE_TEST_TOOL = {
     "name": "test_cua_capture",
@@ -801,6 +803,30 @@ def _maintenance_auth_enabled():
 def _can_test_capture():
     return (_maintenance_auth_enabled() and _capture_transport.get() and not _principal.get()
             and len(API_KEY) >= 16 and not any(c.isspace() for c in API_KEY))
+
+
+def _desktop_health():
+    """Read the GUI heartbeat without a management pipe, screenshot or desktop privilege."""
+    if not _health_slot.acquire(blocking=False):
+        raise HTTPException(status_code=409, detail="Desktop diagnostics already running.")
+    try:
+        out, _, code = run_cli("--internal-desktop-health", json_out=False, timeout=25)
+        try:
+            data = json.loads(out) if code == 0 and len(out) <= 1024 else None
+            if not isinstance(data, dict) or not re.fullmatch("[a-f0-9]{20}", data.get("instance", "")):
+                raise ValueError
+            fields = {"gui", "listenerState", "listenerReason", "windowGrant", "worker", "lastCapture"}
+            if data.get("gui") not in ("reporting", "stale", "not-reporting", "unavailable"):
+                raise ValueError
+            if set(data) != ({"instance"} | fields if data["gui"] == "reporting" else {"instance", "gui"}):
+                raise ValueError
+            if any(not re.fullmatch("[a-z-]{2,32}", data[k]) for k in fields & data.keys()):
+                raise ValueError
+            return data
+        except (ValueError, TypeError, RecursionError):
+            raise HTTPException(status_code=503, detail="Desktop diagnostics unavailable for this API and GUI.")
+    finally:
+        _health_slot.release()
 
 
 def _test_capture(arguments):
@@ -1616,6 +1642,7 @@ DOCS_HTML = r"""<!DOCTYPE html>
   <tr><td>GET</td><td><code>/capabilities</code></td><td>Execution inventory</td></tr>
   <tr><td>GET</td><td><code>/task-runs</code></td><td>Run history and approvals</td></tr>
   <tr><td>GET</td><td><code>/remote-access/status</code></td><td>可用操作和地址 · primary X-API-Key + X-WBSM-Management-Key via loopback or HTTPS. Confirmed default requires loopback.</td></tr>
+  <tr><td>GET</td><td><code>/remote-access/desktop/readiness</code></td><td>本机鉴权查询桌面管理通道，不截图 · Local desktop diagnostics without capture</td></tr>
   <tr><td>POST</td><td><code>/remote-access/desktop/wbsm/screenshot</code></td><td>本实例主窗口 PNG，授权 SSH 账号 + API 主密钥，兼容原双密钥方式 · Main window only, approved SSH account and local API, no parameters</td></tr>
   <tr><td>POST</td><td><code>/remote-access/desktop/{install,verify,start,info,stop}</code></td><td>Cua 安装、验收、按本次授权启用、查询、停止</td></tr>
   <tr><td>POST</td><td><code>/remote-access/browser/{install,verify,start,info,stop}</code></td><td>Browser runtime and capture controls</td></tr>
@@ -2058,6 +2085,16 @@ def create_app(*, allow_default_key=False):
             raise HTTPException(status_code=400, detail="The Cua test takes no arguments.")
         return Response(_test_capture({} if body is None else body), media_type="image/png",
                         headers={"Cache-Control": "no-store", "X-WBSM-Capture-Target": "wbsm-test-window"})
+
+    @app.get(_DESKTOP_HEALTH, summary="Local, read-only status of the GUI listener, independent of its pipe")
+    def desktop_health(request: Request, x_api_key: str = Header(None, alias="X-API-Key")):
+        require_api_key(x_api_key)
+        if (not _can_test_capture() or not request.client or request.client.host not in ("127.0.0.1", "::1")
+                or any(k in request.headers for k in ("forwarded", "x-forwarded-for", "x-real-ip"))):
+            raise HTTPException(status_code=403, detail="Desktop diagnostics require local primary authentication.")
+        if request.query_params:
+            raise HTTPException(status_code=400, detail="Desktop diagnostics accept no parameters.")
+        return JSONResponse(_desktop_health(), headers={"Cache-Control": "no-store"})
 
     @app.post(_WINDOW_ROUTE, response_class=Response,
               summary="Read this instance's main window with enrolled SSH and local API, or an existing management grant",

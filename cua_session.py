@@ -557,38 +557,6 @@ def _main_window(widget):
     return frame
 
 
-def capture_main_window(widget, authorize):
-    """One read-only request. Only Management in the live GUI supplies widget."""
-    authorize()
-    hwnd = _main_window(widget)
-    root = runtime.home()
-    if not runtime.supported() or not runtime.installed(root):
-        raise RuntimeError("cua-not-installed")
-    with runtime._runtime_lock(root, usage="wbsm"):
-        exe = runtime.executable(root)
-        runtime._validate(exe.parent)
-        with runtime._spawn(exe, os.getpid(), fresh=True) as driver:
-            try:
-                runtime.initialize_app_driver(driver, version=runtime.expected_version(exe))
-                authorize()
-                if _main_window(widget) != hwnd:
-                    raise PermissionError("wbsm-window-changed")
-                with runtime.rpc_deadline(driver, 20, None, "WBSM window"):
-                    response = runtime.driver_rpc(driver, {
-                        "jsonrpc": "2.0", "id": 3, "method": "tools/call",
-                        "params": {"name": "computer", "arguments": {
-                            "window": hwnd, "image_only": True, "format": "png", "max_width": 2560}},
-                    })
-                data = runtime.check_wbsm_frame(response.get("result"), hwnd)
-            finally:
-                if driver.poll() is None:
-                    driver.terminate()
-    authorize()
-    if _main_window(widget) != hwnd:
-        raise PermissionError("wbsm-window-changed")
-    return data
-
-
 def test_capture():
     """One local, temporary WBSM sample. No user window, remote pipe or input."""
     from remote_access import _load_connection_info

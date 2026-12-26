@@ -19,6 +19,9 @@ from managed_dialog import ManagedDialog
 
 
 class Management:
+    _RETRY_DELAYS = (1, 2, 4, 8, 16, 30)
+    _STABLE_SECONDS = 60
+
     def __init__(self, core, maintenance, *, data=None, api_settings=None, main_widget=None):
         self.core = core
         self.main_widget = main_widget
@@ -29,6 +32,9 @@ class Management:
         self.settings = None
         self.service = None
         self.fault = ""
+        self._closed = False
+        self._retries = 0
+        self._retry_at = None
         try:
             self.settings = self.store.read()
             if self.settings:
@@ -37,14 +43,61 @@ class Management:
             self.fault = str(exc)
 
     def _start(self):
-        # A second window may revoke or narrow this enrollment while we are running.
+        # Capture this policy, never a later edit or another instance's policy.
         settings = self.settings
-        operations = Operations(self.core, settings, lambda: self.share(), self.maintenance,
-                                enrollment_current=lambda: self.store.read() == settings,
-                                main_widget=self.main_widget)
-        operations.check_identity()
-        self.service = Service(self.settings, self.store.database, operations)
+        def operations():
+            return Operations(self.core, settings, lambda: self.share(), self.maintenance,
+                              enrollment_current=lambda: self.store.read() == settings,
+                              main_widget=self.main_widget)
+        self.service = Service(settings, self.store.database, operations_factory=operations)
         self.service.start()
+
+    def listener_health(self):
+        """Safe for diagnostics. No DPAPI, file or pipe access and no raw errors."""
+        service = self.service
+        reason = "none"
+        if self._closed:
+            state = "stopped"
+        elif self.fault:
+            state, reason = "failed", "enrollment-unavailable"
+        elif not service:
+            state = "off"
+        elif self.active():
+            state = "ready"
+        elif not service.stopped.is_set():
+            state = "starting"
+        elif service.closed or not service.fault_code:
+            state = "stopped"
+        else:
+            reason = service.fault_code
+            if reason == "authorization-changed" or self._retries >= len(self._RETRY_DELAYS):
+                state = "failed"
+            else:
+                state = "retrying"
+                if service.active:
+                    reason = "operation-finishing"
+        return dict(listenerState=state, listenerReason=reason, listenerRetries=self._retries)
+
+    def supervise(self):
+        """Tk timer. Restart only failed listeners, never an operation or a grant."""
+        service = self.service
+        if not service or self._closed:
+            return
+        now = time.monotonic()
+        if service.ready_at is not None and now - service.ready_at >= self._STABLE_SECONDS:
+            self._retries = 0
+        if self.listener_health()["listenerState"] != "retrying":
+            return
+        # Never mark an in-flight receipt interrupted while the old operation is
+        # still completing. A fresh service does not reuse tickets or frames.
+        if service.active or service.thread.is_alive():
+            return
+        if self._retry_at is None:
+            self._retry_at = now + self._RETRY_DELAYS[self._retries]
+        elif now >= self._retry_at:
+            self._retry_at = None
+            self._retries += 1
+            self._start()
 
     def configure(self, settings, *, rotate=False):
         if (self.service and self.service.active and
@@ -53,6 +106,7 @@ class Management:
         saved = self.store.save(settings, rotate=rotate)
         self.close()
         self.settings, self.fault = saved, ""
+        self._closed = False
         try:
             self._start()
         except (ValueError, OSError) as exc:
@@ -60,6 +114,9 @@ class Management:
             raise
 
     def close(self):
+        self._closed = True
+        self._retry_at = None
+        self._retries = 0
         if self.service:
             self.service.close()
             self.service = None
@@ -68,6 +125,7 @@ class Management:
         self.close()
         self.store.clear()
         self.settings, self.fault = None, ""
+        self._closed = False
 
     def active(self):
         return bool(self.service and self.service.ready.is_set() and not self.service.stopped.is_set())
@@ -85,6 +143,7 @@ class Management:
                 "enrollCommand": "python remote_cli.py <alias> --enroll -",
                 "statusCommand": "python remote_cli.py <alias> --manage status",
                 "operationsCommand": "python remote_cli.py <alias> --manage history",
+                "desktopHealthCommand": "python remote_cli.py <alias> --desktop-health",
                 "desktopCommand": "python remote_cli.py <alias> --desktop",
                 "mcpTool": "manage_remote_access", "keyIncluded": False}
 
@@ -285,8 +344,13 @@ def show(manager, parent, account, tr, changed):
     bar = ttk.Frame(body)
     bar.pack(fill="x")
 
+    observed = None
+
     def display():
-        state = (tr("已开启", "On") if manager.active() else
+        nonlocal observed
+        observed = manager.listener_health()
+        state = (tr("正在恢复", "Retrying") if observed["listenerState"] == "retrying" else
+                 tr("已开启", "On") if manager.active() else
                  tr("未就绪", "Not ready") if manager.settings else tr("未开启", "Off"))
         window = (tr("SSH 主窗口已授权", "SSH window granted") if manager.ssh_window_granted(account)
                   else tr("SSH 主窗口未授权", "No SSH window grant"))
@@ -298,6 +362,16 @@ def show(manager, parent, account, tr, changed):
         problem = manager.fault or (manager.service and manager.service.fault)
         if problem:
             note.set(problem)
+
+    def observe():
+        health = manager.listener_health()
+        if observed != health:
+            if health["listenerState"] == "ready" and health["listenerRetries"]:
+                note.set(tr("远程管理通道已恢复。上次操作未自动重发，请先检查回执。",
+                            "Management reconnected. Check the last receipt. No request was replayed."))
+                changed()
+            display()
+        top.after(1000, observe)
 
     def finish():
         if manager.service and not manager.service.ready.is_set():
@@ -365,4 +439,5 @@ def show(manager, parent, account, tr, changed):
     note.set(tr("修改勾选项后请保存。Cua 应用共享和本工具主窗口截图分别授权。",
                 "Save changes to apply them. App sharing and WBSM window snapshots use separate grants."))
     display()
+    top.after(1000, observe)
     return top

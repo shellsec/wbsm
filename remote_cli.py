@@ -133,6 +133,17 @@ def _verify(target, profile):
     return {"alias": target, "ssh": "verified", "sftp": "verified"}
 
 
+def _health_instance(profile):
+    """A diagnostic pin can never substitute for a management enrollment."""
+    active = profile.get("instance")
+    pin = profile.get("desktopHealthInstance", active)
+    if not isinstance(pin, str) or not re.fullmatch("[a-f0-9]{20}", pin):
+        raise PermissionError("Enroll the current WBSM instance before checking its GUI.")
+    if active is not None and active != pin:
+        raise PermissionError("Desktop diagnostics and management refer to different WBSM instances.")
+    return pin
+
+
 def _enroll(target, source, endpoint, identity):
     """Pin only keys matching the SSH host fingerprints in a trusted WBSM handoff."""
     text = _read_utf8() if str(source) == "-" else source.read_text(encoding="utf-8-sig")
@@ -149,7 +160,12 @@ def _enroll(target, source, endpoint, identity):
     pin = secrets.token_hex(16)
     profile = dict(machine=info["host"], host=host, port=int(port), account=info["account"], pin=pin,
                    instance=(info.get("remoteManagement") or {}).get("instance"))
-    if (info.get("remoteManagement") or {}).get("sshWindowGranted") is True:
+    if "desktopHealth" in info:
+        if not isinstance(info["desktopHealth"], dict):
+            raise ValueError("Invalid desktop health handoff.")
+        profile["desktopHealthInstance"] = info["desktopHealth"].get("instance")
+        _health_instance(profile)
+    if profile["instance"] and (info.get("remoteManagement") or {}).get("sshWindowGranted") is True:
         profile["sshWindowGranted"] = True
     if identity:
         profile["identity"] = str(identity.resolve(strict=True))
@@ -228,6 +244,8 @@ def command_arguments(target, script, directory=None, allow_password=False, prof
 
 
 def _management_key(args, profile):
+    if profile and "desktopHealthInstance" in profile and not profile.get("instance"):
+        raise PermissionError("Desktop diagnostics do not grant management access. Enroll the management handoff.")
     variable = "WBSM_MANAGEMENT_KEY_" + re.sub("[^A-Z0-9]", "_", args.target.upper())
     key = os.environ.get(variable) or os.environ.get("WBSM_MANAGEMENT_KEY", "")
     if not key:
@@ -235,6 +253,60 @@ def _management_key(args, profile):
     if profile and profile.get("instance") and management.key_instance(key) != profile["instance"]:
         raise PermissionError("The management key does not match the enrolled WBSM instance.")
     return key
+
+
+_HEALTH_HTTP = r"""
+$info=[Console]::ReadLine() | ConvertFrom-Json
+if ($env:COMPUTERNAME -ne $info.machine) { exit 44 }
+$req=[Net.HttpWebRequest]::Create('http://127.0.0.1:'+[int]$info.port+'/remote-access/desktop/readiness')
+$req.AllowAutoRedirect=$false
+$req.Proxy=$null
+$req.Timeout=35000
+$req.Headers['X-API-Key']=$info.primary
+try { $res=$req.GetResponse() }
+catch [Net.WebException] {
+    if ($_.Exception.Response) {
+        [Console]::WriteLine('http '+[int]$_.Exception.Response.StatusCode)
+        $_.Exception.Response.Close()
+    }
+    exit 45
+}
+try {
+    if ([int]$res.StatusCode -ne 200 -or $res.ContentLength -lt 2 -or $res.ContentLength -gt 1024) {exit 46}
+    [Console]::WriteLine(([IO.StreamReader]::new($res.GetResponseStream())).ReadToEnd())
+} finally { $res.Close() }
+"""
+
+
+def _desktop_health(args, profile):
+    """The API worker can check the live GUI even when its management pipe is down."""
+    instance = _health_instance(profile or {})
+    suffix = re.sub("[^A-Z0-9]", "_", args.target.upper())
+    primary = os.environ.get("WBSM_API_KEY_"+suffix) or os.environ.get("WBSM_API_KEY", "")
+    if len(primary) < 16 or any(ch.isspace() for ch in primary):
+        raise ValueError("Set the primary API key in the controller's secret environment.")
+    cmd = command_arguments(args.target, _HEALTH_HTTP, profile=profile,
+                            connect_timeout=management.DESKTOP_SSH_TIMEOUT)
+    cmd[2:2] = ["-o","ClearAllForwardings=yes","-o","ForwardAgent=no","-o","ForwardX11=no"]
+    payload = json.dumps(dict(machine=profile["machine"], primary=primary, port=args.api_port or 8765)).encode("ascii")
+    proc = subprocess.run(cmd, input=payload+b"\n", capture_output=True, env=_client_env(),
+                          timeout=args.timeout or 75, shell=False,
+                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    if proc.returncode:
+        raise ConnectionError({b"http 401": "Primary API key rejected.",
+                               b"http 403": "Primary authentication and direct loopback required.",
+                               b"http 404": "Upgrade WBSM and the bundled API to v1.3.96 or later."
+                               }.get(proc.stdout.strip(), "GUI diagnostics unavailable. Check SSH, host and local API."))
+    data = json.loads(proc.stdout)
+    if not isinstance(data, dict) or data.pop("instance", None) != instance:
+        raise PermissionError("The API belongs to a different WBSM instance.")
+    if data.get("gui") not in ("reporting", "stale", "not-reporting", "unavailable"):
+        raise ValueError("Invalid GUI health reply.")
+    fields = {"gui", "listenerState", "listenerReason", "windowGrant", "worker", "lastCapture"}
+    if (set(data) != (fields if data["gui"] == "reporting" else {"gui"})
+            or not all(isinstance(v,str) and re.fullmatch("[a-z-]{2,32}",v) for v in data.values())):
+        raise ValueError("Invalid GUI health reply.")
+    return data
 
 
 _CUA_CHECK = r"""
@@ -485,7 +557,7 @@ def main():
     parser.add_argument("target", help="WBSM connection alias or OpenSSH host alias")
     parser.add_argument("--directory", help="Absolute Windows working directory")
     parser.add_argument("--timeout", type=int, help="Stop waiting after this many seconds")
-    parser.add_argument("--api-port", type=int, help="Loopback API port for --wbsm-screenshot (default 8765)")
+    parser.add_argument("--api-port", type=int, help="Local API port for --desktop-health or --wbsm-screenshot (default 8765)")
     parser.add_argument("--password-prompt", action="store_true", help="Allow OpenSSH to ask for a password in the local terminal")
     parser.add_argument("--endpoint", help="Verified IPv4:port for enrollment. Never guesses a public address.")
     parser.add_argument("--identity", type=Path, help="Existing private key path on the controller for this alias")
@@ -497,6 +569,7 @@ def main():
     mode.add_argument("--verify", action="store_true", help="Verify SSH hostname and SFTP pwd")
     mode.add_argument("--desktop", action="store_true", help="Connect stdio MCP to the existing authorized Cua session")
     mode.add_argument("--cua-status", action="store_true", help="Check SSH-authorized WBSM window readiness and independent app sharing, without a capture")
+    mode.add_argument("--desktop-health", action="store_true", help="Diagnose the GUI listener over SSH and local API, without connecting to that listener")
     mode.add_argument("--wbsm-screenshot", type=Path, metavar="FILE.png", help="Read the opted-in WBSM main window via SSH and its local API")
     mode.add_argument("--manage", metavar="ACTION", help="Use the WBSM management channel over SSH. Begin with status.")
     mode.add_argument("--probe", action="store_true", help="Inspect runtimes and Docker connectivity")
@@ -508,10 +581,10 @@ def main():
         parser.error("target must be an OpenSSH host alias")
     if args.timeout is not None and args.timeout < 1:
         parser.error("timeout must be a positive number of seconds")
-    if args.api_port is not None and (not args.wbsm_screenshot or not 1 <= args.api_port <= 65535):
-        parser.error("--api-port requires --wbsm-screenshot and a valid TCP port")
-    if args.cua_status and (args.directory or args.password_prompt or args.request_id or args.no_wait or args.data != "{}"):
-        parser.error("--cua-status accepts only an enrolled alias and optional --timeout.")
+    if args.api_port is not None and (not (args.wbsm_screenshot or args.desktop_health) or not 1 <= args.api_port <= 65535):
+        parser.error("--api-port requires --wbsm-screenshot or --desktop-health and a valid port")
+    if (args.cua_status or args.desktop_health) and (args.directory or args.password_prompt or args.request_id or args.no_wait or args.data != "{}"):
+        parser.error("Desktop diagnostics do not accept command or management arguments.")
     if args.wbsm_screenshot and (args.directory or args.password_prompt or args.request_id or args.no_wait or args.data != "{}"):
         parser.error("Window screenshots accept only a new PNG path, --timeout and --api-port.")
     if not args.enroll and (args.endpoint or args.identity):
@@ -529,6 +602,8 @@ def main():
             result = _verify(args.target, profile)
         elif args.cua_status:
             result = _cua_status(args, profile)
+        elif args.desktop_health:
+            result = _desktop_health(args, profile)
         elif args.wbsm_screenshot:
             result = _wbsm_screenshot(args, profile)
         elif args.manage:
