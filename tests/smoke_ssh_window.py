@@ -180,7 +180,13 @@ def check(ssh, archive=None, native=False, no_listener=False, apps=False):
                 row=db.execute("SELECT action,state FROM receipts WHERE id=?",(receipt["operationId"],)).fetchone()
                 assert row == (wire.SSH_WINDOW_CAPTURE,"succeeded"),row
             print("SSH + default API key, no management key, main window PNG",len(png),"bytes, receipt verified.")
-            time.sleep(1.8)
+            # The Tk heartbeat is asynchronous. Wait for the published backend
+            # rather than sampling one refresh interval after the receipt.
+            deadline = time.monotonic() + 20
+            while time.monotonic() < deadline:
+                if read_heartbeat(app).get("lastCapture") in ("native", "cua"):
+                    break
+                time.sleep(.2)
             outcome = remote_cli._desktop_health(args,profile)
             assert outcome["lastCapture"] == ("native" if native else "cua"), outcome
             print("Live GUI heartbeat confirmed backend:", outcome["lastCapture"])
