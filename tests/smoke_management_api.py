@@ -108,7 +108,7 @@ def restart_loopback(folder, ssh, mgr, info, submit):
         print("HTTP restart -> fresh real sshd PID on enrolled loopback port -> pinned SSH hostname and SFTP pwd OK",flush=True)
 
 
-def check(binary, archive=None, ssh=None):
+def check(binary, archive=None, ssh=None, *, confirmed_default=False):
     with ExitStack() as stack:
         folder = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=ROOT / "build"))).resolve()
         exe = folder / "wbsm.exe"
@@ -136,9 +136,9 @@ def check(binary, archive=None, ssh=None):
             (bundle / "cua-host").mkdir()
             (bundle / "cua-host" / "WBSM.CuaHost.exe").write_bytes(helper)
             stack.enter_context(patch.dict(sys.modules, {"_wbsm_cua_host": SimpleNamespace(SHA256=pin)}))
-        api = secrets.token_urlsafe(32)
+        api = "change-me-in-production" if confirmed_default else secrets.token_urlsafe(32)
         config = folder / "api_config.json"
-        config.write_text(json.dumps(dict(auth=dict(key=api, enabled=True))))
+        config.write_text(json.dumps(dict(auth=dict(key=api, enabled=True, default_key_confirmed=confirmed_default))))
         stack.enter_context(patch.object(core, "CONFIG_PATH", folder / "tasks.json"))
         stack.enter_context(patch.object(core, "API_CONFIG_PATH", config))
         stack.enter_context(patch.object(core, "get_app_path", return_value=str(exe)))
@@ -230,6 +230,7 @@ def check(binary, archive=None, ssh=None):
         http("/remote-access/status", expected=403, grant="")
         status = http("/remote-access/status")
         assert status["host"] == "fixture"
+        assert status["api"]["defaultKeyConfirmed"] is confirmed_default
         assert status["postPaths"]["desktop.install"] == "/remote-access/desktop/install"
         assert "desktop.start" not in status["postPaths"]
         http("/remote-access/desktop/start", {}, expected=403)

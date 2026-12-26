@@ -436,7 +436,9 @@ Use `python remote_cli.py office --manage desktop.stop` to end the grant. The ap
 
 ### HTTP and MCP access
 
-Send both `X-API-Key` (custom primary key) and `X-WBSM-Management-Key` over loopback or a trusted HTTPS endpoint. SSH forwarding to loopback requires a separately allowed destination. Anonymous access, the public default API key and independent role keys cannot manage this channel.
+Management needs both `X-API-Key` and `X-WBSM-Management-Key`. Use a custom primary key over loopback or a trusted HTTPS endpoint. An explicitly confirmed default key works only on the target's loopback interface. Run the request on the target over verified SSH without enabling forwarding. Anonymous access and independent role keys cannot manage this channel.
+
+For updates and screenshot tests, the primary key alone can submit `POST /program/update` and poll the returned `status_url`. With Cua installed, Remote Access enabled and the desktop unlocked, `POST /remote-access/desktop/test` or MCP `test_cua_capture` returns a PNG of the WBSM test window. Confirmed default keys still require loopback. User applications require separate authorization.
 
 | Request | Purpose |
 |---|---|

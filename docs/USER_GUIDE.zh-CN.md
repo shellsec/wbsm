@@ -482,7 +482,9 @@ python .\remote_cli.py office --manage history
 
 ### 接入 API 和 MCP
 
-已启用自定义主 API Key 时，使用本机回环地址或受信任的 HTTPS 入口，同时发送 `X-API-Key` 和 `X-WBSM-Management-Key`。通过 SSH 转发到目标机回环地址时，先单独授权转发目标。API 无鉴权、公开默认密钥和其他角色的独立 Key 均不能使用管理接口。
+管理接口需要同时发送 `X-API-Key` 和 `X-WBSM-Management-Key`。自定义主密钥支持本机回环地址或受信任的 HTTPS 入口。已确认的公开默认密钥仅限目标机回环地址，可通过已授权的 SSH 登录后在目标机调用。无需另外开启转发。API 无鉴权或使用其他角色的独立 Key 时不能使用管理接口。
+
+**仅检查升级与截图**。主密钥可单独提交 `POST /program/update`，用返回的 `status_url` 确认完成。安装 Cua 并启用远程接入后，登录的桌面保持解锁时，可调用 `POST /remote-access/desktop/test` 或 MCP `test_cua_capture`，验证测试窗口的 PNG。默认密钥仍需在本机确认过，且仅限回环访问。操作业务应用需另行授权。
 
 | 调用方式 | 作用 |
 |---|---|

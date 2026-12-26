@@ -314,6 +314,7 @@ def check_test_frame(result):
         if not any(len(set(rows[i+p:i+p+channels] for p in pixels)) > 1
                    for i in range(0, len(rows), stride)):
             raise DriverFrameError("blank-image")
+        return data
     except DriverFrameError:
         raise
     except (ValueError, struct.error, zlib.error) as exc:

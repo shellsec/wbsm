@@ -105,13 +105,14 @@ from pathlib import Path
 try:
     from version import __version__
 except ImportError:
-    __version__ = "1.3.90"
+    __version__ = "1.3.91"
 
 ROOT = Path(__file__).resolve().parent
 # 主程序：有 main.py 时用当前 Python 跑 CLI，避免拉起需 UAC 的 GUI exe（WinError 740）
 MAIN_EXE = ROOT / "wbsm.exe"
 MAIN_SCRIPT = ROOT / "main.py"
 API_KEY = os.environ.get("API_KEY", "change-me-in-production")
+PUBLIC_DEFAULT_KEY = "change-me-in-production"
 # 是否关闭鉴权（默认开启鉴权；仅 --no-auth 时设为 True）
 DISABLE_AUTH = False
 SSH_ENROLLMENT_KEY = os.environ.get("WBSM_SSH_ENROLLMENT_KEY", "")
@@ -751,7 +752,15 @@ def task_approval_required():
 
 _principal = ContextVar("wbsm_principal", default=None)
 _management_key = ContextVar("wbsm_management_key", default=None)
+_confirmed_local_default = ContextVar("wbsm_confirmed_local_default", default=False)
 _management_slots = threading.BoundedSemaphore(2)
+_capture_slot = threading.BoundedSemaphore(1)
+_capture_transport = ContextVar("wbsm_capture_transport", default=False)
+CAPTURE_TEST_TOOL = {
+    "name": "test_cua_capture",
+    "description": "Open a temporary WBSM test window, return its PNG from Cua and close it. Never reads a user app or starts sharing.",
+    "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+}
 MANAGEMENT_POSTS = {
     "desktop.install": "Install and verify Cua. Start only an existing local grant in armed state.",
     "desktop.verify": "Verify the managed Cua driver without granting desktop access.",
@@ -768,16 +777,70 @@ MANAGEMENT_POSTS = {
 }
 
 
+def _saved_default_confirmation():
+    """Read only this instance's explicit decision once, alongside the launch settings."""
+    if DISABLE_AUTH or API_KEY != PUBLIC_DEFAULT_KEY:
+        return False
+    try:
+        config = json.loads((ROOT / "api_config.json").read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError, RecursionError):
+        return False
+    auth = config.get("auth") if isinstance(config, dict) else None
+    return (isinstance(auth, dict) and auth.get("enabled") is True
+            and auth.get("key") == PUBLIC_DEFAULT_KEY and auth.get("default_key_confirmed") is True)
+
+
+def _maintenance_auth_enabled():
+    return (not DISABLE_AUTH and bool(API_KEY)
+            and (API_KEY != PUBLIC_DEFAULT_KEY or _confirmed_local_default.get()))
+
+
+def _can_test_capture():
+    return (_maintenance_auth_enabled() and _capture_transport.get() and not _principal.get()
+            and len(API_KEY) >= 16 and not any(c.isspace() for c in API_KEY))
+
+
+def _test_capture(arguments):
+    """No general screenshot parameters. The packaged worker owns its sample, driver and cleanup."""
+    if not _can_test_capture():
+        raise HTTPException(status_code=403, detail="Cua test requires the primary API key via loopback or HTTPS.")
+    if arguments != {}:
+        raise HTTPException(status_code=400, detail="The Cua test takes no arguments.")
+    if not _capture_slot.acquire(blocking=False):
+        raise HTTPException(status_code=409, detail="A Cua test is already running.")
+    try:
+        out, _, code = run_cli("--test-cua-capture", timeout=180)
+        if code != 0:
+            raise HTTPException(status_code=503, detail="Cua test worker failed or timed out.")
+        try:
+            result = json.loads(out)
+            if isinstance(result, dict) and result.get("error") and result.get("status") in (403, 409, 503):
+                raise HTTPException(status_code=result["status"], detail={
+                    k: result[k] for k in ("error", "stage", "diagnostics") if k in result})
+            if (not isinstance(result, dict) or result.get("target") != "wbsm-test-window"
+                    or result.get("mimeType") != "image/png" or not isinstance(result.get("data"), str)
+                    or len(result["data"]) > 5_000_000):
+                raise ValueError
+            png = base64.b64decode(result["data"], validate=True)
+            if not png.startswith(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR") or not png.endswith(b"IEND\xaeB`\x82"):
+                raise ValueError
+            return png
+        except (ValueError, RecursionError):
+            raise HTTPException(status_code=503, detail="Invalid Cua test response. Check the running WBSM version.")
+    finally:
+        _capture_slot.release()
+
+
 def management_available():
-    return (not DISABLE_AUTH and not _principal.get() and len(API_KEY or "") >= 16
-            and API_KEY != "change-me-in-production" and not any(c.isspace() for c in API_KEY)
+    return (_maintenance_auth_enabled() and not _principal.get() and len(API_KEY) >= 16
+            and not any(c.isspace() for c in API_KEY)
             and bool(re.fullmatch(r"wbsm-m1-[a-f0-9]{20}-[A-Za-z0-9_-]{43}", _management_key.get() or "")))
 
 
 def management_request(body):
     """Only the instance owner with an independent management key may call this bridge."""
     if not management_available():
-        raise HTTPException(status_code=403, detail="Use a custom primary API key and X-WBSM-Management-Key over loopback or HTTPS.")
+        raise HTTPException(status_code=403, detail="Provide X-WBSM-Management-Key with the primary API key over loopback or HTTPS. A confirmed public default key requires loopback.")
     if (not isinstance(body, dict) or set(body) - {"action", "args", "id"} or
             not isinstance(body.get("action"), str) or not isinstance(body.get("args", {}), dict)):
         raise HTTPException(status_code=400, detail="Expected action, optional args object and optional operation id.")
@@ -949,7 +1012,9 @@ def extra_query(action, args):
 
 
 def read_inventory(name, filters):
-    if DISABLE_AUTH or not API_KEY or API_KEY == "change-me-in-production":
+    if name == "get_capabilities" and not _maintenance_auth_enabled():
+        raise HTTPException(status_code=403, detail="Use an authenticated API with a custom key or a confirmed default key via loopback.")
+    if name != "get_capabilities" and (DISABLE_AUTH or not API_KEY or API_KEY == PUBLIC_DEFAULT_KEY):
         raise HTTPException(status_code=403, detail="Configure API authentication and a custom key.")
     if name == "get_capabilities":
         if filters:
@@ -1167,7 +1232,7 @@ def execute_mcp_tool(name, arguments, enrollment_key=None):
     if _metrics.get() is not None:
         _metrics.get().pop("read",None)
     started = time.monotonic()
-    known = name in {"import_ssh_public_key", "manage_remote_access"} or any(t["name"]==name for t in MCP_TOOLS)
+    known = name in {"import_ssh_public_key", "manage_remote_access", "test_cua_capture"} or any(t["name"]==name for t in MCP_TOOLS)
     label = name if known else "unknown"
     try:
         result = _call_authorized_tool(name,arguments,enrollment_key)
@@ -1201,6 +1266,8 @@ def _execute_tool(name, arguments, enrollment_key=None):
     if name == "manage_remote_access":
         result = management_request(arguments)
         return json.dumps(result, ensure_ascii=False), bool(result.get("error"))
+    if name == "test_cua_capture":
+        return base64.b64encode(_test_capture(arguments)).decode("ascii"), False
     if task_approval_required() and name in APPROVAL_GATED_MCP_TOOLS:
         return json.dumps({"error": APPROVAL_REQUIRED_MESSAGE, "statusCode": 403}), True
     if name=="batch_status":
@@ -1302,6 +1369,8 @@ def handle_mcp_message(msg, enrollment_key=None):
         return _mcp_ok(id_, {})
     if method == "tools/list":
         tools = MCP_TOOLS
+        if _can_test_capture():
+            tools = [*tools, CAPTURE_TEST_TOOL]
         if management_available():
             tools = [*tools, MANAGEMENT_TOOL]
         if _ssh_enrollment_enabled():
@@ -1326,6 +1395,8 @@ def handle_mcp_message(msg, enrollment_key=None):
         return _mcp_ok(id_, {"tools": tools})
     if method == "tools/call":
         name = str(params.get("name") or "")
+        if name == "test_cua_capture" and params.get("arguments", {}) != {}:
+            return _mcp_err(id_, -32602, "The Cua test takes no arguments.")
         arguments = params.get("arguments") or {}
         if not isinstance(arguments, dict):
             arguments = {}
@@ -1333,6 +1404,10 @@ def handle_mcp_message(msg, enrollment_key=None):
             text, is_error = execute_mcp_tool(name, arguments, enrollment_key)
         else:
             text, is_error = execute_mcp_tool(name, arguments)
+        if name == "test_cua_capture" and not is_error:
+            return _mcp_ok(id_, {"content": [{"type": "image", "mimeType": "image/png", "data": text}], "isError": False})
+        if not isinstance(text, str):
+            text = json.dumps(text, ensure_ascii=False)
         return _mcp_ok(id_, {
             "content": [{"type": "text", "text": text}],
             "isError": bool(is_error),
@@ -1767,14 +1842,21 @@ def _program_update_status(ident):
                 target_version=receipt["target"], updated_at=receipt["updated"])
 
 
-def create_app():
+def create_app(*, allow_default_key=False):
     app = FastAPI(title="Batch Script Manager API", version=__version__)
+    confirmed_default = API_KEY == PUBLIC_DEFAULT_KEY and (allow_default_key is True or _saved_default_confirmation())
 
     @app.middleware("http")
     async def enforce_task_approval_policy(request: Request, call_next):
         reset = _principal.set(None)
-        secure = request.url.scheme == "https" or (
-            request.client and request.client.host in ("127.0.0.1", "::1"))
+        loopback = bool(request.client and request.client.host in ("127.0.0.1", "::1"))
+        secure = request.url.scheme == "https" or loopback
+        capture = _capture_transport.set(secure)
+        # Remote operators may use their authenticated SSH connection to call
+        # loopback. A public value alone must not authorize LAN maintenance.
+        local_default = _confirmed_local_default.set(
+            confirmed_default and loopback and not any(
+                header in request.headers for header in ("forwarded", "x-forwarded-for", "x-real-ip")))
         management = _management_key.set(request.headers.get("X-WBSM-Management-Key") if secure else None)
         metrics = _metrics.set({})
         started = time.monotonic()
@@ -1794,6 +1876,8 @@ def create_app():
                 if _metrics.get().get("read"):
                     response.headers["X-WBSM-Read"] = _metrics.get()["read"]
             _metrics.reset(metrics)
+            _confirmed_local_default.reset(local_default)
+            _capture_transport.reset(capture)
             _management_key.reset(management)
             _principal.reset(reset)
 
@@ -1889,8 +1973,8 @@ def create_app():
 
     @app.post("/program/update", status_code=202)
     def api_request_program_update(body: dict = Body(None), x_api_key: str = Header(None, alias="X-API-Key")):
-        if DISABLE_AUTH or API_KEY == "change-me-in-production":
-            raise HTTPException(status_code=403, detail="Program updates require authentication with a configured API key.")
+        if not _maintenance_auth_enabled():
+            raise HTTPException(status_code=403, detail="Use an authenticated API with a custom key or a confirmed default key via loopback.")
         require_api_key(x_api_key)
         if body is None or body == {}:
             return program_update_command("--request-program-update", "latest")
@@ -1922,6 +2006,16 @@ def create_app():
 
     for action, description in MANAGEMENT_POSTS.items():
         register_management_post(action, description)
+
+    @app.post("/remote-access/desktop/test", response_class=Response,
+              summary="Verify Cua against a temporary WBSM test window only",
+              responses={200: {"content": {"image/png": {}}}})
+    def desktop_test(request: Request, body: dict = Body(None), x_api_key: str = Header(None, alias="X-API-Key")):
+        require_api_key(x_api_key)
+        if request.query_params:
+            raise HTTPException(status_code=400, detail="The Cua test takes no arguments.")
+        return Response(_test_capture({} if body is None else body), media_type="image/png",
+                        headers={"Cache-Control": "no-store", "X-WBSM-Capture-Target": "wbsm-test-window"})
 
     @app.get("/remote-access/status")
     def access_status(x_api_key: str = Header(None, alias="X-API-Key")):
@@ -2657,7 +2751,7 @@ def main():
     p.add_argument("--host", default="127.0.0.1", help="Bind host (default 127.0.0.1=local only; use 0.0.0.0 for external access)")
     p.add_argument("--port", type=int, default=8765, help="Port")
     p.add_argument("--api-key", default=None, help="API key (override env API_KEY)")
-    p.add_argument("--allow-default-key", action="store_true", help="Explicitly allow the public default key for network access")
+    p.add_argument("--allow-default-key", action="store_true", help="Confirm the public default key. Maintenance with this key requires loopback.")
     p.add_argument("--no-auth", action="store_true", help="Disable authentication; all endpoints (list/start/stop/etc.) can be called without X-API-Key")
     p.add_argument("--docs", action="store_true", help="Enable HTML API/MCP docs page at / (default: on)")
     p.add_argument("--no-docs", action="store_true", help="Disable HTML docs page; / returns JSON only")
@@ -2787,7 +2881,7 @@ def main():
     print()
     print("=" * 60)
     print()
-    uvicorn.run(create_app(), host=a.host, port=a.port)
+    uvicorn.run(create_app(allow_default_key=a.allow_default_key), host=a.host, port=a.port)
 
 
 if __name__ == "__main__":

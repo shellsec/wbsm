@@ -541,11 +541,15 @@ def _connection_handoff(connection, detected_public_ip=None, *, tailscale=None, 
             "如果状态是 process-running，请通过 SSH 在目标机请求 targetLocalBaseUrl 的 /health 验证服务，"
             "再根据 API 文档操作。目标机的 127.0.0.1 不能在开发机直接访问。"
             "启用鉴权时使用操作者提供的 API Key，报告中省略密钥。"
+            "请求 WBSM 官方升级时，若使用已确认的默认密钥，请走已验证的 SSH，在目标机回环地址提交一次 POST /program/update，按 status_url 查回执并复核主程序版本。"
             "如果 API 停止、状态未知或健康检查失败，可以先在授权目录保存并试跑脚本。"
             + ("如有管理权限，优先远程恢复 API。未恢复前请说明任务仍未登记。" if management else
                "请说明任务仍未登记，并提示操作者在主界面点「启动 API / MCP」或手工「添加」。") +
             "登记后核对任务 ID 和执行状态。只有明确要求定时时才配置调度。"
-            + "\n\n桌面应用使用 WBSM 内置 Cua。网页巡检优先用 Playwright。" + cua_session.instructions(desktop)
+            + "\n\n桌面应用使用 WBSM 内置 Cua。网页巡检优先用 Playwright。"
+            "仅测试截图时，可经 SSH 在目标机调用已鉴权的 POST /remote-access/desktop/test 或 MCP test_cua_capture。"
+            "该 PNG 只来自 WBSM 的测试窗口，不能作为业务应用截图。"
+            + cua_session.instructions(desktop)
             + (
                 "\n\n需要网页截图时，在远程 PowerShell 使用 browserEnvironment 的命令示例，"
                 "将示例网址替换为已获授权的目标。命令会返回 PNG 路径，再通过 SFTP 取回。"

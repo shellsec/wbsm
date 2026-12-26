@@ -470,6 +470,38 @@ def interact_reason(process, mode=None):
     return ""
 
 
+def test_capture():
+    """One local, temporary WBSM sample. No user window, remote pipe or input."""
+    from remote_access import _load_connection_info
+
+    def current():
+        info = _load_connection_info(identity_only=True)
+        return info.get("account") if info.get("enabled") is True else None
+
+    if not runtime.supported() or not runtime.installed(runtime.home()):
+        return {"error": "driver-not-installed" if runtime.supported() else "unsupported", "status": 409}
+    if not psutil or not desktop_open():
+        return {"error": "interactive-desktop-required", "status": 409}
+    account = current()
+    if not account:
+        return {"error": "remote-access-disabled", "status": 403}
+    sample = Share(account, lambda expected: expected == current(), apps={}, view_only=True, test_window=True)
+    try:
+        with runtime._runtime_lock(runtime.home()), ExitStack() as lifetime:
+            sample.exe = runtime.executable(runtime.home())
+            sample._prepare_worker()
+            data = sample._prepare_sample(lifetime)
+            if not sample.valid() or not sample.capture_verified:
+                raise PermissionError("test-window-ended")
+            return {"target": "wbsm-test-window", "mimeType": "image/png", "data": data}
+    except Exception as exc:
+        sample._record_error(exc)
+        return {"error": "cua-test-failed", "stage": sample.startup_stage, "status": 503,
+                "diagnostics": sample.startup_diagnostics}
+    finally:
+        sample.close()
+
+
 class Share:
     def __init__(self, account, authorized, *, apps=None, view_only=False, revision=None, test_window=False):
         if test_window and apps != {}:
@@ -589,6 +621,29 @@ class Share:
         self._guard_probe()
         self.startup_attempt = 2
 
+    def _prepare_worker(self):
+        if not self.valid():
+            raise PermissionError("请确认当前桌面已解锁且账号仍获授权 / Active desktop and authorized account required")
+        schema = None
+        try:
+            self.worker_mode, schema = standard.prepare_worker(
+                identity()[1], self.exe, stop=self.stop, guard=self._guard_probe,
+                before_retry=self._before_probe_retry)
+            self.can_control = not self.view_only
+        except runtime.DriverStartupError:
+            raise
+        except OSError as exc:
+            self.view_reason = str(exc)
+        if self.preapproved and not self.worker_mode:
+            raise PermissionError(self.view_reason + "\n请用普通用户打开 WBSM 和目标应用，或在更多设置中逐次确认查看。")
+        if self.stop.is_set():
+            raise PermissionError("Cua session stopped")
+        # Only standard launches and attended view-only fallback need a separate probe.
+        if schema is None:
+            schema = runtime.check_stdio(self.exe, os.getpid(), return_schema=True,
+                                         stop=self.stop, guard=self._guard_probe)
+        self.catalog = tools(schema, self.can_control, self.preapproved)
+
     def _run(self):
         handle = None
         lifetime = ExitStack()
@@ -596,27 +651,7 @@ class Share:
             root = runtime.home()
             self.exe = runtime.executable(root)
             with runtime._runtime_lock(root):
-                if not self.valid():
-                    raise PermissionError("请确认当前桌面已解锁且账号仍获授权 / Active desktop and authorized account required")
-                schema = None
-                try:
-                    self.worker_mode, schema = standard.prepare_worker(
-                        identity()[1], self.exe, stop=self.stop, guard=self._guard_probe,
-                        before_retry=self._before_probe_retry)
-                    self.can_control = not self.view_only
-                except runtime.DriverStartupError:
-                    raise
-                except OSError as exc:
-                    self.view_reason = str(exc)
-                if self.preapproved and not self.worker_mode:
-                    raise PermissionError(self.view_reason + "\n请用普通用户打开 WBSM 和目标应用，或在更多设置中逐次确认查看。")
-                if self.stop.is_set():
-                    return
-                # Only standard launches and attended view-only fallback need a separate probe.
-                if schema is None:
-                    schema = runtime.check_stdio(self.exe, os.getpid(), return_schema=True,
-                                                 stop=self.stop, guard=self._guard_probe)
-                self.catalog = tools(schema, self.can_control, self.preapproved)
+                self._prepare_worker()
                 if self.test_window:
                     self._prepare_sample(lifetime)
                 if not self.valid():
@@ -655,7 +690,7 @@ class Share:
             self._connect(proc, False)
             self.startup_stage = "capture"
             try:
-                self._check_frame()
+                return self._check_frame()
             finally:
                 self.driver = None
 
@@ -664,13 +699,14 @@ class Share:
         response = self._computer(3, {"image_only": True, "format": "png", "max_width": 880})
         if not self.capture_diagnostics:
             try:
-                runtime.check_test_frame(response.get("result"))
+                data = runtime.check_test_frame(response.get("result"))
             except runtime.DriverFrameError as exc:
                 self._capture_error(exc, True)
         if self.capture_diagnostics:
             self.startup_diagnostics = self.capture_diagnostics.copy()
             raise RuntimeError("Cua capture failed: " + self.capture_diagnostics["reason"])
         self.capture_verified = True
+        return data
 
     def _record_error(self, exc):
         if self.startup_stage == "sample-window" and self.test_window:

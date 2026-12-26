@@ -3,6 +3,7 @@
 Pass a previous EXE and the expected latest official EXE from dist/release-X.Y.Z.
 Pass the same candidate twice to test current-version and offline-GUI behavior.
 Requires the project build environment and access to the official release.
+Add --confirmed-default to exercise the candidate's API on loopback with saved confirmation.
 """
 import hashlib
 import json
@@ -31,7 +32,7 @@ def digest(p):
     try:return hashlib.sha256(p.read_bytes()).hexdigest()
     except OSError:return None
 
-def run(old,expected,root):
+def run(old,expected,root, *, confirmed_default=False):
     exe=root/"wbsm.exe"
     initial=digest(old)
     final=digest(expected)
@@ -39,13 +40,15 @@ def run(old,expected,root):
     same = initial == final
     shutil.copyfile(old,exe)
     profile=root/"api_config.json"
-    key=secrets.token_urlsafe(32)
+    key="change-me-in-production" if confirmed_default else secrets.token_urlsafe(32)
     with socket.socket() as s:
         s.bind(("127.0.0.1",0))
         port=s.getsockname()[1]
     api=root/"WindowsBatchScriptManager_api_server.py"
-    api.write_bytes(CArchiveReader(str(old)).extract(api.name))
-    profile.write_text(json.dumps(dict(auth=dict(enabled=True,key=key),access_scope="local",
+    # The public-key test deliberately pairs the new API with the prior EXE.
+    # Old stock APIs reject this key before calling the EXE.
+    api.write_bytes(CArchiveReader(str(expected if confirmed_default else old)).extract(api.name))
+    profile.write_text(json.dumps(dict(auth=dict(enabled=True,key=key,default_key_confirmed=confirmed_default),access_scope="local",
                                       launch_on_app_start=False)),encoding="utf-8")
     (root/"app_config.json").write_text('{"start_minimized":true}',encoding='utf-8')
     worker=root/"update_fixture.py"
@@ -172,6 +175,7 @@ while time.monotonic()<end and not Path(__file__).with_suffix(".done").exists():
         print("Remaining test processes",len(managers()),flush=True)
 
 if __name__=="__main__":
-    old,expected=(Path(x).resolve(strict=True) for x in sys.argv[1:])
+    confirmed = sys.argv[-1:] == ["--confirmed-default"]
+    old,expected=(Path(x).resolve(strict=True) for x in (sys.argv[1:-1] if confirmed else sys.argv[1:]))
     with tempfile.TemporaryDirectory(dir=Path.cwd()/"build",prefix="WBSM API update ") as temp:
-        run(old,expected,Path(temp).resolve())
+        run(old,expected,Path(temp).resolve(),confirmed_default=confirmed)

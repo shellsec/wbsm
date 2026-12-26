@@ -10,7 +10,8 @@ import tkinter as tk
 from tkinter import messagebox, ttk
 
 from management_service import Enrollment, Service
-from management_actions import Operations, approved_directory, approved_targets, custom_api, approvals_required
+from management_actions import (Operations, approved_directory, approved_targets, custom_api,
+                                confirmed_default_api, approvals_required)
 import cua_session
 import remote_access as ra
 from managed_dialog import ManagedDialog
@@ -92,8 +93,8 @@ class Management:
         if self.maintenance() or not core.HAS_PSUTIL or core.find_api_server_pids():
             raise PermissionError("API 正在运行或暂时不可修改。 / Stop the API or finish maintenance first.")
         current = core.read_api_server_launch_settings()
-        if current["api_key"] not in ("", "change-me-in-production", None):
-            raise PermissionError("保留已有自定义密钥。 / Existing API key preserved.")
+        if confirmed_default_api(current) or current["api_key"] not in ("", "change-me-in-production", None):
+            raise PermissionError("保留已确认的密钥。 / Existing API key preserved.")
         config = json.loads(core.API_CONFIG_PATH.read_text("utf-8-sig")) if core.API_CONFIG_PATH.exists() else {}
         if not isinstance(config, dict) or config.get("access_scope", "local") != "local":
             raise PermissionError("请检查现有 API 配置。 / Check API settings.")
@@ -149,9 +150,13 @@ def show(manager, parent, account, tr, changed):
         except (ValueError, OSError) as exc:
             note.set(str(exc))
 
-    if not custom_api(manager.core.read_api_server_launch_settings()):
-        label(basic, "API 控制需要独立的自定义 API Key。SSH 管理不依赖 API。",
-              "API controls require a custom API key. SSH management works independently.")
+    settings = manager.core.read_api_server_launch_settings()
+    if confirmed_default_api(settings):
+        label(basic, "已确认使用默认 API Key。请通过 SSH 访问本机 API。远程管理仍需管理密钥。",
+              "Default API key confirmed. Use the local API via SSH. Management still needs the management key.")
+    elif not custom_api(settings):
+        label(basic, "请在鉴权设置中确认默认 API Key，或生成专用密钥。SSH 管理不依赖 API。",
+              "Confirm the default key in authentication settings or generate a key. SSH management works independently.")
         api_button = ttk.Button(basic, text=tr("生成本机 API Key", "Generate local API key"), command=prepare_api)
         api_button.pack(anchor="w", pady=(0, 6))
     keys = top.variable(tk.BooleanVar, bool(saved.get("keys")))

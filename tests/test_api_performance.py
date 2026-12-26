@@ -1,5 +1,6 @@
 """In-process HTTP/MCP tests. No live ports or user task mutations."""
 import asyncio
+import base64
 import json
 import subprocess
 import tempfile
@@ -23,7 +24,7 @@ def rpc(tool, args):
     return dict(jsonrpc="2.0", id=7, method="tools/call", params=dict(name=tool, arguments=args))
 
 
-async def request(app, path, body=None, key=KEY):
+async def request(app, path, body=None, key=KEY, client="127.0.0.1", headers=()):
     messages = []
     done = asyncio.Event()
     sent = False
@@ -42,10 +43,12 @@ async def request(app, path, body=None, key=KEY):
     await app(dict(type="http",asgi={"version":"3.0"},http_version="1.1",scheme="http",
                    method="POST" if body is not None else "GET",path=route,query_string=query.encode(),
                    headers=[(b"host",b"127.0.0.1:8765"),(b"x-api-key",key.encode()),
-                            (b"content-type",b"application/json")],
-                   server=("127.0.0.1",8765), client=("127.0.0.1",1000)),receive,send)
+                            (b"content-type",b"application/json"), *headers],
+                   server=("127.0.0.1",8765), client=(client,1000)),receive,send)
     raw = b"".join(m.get("body",b"") for m in messages)
-    return messages[0]["status"], json.loads(raw) if raw else None,dict(messages[0]["headers"])
+    result_headers = dict(messages[0]["headers"])
+    content = raw if result_headers.get(b"content-type") == b"image/png" else json.loads(raw) if raw else None
+    return messages[0]["status"], content, result_headers
 
 
 class Performance(unittest.TestCase):
@@ -62,8 +65,70 @@ class Performance(unittest.TestCase):
         self.addCleanup(api._invalidate_tasks)
         self.app=api.create_app()
 
-    def call(self,*args):
-        return asyncio.run(request(self.app,*args))
+    def call(self,*args,**kwargs):
+        return asyncio.run(request(self.app,*args,**kwargs))
+
+    def test_confirmed_default_is_local_and_does_not_replace_management_or_approval(self):
+        key, path = api.PUBLIC_DEFAULT_KEY, self.root / "api_config.json"
+        with patch.object(api, "API_KEY", key), patch.object(api, "run_cli", return_value=("{}", "", 0)) as run:
+            auth = dict(enabled=True, key=key, default_key_confirmed=True)
+            for content in ("[", "null", "{}", '{"auth":false}', *(json.dumps(dict(auth=entry)) for entry in (
+                    dict(auth, enabled=False), dict(auth, key="different"), dict(auth, default_key_confirmed=1)))):
+                path.write_text(content)
+                self.app = api.create_app()
+                self.assertEqual(self.call("/program/update", {}, key)[0], 403)
+            path.write_text(json.dumps({"auth":auth}),encoding="utf-8-sig")
+            self.app = api.create_app()
+            for source in ({"client":"192.0.2.2"}, *({"headers":[(h,b"127.0.0.1")]} for h in (
+                    b"forwarded",b"x-real-ip",b"x-forwarded-for"))):
+                self.assertEqual(self.call("/program/update", {}, key, **source)[0],403)
+                self.assertEqual(self.call("/remote-access/desktop/test", {}, key, **source)[0],403)
+            self.assertEqual(self.call("/remote-access/status",None,key)[0],403)
+            self.assertEqual(self.call("/program/update",{},"invalid")[0],401)
+            with patch.object(api, "task_approval_required", return_value=True):
+                self.assertEqual(self.call("/program/update", {}, key)[0],403)
+            with patch.object(api, "DISABLE_AUTH", True):
+                self.assertEqual(self.call("/remote-access/desktop/test", {}, key)[0],403)
+            run.assert_not_called()
+            self.assertEqual(self.call("/program/update", {}, key)[0],202)
+            run.assert_called_once_with("--request-program-update","latest", timeout=25)
+            self.assertEqual(self.call("/program/update", {}, key, client="::1")[0],202)
+            self.assertFalse(api._confirmed_local_default.get())
+
+    def test_cua_test_http_and_mcp_return_only_the_built_in_sample(self):
+        path = "/remote-access/desktop/test"
+        png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDRfixtureIEND\xaeB\x60\x82"
+        frame = dict(target="wbsm-test-window", mimeType="image/png", data=base64.b64encode(png).decode())
+        with patch.object(api,"run_cli",return_value=(json.dumps(frame),"",0)) as run:
+            for key in (KEY, api.PUBLIC_DEFAULT_KEY):
+                with patch.object(api,"API_KEY",key):
+                    self.app = api.create_app(allow_default_key=True)
+                    code, data, headers = self.call(path,{},key)
+                    self.assertEqual((code,data),(200,png))
+                    self.assertEqual(headers[b"cache-control"],b"no-store")
+                    self.assertEqual(headers[b"x-wbsm-capture-target"], b"wbsm-test-window")
+                    run.assert_called_with("--test-cua-capture",timeout=180)
+                    mcp = self.call("/mcp",rpc("test_cua_capture",{}),key)[1]["result"]
+                    self.assertEqual(mcp["content"],[dict(type="image",mimeType="image/png",data=frame["data"])])
+                    self.assertFalse(mcp["isError"])
+            run.reset_mock()
+            self.app = api.create_app()
+            self.assertEqual(self.call(path,{},"wrong")[0],401)
+            self.assertEqual(self.call(path,{},client="192.0.2.4")[0],403)
+            self.assertEqual(self.call(path,{"pid":15})[0],400)
+            self.assertEqual(self.call(path+"?window=123",{})[0],400)
+            self.assertIn("error",self.call("/mcp",rpc("test_cua_capture",{"pid":12}))[1])
+            read = ops_store.issue(self.root,"test","read",[],5)
+            self.assertEqual(self.call(path,{},read)[0],403)
+            self.assertTrue(self.call("/mcp",rpc("test_cua_capture",{}),read)[1]["result"]["isError"])
+            with api._capture_slot:
+                self.assertEqual(self.call(path,{})[0],409)
+            run.assert_not_called()
+            for payload in ("bad", "{}", json.dumps(dict(frame,target="app")), json.dumps(dict(frame,data="bad"))):
+                run.return_value = (payload,"",0)
+                self.assertEqual(self.call(path,{})[0],503)
+            run.return_value = ('{"error":"interactive-desktop-required","status":409}',"",0)
+            self.assertEqual(self.call(path,{})[1]["detail"]["error"],"interactive-desktop-required")
 
     def test_update_status_is_authenticated_read_only_and_correlated(self):
         path = "/program/update/status"

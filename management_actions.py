@@ -93,6 +93,11 @@ def custom_api(settings):
             and key != "change-me-in-production")
 
 
+def confirmed_default_api(settings):
+    return (settings.get("auth_enabled") is True and settings.get("default_key_confirmed") is True
+            and settings.get("api_key") == "change-me-in-production")
+
+
 def _page(rows, args):
     offset = args.get("offset", 0)
     result = {"total": len(rows), "offset": offset}
@@ -161,7 +166,8 @@ class Operations:
                 "allowedTargets": self.policy.get("forwarding", []), "allowedPorts": self.policy.get("ports", []),
                 "allowedDirectories": [{"path": d["path"], "permission": d["permission"]}
                                        for d in self.policy.get("directories", [])],
-                "api": {"port": settings["port"], "customAuthentication": custom_api(settings)},
+                "api": {"port": settings["port"], "customAuthentication": custom_api(settings),
+                        "defaultKeyConfirmed": confirmed_default_api(settings)},
                 "browser": ra._browser_handoff(self.account)["status"],
                 "desktop": {"installed": desktop["installed"], "version": desktop["version"],
                             "controlAllowed": desktop["controlAllowed"], "permission": desktop.get("permission"),
@@ -315,8 +321,8 @@ class Operations:
         if action == "api.verify":
             healthy = bool(pids) and runtime_checks.check_started(core, core.psutil.Process(pids[0]), port)
             return {"running": bool(pids), "healthy": healthy, "port": port}
-        if not custom_api(settings):
-            raise PermissionError("Use a custom API key and enable authentication before delegating API controls.")
+        if not (custom_api(settings) or confirmed_default_api(settings)):
+            raise PermissionError("Enable authentication with a custom or explicitly confirmed default API key.")
         if action == "api.sync":
             outcome = runtime_checks.update_api(core, None, "local")
             state = outcome.get("status")

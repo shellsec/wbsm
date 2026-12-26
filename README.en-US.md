@@ -196,7 +196,7 @@ With a session-capable runtime, **Copy AI Connection** includes the built-in WBS
 
 ### Manage Cua, the browser and OpenSSH over HTTP
 
-Enable **Management** on the target once. Use loopback, an approved SSH tunnel or a trusted HTTPS endpoint. Send a custom primary `X-API-Key` and a separate `X-WBSM-Management-Key` in request headers. Keep both out of URLs and prompts.
+Enable **Management** on the target once. Send the primary `X-API-Key` and a separate `X-WBSM-Management-Key` in request headers. Use loopback, an approved SSH tunnel or a trusted HTTPS endpoint. Management with a confirmed default primary key requires the target's loopback interface. Keep both keys out of URLs and prompts.
 
 Start with `GET /remote-access/status`. Its `postPaths` map shows which POST routes the current desktop, enrollment and Windows privileges allow.
 
@@ -211,7 +211,9 @@ Send a unique `id` of 32 lowercase hexadecimal characters for each new operation
 
 ### Built-in Cua desktop tool
 
-**Testing a screenshot.** Keep the desktop signed in and unlocked. Choose **Allow viewing** or use `desktop.start` with an armed grant. If no eligible standard app was open at authorization, WBSM opens a read-only test window showing the host, WBSM version and time. Input toolbars are excluded from automatic discovery. WBSM checks a real PNG from Cua before reporting **Waiting**. When `desktop.info` returns `testWindow: true` and `captureVerified: true`, call `computer({})` directly.
+**Test a screenshot remotely.** Install Cua, enable SSH access and run the API on a signed-in, unlocked desktop. Use the primary API key and an empty `POST /remote-access/desktop/test` or the MCP tool `test_cua_capture`. WBSM opens its test window, returns a PNG showing the host, version and time, then closes it. No local click is needed. The test accepts no process or window arguments and grants no access to other applications.
+
+**View an authorized application.** Choose **Allow viewing** or use `desktop.start` with an armed grant. If no eligible standard app was open at authorization, WBSM opens a read-only test window. Automatic discovery skips input toolbars. WBSM checks a real PNG from Cua before reporting **Waiting**. When `desktop.info` returns `testWindow: true` and `captureVerified: true`, call `computer({})` directly.
 
 The test window accepts no input or app switching. Close it or stop sharing to end the session. To control a real app, open it first and grant a new session. For capture failures, **Copy diagnostics** and `captureDiagnostics` report the stage, error category and available exit code without window contents.
 
@@ -256,11 +258,13 @@ Copy AI Connection includes the task API process status, access scope, port, and
 
 1. Click **Start API / MCP** in the main window. WBSM extracts its bundled script on first use. The service requires Python, FastAPI, and Uvicorn.
 2. **Access scope** defaults to **Local only** at `http://127.0.0.1:8765/mcp`. Use **Copy MCP URL** or **Open API Page**.
-3. For network access, enable authentication, save a key, change the scope and restart API/MCP. Send the key in `X-API-Key`. A unique, randomly generated key is recommended. The public default `change-me-in-production` requires explicit confirmation in Authentication settings. Anyone who can reach the service knows this key and may control tasks. Use it only for isolated tests. Disk operations and program updates still require a custom primary key.
+3. For network access, enable authentication, save a key, change the scope and restart API/MCP. Send the key in `X-API-Key`. A unique, randomly generated key is recommended. The public default `change-me-in-production` requires explicit confirmation in Authentication settings. Anyone who can reach the service knows this key and may control tasks. Keep the API local when using it. Disk permissions are unchanged.
 
 ### Update WBSM from the controller
 
-Run the Windows single-file desktop app and API on the target. Enable authentication and configure a custom primary key. The controller can use a separate `upgrade` key in the `X-API-Key` header over HTTPS or a local SSH tunnel. Existing approval policies apply.
+Run the Windows single-file app and authenticated API on the target. Send a custom primary key or a separate `upgrade` key in the `X-API-Key` header. Existing approval policies apply.
+
+**Already confirmed the default key?** From v1.3.91, use the saved setting over verified SSH. Call `http://127.0.0.1:8765` on the target, adjusting the port as needed. This works without changing the access scope or enabling forwarding. An approved SSH tunnel to loopback also works. Direct network requests with the public key return 403 when submitting an update. If the old API rejects the request, use **Check for updates** once on the target and verify that the app and bundled API have both updated.
 
 1. For a preflight check, use `GET /program/update` to read the installed version, available version and `can_request_install`.
 2. Send an empty `POST /program/update` for the latest official release. WBSM verifies the download, waits for queued tasks and workflows, replaces the EXE and restarts while preserving running tasks. No desktop confirmation is needed.

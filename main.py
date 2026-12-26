@@ -8391,8 +8391,8 @@ class BatchManagerApp(TaskFeatureMixin):
                 return
             confirmed = enabled.get() and value == "change-me-in-production"
             if confirmed and not messagebox.askyesno(title, self._task_text(
-                    "这是公开的默认密钥。允许其他机器访问时，任何能连接到 API 的人都可能控制任务。仍要保存并允许使用此密钥吗？",
-                    "This default key is public. Anyone who can reach the API may control tasks when network access is enabled. Save and allow this key?"),
+                    "默认密钥是公开的。允许其他机器访问时，能连接 API 的人可能控制任务。确认后可通过本机接口或 SSH 查询能力和请求官方升级。远程管理仍需管理密钥。确认使用吗？",
+                    "This key is public. Network clients may control tasks. Confirm to allow capability checks and official updates via loopback or SSH. Remote management still needs a management key. Continue?"),
                     parent=dialog, default="no"):
                 return
             config = {**self._api_config, "auth": {"enabled": enabled.get(), "key": value,
@@ -12421,6 +12421,7 @@ def cli_main(argv=None) -> int:
     ap.add_argument("--host-diagnostics", action="store_true")
     ap.add_argument("--import-ssh-public-key", metavar="REQUEST", help=argparse.SUPPRESS)
     ap.add_argument("--check-program-update", action="store_true")
+    ap.add_argument("--test-cua-capture", action="store_true", help="Verify only WBSM's private Cua test window")
     ap.add_argument("--request-program-update", metavar="VERSION")
     ap.add_argument("--shutdown", action="store_true", help="Stop all managed scripts then shut down Windows")
     ap.add_argument("--reboot", action="store_true", help="Stop all managed scripts then reboot Windows")
@@ -12465,6 +12466,15 @@ def cli_main(argv=None) -> int:
 
     if args.config_path:
         print(CONFIG_PATH.resolve())
+        return 0
+
+    if args.test_cua_capture:
+        try:
+            import cua_session
+            output = cua_session.test_capture()
+        except (OSError, ValueError, RuntimeError):
+            output = {"error": "cua-test-unavailable", "status": 503}
+        print(json.dumps(output))
         return 0
 
     if args.import_ssh_public_key:
