@@ -529,6 +529,40 @@ class Cleanup(unittest.TestCase):
         for filepath in ("notes/ffccddee.cache","tmp/user.cache","tmp/study.tmp","cache/ffccddee.docx"):
             self.assertFalse(cleanup_rules.volume_candidate(self.root/filepath))
 
+    def test_interval_dispatch_only_cleans_fixture_once(self):
+        from datetime import datetime
+        import schedule_runtime
+        now = datetime.now().replace(microsecond=0)
+        self.item.update(schedule_type="interval", schedule_interval=7,
+                         schedule_options=dict(unit="days", anchor=str(now), catch_up=True))
+        self.save()
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            app = object.__new__(main.BatchManagerApp)
+            app.root = root
+            app.items = [self.item]
+            app._schedule_paused = app._maintenance_active = False
+            app._sync_tree = app._append_disk_cleanup_log = app._set_execution_status = Mock()
+            app._schedule_last_run = {}
+            app._execution_history = {}
+            app._lang = main.LANGUAGES["zh-CN"]
+            schedule_runtime.tick(app, main, self.item, now)
+            deadline = time.monotonic() + 6
+            while app._disk_jobs:
+                root.update()
+                time.sleep(.01)
+                self.assertLess(time.monotonic(), deadline)
+            self.assertFalse(self.old.exists())
+            self.assertFalse(app._plan_cursors[1].active)
+            app._plan_cursors.clear()
+            schedule_runtime.tick(app, main, self.item, now)
+            self.assertEqual(len(app._execution_history[1]), 1)
+            self.assertTrue(auto.approved(main, self.item))
+        finally:
+            root.update_idletasks()
+            root.destroy()
+
     def test_actual_editor_and_scheduled_trigger(self):
         root=tk.Tk()
         root.withdraw()

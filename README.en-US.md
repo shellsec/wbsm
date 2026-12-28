@@ -83,6 +83,43 @@ Task management, SSH maintenance and the optional task MCP are separate entry po
 
 Schedules, queues, and follow-up tasks run while the desktop app is open. [Task management guide](docs/TASK_MANAGEMENT.md)
 
+## Scheduling
+
+Open **Add or edit task → Schedule**. To run every seven days, select **Every N (interval)**, enter `7`, select **days**, and set the first run. The editor previews up to five scheduled times. Restart WBSM and Automatic disk cleanup use the same controls. Built-in tasks require a fixed interval of at least 60 seconds.
+
+- **Interval** uses local calendar time anchored to the first run. Choose seconds, minutes, hours, days, weeks or months. A monthly run starting January 31 falls on the last day of February and returns to March 31. Manual runs do not shift the schedule.
+- **Cron (advanced)** accepts five numeric fields for minute, hour, day of month, month and weekday. Use `*`, lists, ranges and steps. Sunday is 0 or 7. When both day fields specify particular values, either can match. For weekdays at 9 AM use `0 9 * * 1-5`.
+- **Catch up once** is off by default. Coalesce missed slots into one run on resume without shifting future slots. A past interval anchor also triggers a catch-up on first activation.
+- **Skip if busy** is on by default. Clear it to defer one run until idle. Explicit stop and restart actions still target running tasks.
+- **Retries** default to zero. Set 0–100 retries and a delay of 1–86400 seconds. Manual stops do not trigger retries. Attempts share one scheduled run count. Pending retries live in the current manager process. Scheduled retries precede keep-alive.
+
+Existing schedules need no migration. New schedules store their cursor in `*.schedules.sqlite3` beside the task configuration to prevent duplicate dispatch after a manager restart. Keep WBSM running. Maintenance and schedule pause suspend dispatch. Preview excludes queueing, pre-run delays and retries.
+
+### Schedule API and MCP
+
+Preview with `POST /schedule/preview` or `preview_schedule`. Update an existing task with `POST /schedule/set` or `set_task_schedule` and the JSON below. Omit `task_id` for preview. Read the saved fields via `/list`.
+
+```json
+{
+  "task_id": 12,
+  "schedule_enabled": true,
+  "schedule_type": "interval",
+  "schedule_interval": 7,
+  "schedule_options": {
+    "unit": "days",
+    "anchor": "2027-01-01 09:00:00",
+    "catch_up": false,
+    "skip_running": true,
+    "retries": 2,
+    "retry_delay": 60
+  }
+}
+```
+
+For Cron, set the type to `cron` and replace the entire `schedule_options` object with `{"cron":"0 9 * * 1-5"}`. Existing `/add` and `/update` accept `schedule_options` as a JSON query string.
+
+The dedicated write endpoint requires authentication and a primary key permitted to change tasks directly. Task approval policy applies. For cleanup, first save the local task with **Allow API/MCP to reschedule this cleanup** enabled. Rescheduling cannot change cleanup scope or bypass cleanup approval.
+
 ## One-click cleanup
 
 On Windows, click **One-click cleanup (C:)** to run in the background. There is no mode selector, confirmation or completion dialog. The status bar and log show free space, the net change, skipped items and the number and size of files removed per category. Concurrent writes affect the net change. Click again to stop further processing. Deleted files cannot be recovered.

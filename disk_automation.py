@@ -393,7 +393,11 @@ def start(app,core,item,trigger):
                            stop_time=now,duration=now-rec["start_time"],cleanup_id=r.get("id"),summary=message)
                 app._save_history()
                 break
-        if trigger=="schedule" and task.get("schedule_type") in ("once","单次执行"):
+        retrying = False
+        if trigger == "schedule":
+            import schedule_runtime
+            retrying = schedule_runtime.finish(app, item, success or cancel.is_set())
+        if not retrying and trigger=="schedule" and task.get("schedule_type") in ("once","单次执行"):
             for current in app.items:
                 if current["id"]==task_id and current.get("cleanup_seal")==task["cleanup_seal"]:
                     current["schedule_enabled"] = False

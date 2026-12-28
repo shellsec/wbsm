@@ -105,7 +105,7 @@ from pathlib import Path
 try:
     from version import __version__
 except ImportError:
-    __version__ = "1.3.101"
+    __version__ = "1.3.102"
 
 ROOT = Path(__file__).resolve().parent
 # 主程序：有 main.py 时用当前 Python 跑 CLI，避免拉起需 UAC 的 GUI exe（WinError 740）
@@ -215,6 +215,8 @@ def _append_optional_cli_args(cmd_args, **kw):
         cmd_args += ["--schedule-day", str(int(kw["schedule_day"]))]
     if kw.get("schedule_once_date") is not None:
         cmd_args += ["--schedule-once-date", str(kw["schedule_once_date"])]
+    if kw.get("schedule_options") is not None:
+        cmd_args += ["--schedule-options", kw["schedule_options"]]
     for field in ('success_exit_codes', 'on_success', 'on_failure'):
         if kw.get(field) is not None:
             cmd_args += ['--' + field.replace('_', '-'), str(kw[field])]
@@ -540,7 +542,63 @@ DISK_TOOLS = {
 }
 _JOB_TOOLS = ("get_host_diagnostics","scan_disk_cache","get_disk_usage",
               "list_task_runs","diagnose_run","get_capabilities")
+SCHEDULE_FIELDS = {
+    "schedule_enabled":{"type":"boolean"},
+    "schedule_action":{"type":"string", "enum":["start","stop","restart"]},
+    "schedule_type":{"type":"string","description":"interval, cron or an existing WBSM schedule type"},
+    "schedule_time":{"type":"string"}, "schedule_interval":{"type":"integer","minimum":1},
+    "schedule_weekday":{"type":"integer","minimum":0,"maximum":6},
+    "schedule_day":{"type":"integer","minimum":1,"maximum":31},
+    "schedule_once_date":{"type":"string"},
+    "schedule_options":{"type":"object","additionalProperties":False,"properties":{
+        "unit":{"type":"string","enum":["seconds","minutes","hours","days","weeks","months"]},
+        "anchor":{"type":"string","description":"Local YYYY-MM-DD HH:MM:SS"},
+        "cron":{"type":"string","description":"minute hour day month weekday"},
+        "catch_up":{"type":"boolean"}, "skip_running":{"type":"boolean"},
+        "retries":{"type":"integer","minimum":0,"maximum":100},
+        "retry_delay":{"type":"integer","minimum":1,"maximum":86400}}},
+}
+
+
+def schedule_request(data, write=False):
+    if not isinstance(data,dict):
+        raise HTTPException(400, "Expected an object")
+    fields = dict(data)
+    ident = fields.pop("task_id", None)
+    if not fields or set(fields)-set(SCHEDULE_FIELDS):
+        raise HTTPException(400, "Expected schedule fields")
+    for k,v in fields.items():
+        spec = SCHEDULE_FIELDS[k]
+        expected = {"string":str,"integer":int,"object":dict,"boolean":bool}[spec["type"]]
+        if type(v) is not expected or ("enum" in spec and v not in spec["enum"]):
+            raise HTTPException(400, k)
+        if expected is int and not spec["minimum"] <= v <= spec.get("maximum",99999999):
+            raise HTTPException(400, k)
+    if len(json.dumps(fields)) > 4096:
+        raise HTTPException(400, "Schedule too large")
+    if write:
+        if not _maintenance_auth_enabled() or _principal.get() or task_approval_required():
+            raise HTTPException(403, "Authenticated task changes required")
+        if type(ident) is not int or ident <= 0:
+            raise HTTPException(400, "task_id")
+        args = ["--update", str(ident), "--reschedule-approved"]
+        if "schedule_options" in fields:
+            fields["schedule_options"] = json.dumps(fields["schedule_options"])
+        _append_optional_cli_args(args, **fields)
+    else:
+        args = ["--schedule-preview", json.dumps(fields)]
+    out, err, code = run_cli(*args)
+    if code:
+        raise HTTPException(400, err or "Invalid schedule")
+    return json.loads(out)
+
+
 MCP_TOOLS = [
+    {"name":"preview_schedule","description":"Preview up to five local schedule times without execution.",
+     "inputSchema":{"type":"object","properties":SCHEDULE_FIELDS,"additionalProperties":False}},
+    {"name":"set_task_schedule","description":"Change an existing task schedule. Requires authenticated task writes.",
+     "inputSchema":{"type":"object","properties":dict(SCHEDULE_FIELDS,task_id={"type":"integer"}),
+                    "required":["task_id"],"additionalProperties":False}},
     {"name":"batch_status","description":"Read up to 100 task IDs in one snapshot. Missing IDs are separate.",
      "inputSchema":{"type":"object","additionalProperties":False,"required":["ids"],
                     "properties":{"ids":{"type":"array","minItems":1,"maxItems":100,
@@ -729,11 +787,13 @@ def enroll_ssh_key(arguments, enrollment_key):
 APPROVAL_GATED_MCP_TOOLS = frozenset({
     "start_script", "stop_script", "restart_script", "start_all", "stop_all",
     "restart_running", "import_ssh_public_key",
+    "set_task_schedule",
 })
 APPROVAL_GATED_HTTP_PATHS = frozenset({
     "/start", "/stop", "/restart", "/start-all", "/stop-all", "/restart-all",
     "/restart-running", "/add", "/delete", "/update", "/import", "/exec",
     "/shutdown", "/reboot", "/remote-access/ssh-keys",
+    "/schedule/set",
 })
 APPROVAL_REQUIRED_MESSAGE = "Direct remote changes are disabled. Submit an approved task operation or use the WBSM desktop."
 
@@ -974,7 +1034,7 @@ MANAGEMENT_TOOL = {
         "args": {"type": "object"}, "id": {"type": "string", "pattern": "^[0-9a-f]{32}$"},
     }},
 }
-_READ_TOOLS = {"get_job", "submit_job", "get_capabilities", "list_task_runs", "get_task_run", "get_task_operation",
+_READ_TOOLS = {"preview_schedule", "get_job", "submit_job", "get_capabilities", "list_task_runs", "get_task_run", "get_task_operation",
                "diagnose_run", "get_source_info", "list_handoffs"}
 
 
@@ -1018,6 +1078,8 @@ def _route_allowed(user, method, path):
         return user["role"]=="disk" and not user.get("tasks") and (
             method=="GET" and path in ("/disk/status","/disk/scan","/disk/usage","/disk/history") or
             method=="POST" and path in ("/disk/preview","/disk/cleanup"))
+    if method=="POST" and path=="/schedule/preview":
+        return True
     if path=="/mcp" or (method=="POST" and path=="/jobs") or (
             method=="GET" and re.fullmatch(r"/jobs/[a-f0-9]{32}",path)):
         return True
@@ -1355,6 +1417,8 @@ def _execute_tool(name, arguments, enrollment_key=None):
         return base64.b64encode(_test_capture(arguments)).decode("ascii"), False
     if task_approval_required() and name in APPROVAL_GATED_MCP_TOOLS:
         return json.dumps({"error": APPROVAL_REQUIRED_MESSAGE, "statusCode": 403}), True
+    if name in ("preview_schedule","set_task_schedule"):
+        return json.dumps(schedule_request(arguments, name == "set_task_schedule")), False
     if name=="batch_status":
         return json.dumps(batch_status(arguments), ensure_ascii=False),False
     if name in ("submit_job","get_job"):
@@ -1683,6 +1747,7 @@ DOCS_HTML = r"""<!DOCTYPE html>
   <tr><td><span class="method get">GET</span> <span class="method post">POST</span></td><td><code>/stop-all</code></td><td>全部停止</td></tr>
   <tr><td><span class="method get">GET</span> <span class="method post">POST</span></td><td><code>/restart-all</code></td><td>全部重启</td></tr>
   <tr><td><span class="method post">POST</span></td><td><code>/add?path=...&name=...</code></td><td>添加</td></tr>
+  <tr><td>POST</td><td>/schedule/preview · /schedule/set</td><td>预览执行时间 · 设置任务计划</td></tr>
   <tr><td><span class="method get">GET</span> <span class="method post">POST</span></td><td><code>/update?id=1</code></td><td>更新字段</td></tr>
   <tr><td><span class="method delete">DELETE</span></td><td><code>/delete?id=1</code></td><td>删除</td></tr>
   <tr><td><span class="method get">GET</span></td><td><code>/export</code></td><td>导出配置</td></tr>
@@ -1990,6 +2055,16 @@ def create_app(*, allow_default_key=False):
         if user and path!="/mcp":
             await _offload(_audit_key_use,user,request.method+" "+path,response.status_code)
         return response
+
+    @app.post("/schedule/preview")
+    def api_preview_schedule(body: dict = Body(...), x_api_key: str = Header(None, alias="X-API-Key")):
+        require_api_key(x_api_key)
+        return schedule_request(body)
+
+    @app.post("/schedule/set")
+    def api_set_schedule(body: dict = Body(...), x_api_key: str = Header(None, alias="X-API-Key")):
+        require_api_key(x_api_key)
+        return schedule_request(body, True)
 
     @app.get("/")
     def root(request: Request):
@@ -2607,6 +2682,7 @@ def create_app(*, allow_default_key=False):
         schedule_weekday: int = Query(None),
         schedule_day: int = Query(None),
         schedule_once_date: str = Query(None),
+        schedule_options: str = Query(None),
         depends_on: str = Query(""),
         delay_after_dep: int = Query(None),
         success_exit_codes: str = Query(None),
@@ -2648,6 +2724,7 @@ def create_app(*, allow_default_key=False):
             schedule_weekday=schedule_weekday,
             schedule_day=schedule_day,
             schedule_once_date=schedule_once_date,
+            schedule_options=schedule_options,
         )
         out, err, code = run_cli(*cmd_args)
         if code != 0:
@@ -2685,6 +2762,7 @@ def create_app(*, allow_default_key=False):
         schedule_weekday=None,
         schedule_day=None,
         schedule_once_date=None,
+        schedule_options=None,
         depends_on=None,
         delay_after_dep=None,
         success_exit_codes=None,
@@ -2729,6 +2807,7 @@ def create_app(*, allow_default_key=False):
             schedule_weekday=schedule_weekday,
             schedule_day=schedule_day,
             schedule_once_date=schedule_once_date,
+            schedule_options=schedule_options,
         )
         return run_cli(*cmd_args)
 
@@ -2753,6 +2832,7 @@ def create_app(*, allow_default_key=False):
         schedule_weekday: int = Query(None),
         schedule_day: int = Query(None),
         schedule_once_date: str = Query(None),
+        schedule_options: str = Query(None),
         depends_on: str = Query(None),
         delay_after_dep: int = Query(None),
         success_exit_codes: str = Query(None),
@@ -2781,6 +2861,7 @@ def create_app(*, allow_default_key=False):
             schedule_weekday=schedule_weekday,
             schedule_day=schedule_day,
             schedule_once_date=schedule_once_date,
+            schedule_options=schedule_options,
             depends_on=depends_on,
             delay_after_dep=delay_after_dep,
             success_exit_codes=success_exit_codes,
@@ -2815,6 +2896,7 @@ def create_app(*, allow_default_key=False):
         schedule_weekday: int = Query(None),
         schedule_day: int = Query(None),
         schedule_once_date: str = Query(None),
+        schedule_options: str = Query(None),
         depends_on: str = Query(None),
         delay_after_dep: int = Query(None),
         success_exit_codes: str = Query(None),
@@ -2843,6 +2925,7 @@ def create_app(*, allow_default_key=False):
             schedule_weekday=schedule_weekday,
             schedule_day=schedule_day,
             schedule_once_date=schedule_once_date,
+            schedule_options=schedule_options,
             depends_on=depends_on,
             delay_after_dep=delay_after_dep,
             success_exit_codes=success_exit_codes,

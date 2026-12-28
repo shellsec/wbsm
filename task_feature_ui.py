@@ -258,6 +258,11 @@ class TaskFeatureMixin:
             item['depends_on'] = ','.join(str(ident) for ident in link_ids(item.get('depends_on')) if ident in valid)
 
     def _cancel_task(self,item):
+        cursor = getattr(self, "_plan_cursors", {}).get(item["id"])
+        if cursor:
+            cursor.retry_at = None
+            if item.get("_queued") or item["id"] not in getattr(self, "_task_active", {}) and item.get("schedule_action", "start") == "start":
+                cursor.active = False
         job = getattr(self, "_disk_jobs", {}).get(item["id"])
         if job:
             job.set()
@@ -349,6 +354,9 @@ class TaskFeatureMixin:
             if ident not in by_id:
                 self._task_queue.cancel(ident);self._task_requests.pop(ident,None)
             elif ident in active and ident not in self._task_active:
+                cursor = getattr(self, "_plan_cursors", {}).get(ident)
+                if cursor:
+                    cursor.active = False
                 self._task_queue.cancel(ident);self._task_requests.pop(ident,None);by_id[ident].pop('_queued',None)
         from ai_operations import running_task_receipt, task_launch_guard
 
@@ -372,6 +380,9 @@ class TaskFeatureMixin:
                     self._task_active[ident]=dict(process=process,item=item,start=time.time(),trail=request['trail'],trigger=request['trigger'],cancelled=False,path=item.get('path'))
                     self._show_http_response(item, self._task_text('请求中，等待远端返回', 'Request in progress'))
                 else:
+                    if request["trigger"] == "schedule":
+                        import schedule_runtime
+                        schedule_runtime.finish(self, item, False)
                     error = core.get_last_start_error()
                     self._set_execution_status(f"{item.get('name','')}: {error}")
                     self._show_http_response(item, self._task_text('启动失败', 'Start failed') + f': {error}')
@@ -426,6 +437,9 @@ class TaskFeatureMixin:
                 if cancelled:
                     self._show_http_response(item, self._task_text('已停止', 'Stopped'))
                     item['_last_result']=self._task_text('已停止', 'Stopped')
+                    if run.get("trigger") == "schedule" and not item.get("_queued"):
+                        import schedule_runtime
+                        schedule_runtime.finish(self, item, True)
                     for record in reversed(self._execution_history.get(ident,[])):
                         if record.get('status')=='running':
                             record.update(status='stopped',stop_time=time.time(),duration=time.time()-run['start'],exit_code=rc);break
@@ -437,6 +451,10 @@ class TaskFeatureMixin:
                 item['_last_result']=self._task_text('成功', 'Success') if success else self._task_text('失败', 'Failed')
                 if getattr(self, "_maintenance_active", False):
                     continue
+                if run.get("trigger") == "schedule":
+                    import schedule_runtime
+                    if schedule_runtime.finish(self, item, success):
+                        continue
                 is_http=item.get('script_type')=='http_get' or item.get('path','').startswith(('http://','https://'))
                 retry=bool(item.get('auto_restart')) and not is_http
                 if retry:

@@ -40,6 +40,7 @@ from windows_launch import child_start
 import ops_store
 import program_update
 import update_receipts
+import schedule_engine, schedule_runtime, schedule_ui
 from task_features import FEATURE_FIELDS, migrate_items, parse_codes, link_ids, validate_links, environment_vars, merge_task_items
 from task_feature_ui import TaskFeatureMixin
 from ui_language import (LANGUAGE_OPTIONS, detect_system_language, load_ui_catalogs,
@@ -3638,6 +3639,7 @@ class AddEditDialog(tk.Toplevel):
         # 类型转换：英文 -> 当前语言
         schedule_type_en = initial.get("schedule_type", "daily")
         schedule_type_map = {
+            **schedule_ui.labels(self._lang),
             "daily": self._lang["schedule_type_daily"],
             "hourly": self._lang["schedule_type_hourly"],
             "minutely": self._lang["schedule_type_minutely"],
@@ -3966,7 +3968,7 @@ class AddEditDialog(tk.Toplevel):
         self.combo_schedule_action = ttk.Combobox(self.frame_schedule, textvariable=self.var_schedule_action, width=12, state="readonly", values=[self._lang["schedule_action_start"], self._lang["schedule_action_restart"], self._lang["schedule_action_stop"]])
         self.combo_schedule_action.grid(row=0, column=1, sticky=tk.W, padx=2, pady=2)
         ttk.Label(self.frame_schedule, text=self._lang["label_schedule_type"]).grid(row=0, column=2, sticky=tk.W, padx=(10, 4), pady=2)
-        self.combo_schedule_type = ttk.Combobox(self.frame_schedule, textvariable=self.var_schedule_type, width=20, state="readonly", values=[self._lang["schedule_type_once"], self._lang["schedule_type_minutely"], self._lang["schedule_type_every_hours"], self._lang["schedule_type_hourly"], self._lang["schedule_type_daily"], self._lang["schedule_type_weekday"], self._lang["schedule_type_weekend"], self._lang["schedule_type_weekly"], self._lang["schedule_type_monthly"], self._lang["schedule_type_quarterly"], self._lang["schedule_type_halfyearly"], self._lang["schedule_type_yearly"]])
+        self.combo_schedule_type = ttk.Combobox(self.frame_schedule, textvariable=self.var_schedule_type, width=20, state="readonly", values=[*schedule_ui.labels(self._lang).values(), self._lang["schedule_type_once"], self._lang["schedule_type_minutely"], self._lang["schedule_type_every_hours"], self._lang["schedule_type_hourly"], self._lang["schedule_type_daily"], self._lang["schedule_type_weekday"], self._lang["schedule_type_weekend"], self._lang["schedule_type_weekly"], self._lang["schedule_type_monthly"], self._lang["schedule_type_quarterly"], self._lang["schedule_type_halfyearly"], self._lang["schedule_type_yearly"]])
         self.combo_schedule_type.grid(row=0, column=3, sticky=tk.W, padx=2, pady=2)
         self.combo_schedule_type.bind("<<ComboboxSelected>>", lambda e: self._update_schedule_ui())
         ttk.Label(self.frame_schedule, text=self._lang["label_schedule_time"]).grid(row=1, column=0, sticky=tk.W, padx=(20, 4), pady=2)
@@ -4048,6 +4050,7 @@ class AddEditDialog(tk.Toplevel):
         self._schedule_once_hint = ttk.Label(self._schedule_once_frame, text=self._lang["hint_schedule_once_auto"], foreground="blue")
         self._schedule_once_hint.pack(side=tk.LEFT)
         self._schedule_once_frame.grid_remove()  # 默认隐藏，仅在 once 类型时显示
+        self.plan_options = schedule_ui.Options(self, initial)
         self._update_schedule_visible()
         self._update_schedule_ui()
         for v in (self.var_schedule_type, self.var_schedule_time, self.var_schedule_interval, self.var_schedule_weekday, self.var_schedule_day):
@@ -4434,6 +4437,7 @@ class AddEditDialog(tk.Toplevel):
         else:
             self._schedule_once_frame.grid_remove()
 
+        self.plan_options.show(stype, show_time)
         self._update_schedule_next_preview()
 
     def _update_schedule_next_preview(self):
@@ -4441,11 +4445,10 @@ class AddEditDialog(tk.Toplevel):
         if not self.var_schedule_enabled.get():
             self._schedule_next_preview.config(text="")
             return
-        if not callable(self._get_next_run):
-            self._schedule_next_preview.config(text="")
-            return
+
         try:
             type_rev = {
+                **{v:k for k,v in schedule_ui.labels(self._lang).items()},
                 self._lang["schedule_type_daily"]: "daily", self._lang["schedule_type_hourly"]: "hourly",
                 self._lang["schedule_type_minutely"]: "minutely", self._lang["schedule_type_weekly"]: "weekly",
                 self._lang["schedule_type_monthly"]: "monthly", self._lang["schedule_type_every_hours"]: "every_hours",
@@ -4470,11 +4473,19 @@ class AddEditDialog(tk.Toplevel):
                 "schedule_weekday": wd,
                 "schedule_day": day,
                 "schedule_once_date": self.var_schedule_once_date.get().strip(),
+                "schedule_month": int(self.var_schedule_month.get() or 1),
+                "schedule_quarter": "q"+str(max(1, self.combo_schedule_quarter.current()+1)),
+                "schedule_valid_from": self.var_schedule_valid_from.get().strip(),
+                "schedule_valid_until": self.var_schedule_valid_until.get().strip(),
+                "schedule_max_runs": int(self.var_schedule_max_runs.get() or 0),
             }
-            next_s = self._get_next_run(temp_it)
-            self._schedule_next_preview.config(text=(self._lang["schedule_next_run"] % next_s) if next_s else "")
-        except Exception:
-            self._schedule_next_preview.config(text="")
+            self.plan_options.apply(temp_it)
+            now = datetime.now()
+            times = schedule_engine.Plan(temp_it, now).preview(now)
+            title = "预计执行" if self.plan_options.zh else "Next runs"
+            self._schedule_next_preview.config(text=title+"  "+("  ·  ".join(times) or "—"), foreground="#166534")
+        except (ValueError, KeyError, TypeError, OverflowError) as exc:
+            self._schedule_next_preview.config(text=str(exc), foreground="#b42318")
 
     def _type_from_path(self, p: str) -> str:
         stype = get_script_type(p)
@@ -4499,6 +4510,8 @@ class AddEditDialog(tk.Toplevel):
         """类型下拉框切换时，更新标签、提示和浏览按钮可见性。"""
         type_key = self._type_reverse_map.get(self.var_task_type.get(), "script")
         builtin = type_key in BUILTIN_TASK_PATHS
+        if hasattr(self, "plan_options"):
+            self._update_schedule_ui()
         if type_key == "disk_cleanup":
             if self.cleanup_editor is None:
                 from disk_ui import CleanupEditor
@@ -4839,6 +4852,7 @@ class AddEditDialog(tk.Toplevel):
             }.get(self.var_schedule_action.get(), "start") if not builtin else "start",
             "schedule_type": {
                 self._lang["schedule_type_daily"]: "daily",
+                **{v:k for k,v in schedule_ui.labels(self._lang).items()},
                 self._lang["schedule_type_hourly"]: "hourly",
                 self._lang["schedule_type_minutely"]: "minutely",
                 self._lang["schedule_type_weekly"]: "weekly",
@@ -4884,6 +4898,15 @@ class AddEditDialog(tk.Toplevel):
             "schedule_pre_delay": int(self.var_schedule_pre_delay.get()) if self.var_schedule_pre_delay.get().strip().isdigit() else 0,
             "schedule_once_date": self.var_schedule_once_date.get().strip(),
         }
+        try:
+            self.plan_options.apply(self.result)
+            if (schedule_engine.enhanced(self.result) and self.result["schedule_type"] == "once"
+                    and not self.result["schedule_once_date"]):
+                self.result["schedule_once_date"] = datetime.now().date().isoformat()
+        except (KeyError, TypeError, ValueError, OverflowError) as exc:
+            self.result = None
+            messagebox.showerror(self._lang["msg_error"], str(exc), parent=self)
+            return
         self.destroy()
 
 
@@ -5178,7 +5201,7 @@ class ScheduleOverviewDialog(tk.Toplevel):
                 it.get("name", ""),
                 it.get("schedule_action", "start"),
                 it.get("schedule_type", "daily"),
-                it.get("schedule_time", ""),
+                schedule_ui.summary(it, self._lang),
                 nxt,
             ))
         rows.sort(key=lambda r: (str(r[5]), str(r[1])))
@@ -5572,6 +5595,10 @@ class BatchEditDialog(tk.Toplevel):
             st = self.var_batch_schedule_type.get().strip()
             if st and st not in (no_cn, no_en):
                 type_map = {self._lang["schedule_type_daily"]: "daily", self._lang["schedule_type_weekly"]: "weekly", self._lang["schedule_type_monthly"]: "monthly", self._lang["schedule_type_hourly"]: "hourly", self._lang["schedule_type_minutely"]: "minutely", self._lang["schedule_type_every_hours"]: "every_hours", self._lang["schedule_type_quarterly"]: "quarterly", self._lang["schedule_type_halfyearly"]: "halfyearly", self._lang["schedule_type_yearly"]: "yearly", self._lang["schedule_type_once"]: "once", self._lang["schedule_type_weekday"]: "weekday", self._lang["schedule_type_weekend"]: "weekend"}
+                if st in type_map and it.get("schedule_type") != type_map[st]:
+                    opts = it.get("schedule_options", {})
+                    for key in ("cron", "anchor", "unit"):
+                        opts.pop(key, None)
                 it["schedule_type"] = type_map.get(st, it.get("schedule_type", "daily"))
                 changed = True
             tm = self.var_batch_schedule_time.get().strip()
@@ -7355,7 +7382,9 @@ class BatchManagerApp(TaskFeatureMixin):
             type_label = _lang.get(f"schedule_type_{schedule_type}", _lang["schedule_type_daily"])
             schedule_s = f"{action_label} · {type_label}"
             schedule_time = it.get("schedule_time", "09:00")
-            if schedule_type == "once":
+            if schedule_type in ("interval", "cron"):
+                schedule_s = action_label + " · " + schedule_ui.summary(it, _lang)
+            elif schedule_type == "once":
                 date = it.get("schedule_once_date") or datetime.now().strftime("%Y-%m-%d")
                 schedule_s += f" {date} {schedule_time}"
             elif schedule_type in ("minutely", "every_hours"):
@@ -7377,7 +7406,7 @@ class BatchManagerApp(TaskFeatureMixin):
                     day = 1
                 day_label = _lang["schedule_day_last"] if day == 31 else str(day)
                 schedule_s += f" {day_label} {schedule_time}"
-            elif schedule_type != "hourly":
+            elif schedule_type not in ("hourly", "interval", "cron"):
                 schedule_s += f" {schedule_time}"
             next_run = self._get_next_schedule_run(it) if it.get("schedule_enabled") else None
             if next_run:
@@ -8692,10 +8721,16 @@ class BatchManagerApp(TaskFeatureMixin):
                 self._schedule_last_run[it["id"]] = now_ts
 
     def _start_schedule_check_loop(self):
-        """定时检查并触发定时任务（每10秒检查一次，提高精度）。"""
+        """Keep the legacy ten-second cadence and evaluate high-resolution plans separately."""
         # 注意：定时任务检查不受 _refresh_paused 影响，暂停刷新时仍需执行定时任务
         try:
-            self._check_schedules()
+            current = time.monotonic()
+            legacy = current >= getattr(self, "_next_legacy_poll", 0)
+            if legacy:
+                self._next_legacy_poll = current + 10
+            self._check_config_changed()
+            if legacy or any(it.get("schedule_enabled") and schedule_engine.enhanced(it) for it in self.items):
+                self._check_schedules(advanced_only=not legacy)
         except Exception as e:
             import traceback
             try:
@@ -8704,12 +8739,22 @@ class BatchManagerApp(TaskFeatureMixin):
                     f.write(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] _check_schedules EXCEPTION:\n{traceback.format_exc()}\n")
             except Exception:
                 pass
-        self.root.after(10000, self._start_schedule_check_loop)  # 每10秒检查一次，提高定时精度
+        self.root.after(500, self._start_schedule_check_loop)
 
     def _get_next_schedule_run(self, it: dict) -> Optional[str]:
         """计算下次执行时间描述，用于列表预览。返回如 '14:35'、'明天 09:00'、'03-20 09:00' 或 None。"""
         try:
             now = datetime.now()
+            if schedule_engine.enhanced(it):
+                cursor = getattr(self, "_plan_cursors", {}).get(it.get("id"))
+                if cursor and cursor.signature == schedule_runtime.signature(it):
+                    if cursor.retry_at:
+                        return "↻ " + cursor.retry_at.isoformat(" ", timespec="seconds")
+                    if cursor.plan.limit and cursor.count >= cursor.plan.limit:
+                        return None
+                    return cursor.next and cursor.next.isoformat(" ")
+                times = schedule_engine.Plan(it, now).preview(now)
+                return times[0] if times else None
             st = it.get("schedule_type", "daily")
             type_map = {"daily": "每天", "hourly": "每小时", "minutely": "每分钟", "weekly": "每周", "monthly": "每月", "every_hours": "每N小时", "quarterly": "每季度", "halfyearly": "每半年", "yearly": "每年", "once": "单次执行", "weekday": "工作日", "weekend": "每周末"}
             st_cn = type_map.get(st, st)
@@ -8914,7 +8959,7 @@ class BatchManagerApp(TaskFeatureMixin):
             return None
         return None
 
-    def _check_schedules(self):
+    def _check_schedules(self, advanced_only=False):
         """检查所有启用了定时任务的项，如果到时间则启动。"""
         now = datetime.now()
         _debug_lines = [f"=== _check_schedules: paused={self._schedule_paused}, refresh_paused={self._refresh_paused}, now={now.strftime('%H:%M:%S')} ==="]
@@ -8925,6 +8970,17 @@ class BatchManagerApp(TaskFeatureMixin):
         now_date = now.date()
         for it in self.items:
             if not it.get("schedule_enabled"):
+                getattr(self, "_plan_cursors", {}).pop(it.get("id"), None)
+                continue
+            if schedule_engine.enhanced(it):
+                try:
+                    schedule_runtime.tick(self, sys.modules[__name__], it, now)
+                except Exception as exc:
+                    self.status_var.set(f"{it.get('name')}: {exc}")
+                    _debug_lines.append(f"Schedule {it.get('id')}: {exc}")
+                continue
+            getattr(self, "_plan_cursors", {}).pop(it.get("id"), None)
+            if advanced_only:
                 continue
             _debug_lines.append(f"{it.get('name','?')}: type={it.get('schedule_type','?')}, time={it.get('schedule_time','?')}")
             # 有效期检查
@@ -9275,6 +9331,8 @@ class BatchManagerApp(TaskFeatureMixin):
                     and any(task is item for task in self.items)):
                 callback(item, *args)
 
+            elif schedule_engine.enhanced(item):
+                getattr(self, "_plan_cursors", {}).pop(item["id"], None)
         self.root.after(delay_ms, run)
 
     def _execute_schedule_action(self, it, schedule_action, action_cn, schedule_type):
@@ -9283,16 +9341,22 @@ class BatchManagerApp(TaskFeatureMixin):
             if schedule_action in ("start", "启动"):
                 import disk_automation
                 disk_automation.start(self,sys.modules[__name__],it,"schedule")
+                if it["id"] not in getattr(self, "_disk_jobs", {}):
+                    schedule_runtime.finish(self, it, False)
             return
         if it.get("script_type") == "restart_wbsm":
             if schedule_action in ("start", "启动"):
                 self._queue_scheduled_restart(it)
+                if getattr(self, "_update_busy", False):
+                    schedule_runtime.finish(self, it, False)
             return
         if is_system_power_task(it):
             if schedule_action in ("start", "启动", "shutdown", "reboot") or action_cn in ("启动", "关机", "重启系统"):
                 self._run_system_power_task(it, trigger="schedule")
+            schedule_runtime.finish(self, it, True)
             return
         if schedule_action == "stop" or action_cn == "停止":
+            schedule_runtime.finish(self, it, True)
             self._cancel_task(it)
             # 定时停止：如果正在运行则停止
             sp = (it.get("path") or "").strip()
@@ -9364,6 +9428,7 @@ class BatchManagerApp(TaskFeatureMixin):
             self._set_execution_status(self._lang["status_schedule_triggered"] % (name, action_text))
             self._sync_tree()
         else:
+            schedule_runtime.finish(self, it, False)
             if is_builtin_task(it):
                 return
             # 启动失败：重置 last_run，允许下次定时窗口重新触发
@@ -9895,6 +9960,8 @@ class BatchManagerApp(TaskFeatureMixin):
         previous = dict(it)
         it.pop("cleanup_seal",None)
         it.pop("cleanup_policy",None)
+        it.pop("schedule_remote", None)
+        it.pop("schedule_options", None)
         it.update({key: r[key] for key in FEATURE_FIELDS if key in r})
         it["name"] = r["name"]
         it["path"] = r["path"]
@@ -12024,6 +12091,8 @@ class BatchManagerApp(TaskFeatureMixin):
             due = [it for it in self.items if it["id"] in schedules and it.get("schedule_enabled")
                    and config_item_to_save(it) == schedules[it["id"]]]
             if not due or self._maintenance_active or self._schedule_paused or getattr(self, "_update_busy", False):
+                for item in due:
+                    schedule_runtime.finish(self, item, False)
                 self._restart_pending = False
                 self._restart_schedules = None
                 return
@@ -12080,6 +12149,8 @@ class BatchManagerApp(TaskFeatureMixin):
                     snapshot.unlink(missing_ok=True)
                 except OSError:
                     pass
+            for item in due:
+                schedule_runtime.finish(self, item, False)
             if due:
                 self._set_execution_status(self._lang["task_type_restart_wbsm"] + " — " + str(e))
             else:
@@ -12454,7 +12525,10 @@ def cli_main(argv=None) -> int:
     # 定时任务参数
     ap.add_argument("--schedule-enabled", type=lambda x: x.lower() in ("true", "1", "yes"), default=None, help="Enable schedule (true/false)")
     ap.add_argument("--schedule-action", default=None, choices=["start", "restart", "stop", "shutdown", "reboot"], help="Schedule action")
-    ap.add_argument("--schedule-type", default=None, choices=["daily", "hourly", "minutely", "weekly", "monthly", "every_hours", "quarterly", "yearly", "once", "weekday"], help="Schedule type")
+    ap.add_argument("--schedule-type", default=None, choices=schedule_engine.TYPES)
+    ap.add_argument("--schedule-options")
+    ap.add_argument("--reschedule-approved", action="store_true")
+    ap.add_argument("--schedule-preview")
     ap.add_argument("--schedule-time", default=None, help="Schedule time (HH:MM, comma-separated for multiple)")
     ap.add_argument("--schedule-interval", type=int, default=None, help="Schedule interval (for minutely/every_hours)")
     ap.add_argument("--schedule-weekday", type=int, default=None, help="Weekday (0=Mon..6=Sun)")
@@ -12471,6 +12545,17 @@ def cli_main(argv=None) -> int:
             if stream is not None and hasattr(stream, "reconfigure") and not stream.isatty():
                 stream.reconfigure(encoding="utf-8")
 
+    if args.schedule_preview is not None:
+        try:
+            spec = json.loads(args.schedule_preview)
+            now = datetime.now()
+            if not isinstance(spec, dict):
+                raise ValueError("Expected schedule object")
+            print(json.dumps({"nextRuns": schedule_engine.Plan(spec, now).preview(now)}))
+            return 0
+        except (KeyError, TypeError, ValueError, AttributeError, OverflowError) as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
     if args.config_path:
         print(CONFIG_PATH.resolve())
         return 0
@@ -12806,6 +12891,14 @@ def cli_main(argv=None) -> int:
         if args.schedule_once_date is not None:
             updated["schedule_once_date"] = args.schedule_once_date
         try:
+            schedule_engine.update_options(updated, args, it)
+            if it.get("script_type") == "disk_cleanup" and schedule_runtime.signature(it) != schedule_runtime.signature(updated):
+                import disk_automation
+                if not args.reschedule_approved or not it.get("schedule_remote") or not disk_automation.approved(sys.modules[__name__], it):
+                    raise ValueError("Enable API/MCP rescheduling in the local cleanup task first")
+                if any(it.get(k) != updated.get(k) for k in it if not k.startswith("schedule_")):
+                    raise ValueError("Update the approved schedule separately")
+                updated["cleanup_seal"] = disk_automation.seal(sys.modules[__name__], updated)
             if args.success_exit_codes is not None:
                 updated["success_exit_codes"] = parse_codes(args.success_exit_codes)
             if args.on_success is not None:
@@ -12837,6 +12930,7 @@ def cli_main(argv=None) -> int:
         new_item = {"name": name, "path": path, "work_dir": (args.work_dir or "").strip() if args.work_dir is not None else "", "group": (args.group or "").strip() if args.group is not None else "", "script_type": stype, "interpreter": interp, "is_python": stype == "python", "python_exe": interp if stype == "python" else "", "auto_restart": bool(args.auto_restart), "launch_on_app_start": False, "log_output": bool(args.log_output), "schedule_enabled": args.schedule_enabled if args.schedule_enabled is not None else False, "schedule_action": args.schedule_action or "start", "schedule_type": args.schedule_type or "daily", "schedule_time": args.schedule_time or "09:00", "schedule_interval": args.schedule_interval if args.schedule_interval is not None else 5, "schedule_weekday": args.schedule_weekday if args.schedule_weekday is not None else 0, "schedule_day": args.schedule_day if args.schedule_day is not None else 1, "schedule_quarter": "q1", "schedule_month": 1, "schedule_once_date": args.schedule_once_date or "", "depends_on": args.depends_on or "", "delay_after_dep": args.delay_after_dep or 0, "args": args.args or "", "env_vars": (args.env_vars or "") if args.env_vars is not None else ""}
         new_id = next_item_id(items)
         try:
+            schedule_engine.update_options(new_item, args, {})
             new_item.update(success_exit_codes=parse_codes(args.success_exit_codes or "0"), on_success=link_ids(args.on_success), on_failure=link_ids(args.on_failure))
             validate_links(items + [{**new_item, "id": new_id}])
         except ValueError as exc:
@@ -12858,6 +12952,7 @@ def cli_main(argv=None) -> int:
             abs_path = resolve_script_file_path(it)
             pid = run_map.get(os.path.normcase(abs_path))
             out.append({**{key: it[key] for key in FEATURE_FIELDS if key in it}, "id": it["id"], "name": it.get("name", ""), "group": it.get("group", ""), "path": it.get("path", ""), "running": pid is not None, "pid": pid, "script_type": it.get("script_type", "batch"), "schedule_enabled": it.get("schedule_enabled", False), "schedule_action": it.get("schedule_action", "start"), "schedule_type": it.get("schedule_type", "daily"), "schedule_time": it.get("schedule_time", "09:00"), "schedule_interval": it.get("schedule_interval", 5), "schedule_weekday": it.get("schedule_weekday", 0), "schedule_day": it.get("schedule_day", 1), "schedule_once_date": it.get("schedule_once_date", "")})
+            out[-1].update({k:v for k,v in it.items() if k.startswith("schedule_")})
         if args.json:
             print(json.dumps(out, ensure_ascii=False, indent=2))
         else:
