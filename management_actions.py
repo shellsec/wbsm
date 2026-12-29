@@ -258,7 +258,10 @@ class Operations:
             if (not wire.valid_app_args(action, args) or not self.main_widget or self._app_stop.is_set()
                     or self.maintenance() or approvals_required(self.root)):
                 raise PermissionError("Application snapshots unavailable in this session.")
-            if action != wire.APP_LIST:
+            if action == wire.APP_REQUEST:
+                if not app_snapshots.safe_name(args["app"]):
+                    raise PermissionError("Application ineligible for a snapshot request.")
+            elif action != wire.APP_LIST:
                 app_snapshots.authorized(self.policy, args["grant"])
             return
         if action not in self.available():

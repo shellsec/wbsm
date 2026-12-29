@@ -1,18 +1,20 @@
 """Instance-specific management mailbox. No TCP socket and no shell commands."""
 from collections import OrderedDict
-from contextlib import closing
+from contextlib import closing, contextmanager
 import ctypes as c
 from ctypes import wintypes as w
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import sqlite3
 import threading
 import time
 
 import management_client as wire
+import app_approvals
 
 
 def protect(data, *, decrypt=False):
@@ -52,8 +54,25 @@ class Enrollment:
             raise ValueError("Management key belongs to a different WBSM.")
         return settings
 
-    def save(self, policy, *, rotate=False):
-        previous = self.read() if not rotate else None
+    @contextmanager
+    def _writer(self):
+        # Serialise approvals with local edits, also across GUI processes.
+        self.folder.mkdir(parents=True, exist_ok=True)
+        with (self.folder / "access.lock").open("a+b") as guard:
+            if os.name == "nt":
+                import msvcrt
+                guard.seek(0)
+                msvcrt.locking(guard.fileno(), msvcrt.LK_NBLCK, 1)
+            yield
+
+    def save(self, policy, *, rotate=False, expected=...):
+        with self._writer():
+            previous = self.read() if not rotate or expected is not ... else None
+            if expected is not ... and previous != expected:
+                raise ValueError("授权已变化，请重新打开管理窗口。 / Scope changed. Reopen management.")
+            return self._write(policy, None if rotate else previous)
+
+    def _write(self, policy, previous):
         if previous and (previous["account"], previous["sid"]) != (policy["account"], policy["sid"]):
             previous = None
         key = previous["key"] if previous else f"wbsm-m1-{self.instance}-{secrets.token_urlsafe(32)}"
@@ -72,7 +91,8 @@ class Enrollment:
         return settings
 
     def clear(self):
-        self.file.unlink(missing_ok=True)
+        with self._writer():
+            self.file.unlink(missing_ok=True)
 
 
 def error(status, message):
@@ -103,7 +123,7 @@ def _window_peer(pipe):
         return False
 
 
-def _account_peer(pipe, expected_sid):
+def _account_peer(pipe, expected_sid, *, separate_session=False):
     """Read only the Windows identity of the last local pipe writer."""
     if pipe is None:
         return False
@@ -123,22 +143,48 @@ def _account_peer(pipe, expected_sid):
         return False
     try:
         size, buf = w.DWORD(), c.create_string_buffer(512)
-        return bool(pipes.adv.GetTokenInformation(token, 1, buf, len(buf), c.byref(size))
-                    and pipes.sid_text(c.c_void_p.from_buffer(buf).value) == expected_sid)
+        if not (pipes.adv.GetTokenInformation(token, 1, buf, len(buf), c.byref(size))
+                and pipes.sid_text(c.c_void_p.from_buffer(buf).value) == expected_sid):
+            return False
+        if separate_session:
+            # Do not accept a GUI child (task or API worker) as an owner
+            # reviewing an application from an independent login session.
+            local, peer = w.DWORD(), w.DWORD()
+            if (not pipes.kernel.ProcessIdToSessionId(os.getpid(), c.byref(local))
+                    or not pipes.adv.GetTokenInformation(token, 12, c.byref(peer), c.sizeof(peer), c.byref(size))
+                    or peer.value == local.value or not local.value):
+                return False
+        return True
     finally:
         pipes.kernel.CloseHandle(token)
+
+
+_OWNER_RECORD = re.compile(
+    rb"wbsm-owner-(?:(review|deny)-v1:([0-9a-f]{32})|approve-v1:([0-9a-f]{32}):([0-9a-f]{32})|revoke-v1:([0-9a-f]{16}))"
+)
+
+
+def _owner_peer(pipe, delegate_sid):
+    """Only the Windows owner of this GUI can decide. Never the deployment SID."""
+    import cua_session
+    owner = cua_session.identity()[0]
+    if not owner or owner in (delegate_sid, "S-1-5-18", "S-1-5-19", "S-1-5-20"):
+        return False
+    return _account_peer(pipe, owner, separate_session=True)
 
 
 class Service:
     """One short authenticated exchange per connection. Slow work runs separately."""
 
-    def __init__(self, settings, database, operations=None, *, operations_factory=None):
+    def __init__(self, settings, database, operations=None, *, operations_factory=None, save_apps=None):
         self.key = settings["key"]
         self.name = wire.PIPE_PREFIX + wire.key_instance(self.key)
         self.sid = settings["sid"]
         self.db = database
         self.ops = operations
         self._operations_factory = operations_factory
+        self._save_apps = save_apps
+        self._app_requests = app_approvals.Queue()
         self._cleanup_lock = threading.Lock()
         self._operations_closed = False
         self.stopped = threading.Event()
@@ -358,7 +404,7 @@ class Service:
         try:
             self.ops.check_identity()
             if purpose in wire.APP_ACTIONS:
-                self.ops.validate(purpose, {"grant": app} if app else {})
+                self.ops.validate(purpose, wire.app_proof_args(purpose, app))
                 if purpose == wire.APP_CAPTURE and app in self.paused_apps:
                     return b"paused"
             else:
@@ -383,6 +429,19 @@ class Service:
         return key.encode("ascii")
 
     def handle(self, record, *, pipe=None):
+        if record.startswith(b"wbsm-owner-"):
+            match = _OWNER_RECORD.fullmatch(record)
+            if not match or not _owner_peer(pipe, self.sid):
+                return b"denied"
+            with self.lock:
+                result = self._owner_decision(match)
+            return json.dumps(result, ensure_ascii=True, separators=(",", ":")).encode("ascii")
+        if record.startswith(wire.APP_REQUEST_PREFIX):
+            name = record[len(wire.APP_REQUEST_PREFIX):].decode("ascii", errors="replace")
+            if not wire.valid_app_args(wire.APP_REQUEST, {"app": name}):
+                return b"denied"
+            with self.lock:
+                return self._issue_ticket(pipe, purpose=wire.APP_REQUEST, app=name)
         match = wire.APP_PROOF.fullmatch(record)
         if match:
             purpose = "desktop.apps." + match[1].decode("ascii")
@@ -414,7 +473,7 @@ class Service:
                 if self._ticket is not ticket or time.monotonic() >= ticket[1]:
                     raise PermissionError("Expired window ticket.")
                 if (ticket[2] is None and body.get("action") == ticket[3]
-                        and body.get("args") == ({"grant": self._ticket_app} if self._ticket_app else {})
+                        and body.get("args") == wire.app_proof_args(ticket[3], self._ticket_app)
                         and isinstance(body.get("id"), str)
                         and wire.IDENT.fullmatch(body["id"])):
                     if ticket[3] in (wire.WINDOW_CAPTURE, wire.APP_CAPTURE):
@@ -434,7 +493,7 @@ class Service:
                 result = error(403, str(exc))
             except (OSError, sqlite3.Error):
                 result = error(503, "Cannot verify WBSM state or write the audit trail.")
-            if ssh and (body["action"] in (*wire.WINDOW_CONTROLS, wire.APP_LIST, *wire.APP_CONTROLS)
+            if ssh and (body["action"] in (*wire.WINDOW_CONTROLS, wire.APP_LIST, wire.APP_REQUEST, *wire.APP_CONTROLS)
                         or result.get("error") or result.get("last") is True):
                 if self._frame and self._frame[0] == ticket[2]:
                     self._clear_frame()
@@ -443,6 +502,82 @@ class Service:
         if len(reply) > wire.MAX_RESPONSE:
             reply = wire.sign(key, b"response:", dict(error(413, "Use a smaller result page."), nonce=nonce))
         return reply
+
+    def _owner_decision(self, match):
+        """One OS-authenticated owner decision, never available to API or key RPCs."""
+        op, request_id, approve_id, challenge, revoke_id = (
+            item.decode("ascii") if item else None for item in match.groups())
+        op = op or ("revoke" if revoke_id else "approve")
+        target = request_id or approve_id or revoke_id
+        if self.stopped.is_set() or not self._save_apps:
+            return {"error": "owner-unavailable"}
+        if (self.active or self._frame) and op not in ("deny", "revoke"):
+            return {"error": "busy"}
+        action = "desktop.apps." + op
+        audit_id = secrets.token_hex(16)
+        stamp = int(time.time())
+        try:
+            self.ops.check_identity()
+            with closing(sqlite3.connect(self.db, timeout=.5)) as db, db:
+                if request_id or approve_id:
+                    prior = self._find(db, target)
+                    if not prior or prior[1:3] != (wire.APP_REQUEST, "succeeded"):
+                        return {"error": "request-unavailable"}
+                # Reserve the audit record before any durable mutation. Never put
+                # a title, path, challenge, screenshot or credential in history.
+                db.execute("INSERT INTO receipts VALUES(?,?,?,?,?,NULL)",
+                           (audit_id, action, _digest(action, {"id": target}), "running", stamp))
+                db.commit()
+                try:
+                    result = self._apply_owner_decision(op, target, challenge)
+                except (OSError, ValueError, RuntimeError, KeyError, TypeError) as exc:
+                    code = str(exc)
+                    if code in {"unknown-request", "request-replayed", "review-required", "request-expired",
+                                "request-unavailable", "request-not-found"}:
+                        reason = "request-unavailable"
+                    elif code in {"enrollment-changed", "already-granted", "grant-limit", "invalid-grant"}:
+                        reason = "authorization-changed"
+                    elif code in {"app-unavailable", "window-unavailable", "window-changed",
+                                  "ambiguous-or-restricted", "inventory-unavailable", "unsafe-title"}:
+                        reason = "window-unavailable"
+                    else:
+                        reason = "grant-unavailable" if op == "revoke" else "approval-failed"
+                    result = {"error": reason}
+                db.execute("UPDATE receipts SET state=?,finished=? WHERE id=?",
+                           ("failed" if "error" in result else "succeeded", int(time.time()), audit_id))
+                return result
+        except (sqlite3.Error, ValueError, RuntimeError, OSError):
+            return {"error": "owner-unavailable"}
+
+    def _apply_owner_decision(self, op, target, challenge):
+        policy = self.ops.policy
+
+        def save(rows):
+            self.ops.check_identity()
+            if self.stopped.is_set():
+                raise PermissionError("enrollment-changed")
+            if op != "revoke":
+                self.ops.validate(wire.APP_LIST, {})
+                if rows[-1]["id"] in self.paused_apps:
+                    raise PermissionError("invalid-grant")
+                rows[-1]["viaController"] = True
+            self._save_apps(self, policy, rows)
+
+        if op == "revoke":
+            current = policy.get("appSnapshots", [])
+            keep = [r for r in current if r["id"] != target or r.get("viaController") is not True]
+            if len(keep) + 1 != len(current):
+                raise ValueError("grant-unavailable")
+            save(keep)
+            if self._ticket_app == target:
+                self._ticket = None
+                self._clear_frame()
+            return {"grant": target, "state": "revoked"}
+        if op != "deny":
+            self.ops.validate(wire.APP_LIST, {})
+        if op == "review":
+            return self._app_requests.review(policy, target)
+        return self._app_requests.decide(policy, target, op, challenge, save)
 
     def _dispatch(self, body, pipe, *, ssh=False):
         now = int(time.time())
@@ -510,6 +645,16 @@ class Service:
             db.execute("DELETE FROM receipts WHERE finished<?", (now - 90 * 86400,))
             if action == wire.APP_LIST:
                 return {"applications": self.ops.app_summary(self.paused_apps)}
+            if action == wire.APP_REQUEST:
+                if not self._save_apps:
+                    return error(403, "Controller approval is unavailable.")
+                try:
+                    result = self._app_requests.request(self.ops.policy, args["app"], ident)
+                except RuntimeError:
+                    return error(409, "A request or grant already exists or the queue is full.")
+                db.execute("INSERT INTO receipts VALUES(?,?,?,?,?,?)",
+                           (ident, action, digest, "succeeded", now, now))
+                return result
             if switch or action in wire.APP_CONTROLS:
                 paused = action.endswith(".pause")
                 if switch:

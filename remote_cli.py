@@ -364,25 +364,23 @@ def _cua_status(args, profile):
                 apiVerified=False)
 
 
-_WINDOW_REQUEST = r"""
+_WINDOW_TEMPLATE = r"""
 $inputInfo = [Console]::ReadLine() | ConvertFrom-Json
 if ($env:COMPUTERNAME -ne $inputInfo.machine) { exit 44 }
 $req = [Net.HttpWebRequest]::Create('http://127.0.0.1:'+[int]$inputInfo.port+'/remote-access/desktop/wbsm/@operation@')
 $req.Method='POST'
-$req.ContentLength=0
+@body@
 $req.AllowAutoRedirect=$false
 $req.Proxy=$null
 $req.Timeout=120000
 $req.Headers['X-API-Key']=$inputInfo.primary
-if ($inputInfo.management) {
-    $req.Headers['X-WBSM-Management-Key']=$inputInfo.management
-} else {
+@authorization@
     $id=$inputInfo.instance
     if ($id -cnotmatch '^[0-9a-f]{20}$') { exit 47 }
     $p=[IO.Pipes.NamedPipeClientStream]::new('.',('wbsm-maintenance-'+$id),3,0,[Security.Principal.TokenImpersonationLevel]::Identification)
     try {
         $p.Connect(4000)
-        $msg=[Text.Encoding]::ASCII.GetBytes('@proof@'+[char]10)
+        $msg=[Text.Encoding]::ASCII.GetBytes(@proofExpression@+[char]10)
         $p.Write($msg,0,$msg.Length)
         $proof=([IO.StreamReader]::new($p)).ReadLine()
     } catch [TimeoutException] { exit 47 }
@@ -394,7 +392,10 @@ if ($inputInfo.management) {
     if ($proof -cnotmatch ('^wbsm-w1-'+$id+'-[A-Za-z0-9_-]{43}$')) {exit 50}
     $req.Headers['X-WBSM-SSH-Window']=$proof
 }
-try { $res=$req.GetResponse() }
+try {
+    @writeBody@
+    $res=$req.GetResponse()
+}
 catch [Net.WebException] {
     if ($_.Exception.Response) {
         $errRes=$_.Exception.Response
@@ -410,6 +411,30 @@ catch [Net.WebException] {
     exit 45
 }
 """
+_WINDOW_REQUEST = (_WINDOW_TEMPLATE.replace("@authorization@", """if ($inputInfo.management) {
+    $req.Headers['X-WBSM-Management-Key']=$inputInfo.management
+} else {""").replace("@body@", "$req.ContentLength=0")
+                   .replace("@proofExpression@", "'@proof@'").replace("@writeBody@", ""))
+_WINDOW_JSON = r"""
+try {
+    if ([int]$res.StatusCode -ne @status@ -or $res.ContentType -notlike 'application/json*' -or
+        $res.ContentLength -lt 1 -or $res.ContentLength -gt @limit@) { exit 46 }
+    [Console]::WriteLine(([IO.StreamReader]::new($res.GetResponseStream())).ReadToEnd())
+} finally { $res.Close() }
+"""
+# The filename is data on stdin, never part of the script or a URI.
+_APP_REQUEST_HTTP = (_WINDOW_TEMPLATE.replace("/wbsm/@operation@", "/apps/requests")
+                     .replace("@authorization@", "if ($inputInfo.management) {exit 46} else {")
+                     .replace("@proofExpression@", "'" + management.APP_REQUEST_PREFIX.decode("ascii") + "'+$app")
+                     .replace("@body@", r"""
+$app=$inputInfo.app
+if ($app -cnotmatch '\A[a-z0-9][a-z0-9_.+-]{0,63}\.exe\z' -or $app.Contains('..')) {exit 46}
+$body=[Text.Encoding]::ASCII.GetBytes('{"app":"'+$app+'"}')
+$req.ContentType='application/json'
+$req.ContentLength=$body.Length""")
+                     .replace("@writeBody@", """$s=$req.GetRequestStream()
+    try { $s.Write($body,0,$body.Length) } finally { $s.Close() }""")
+                     + _WINDOW_JSON.replace("@status@", "202").replace("@limit@", "512"))
 _WINDOW_HTTP = _WINDOW_REQUEST.replace("@operation@", "screenshot").replace(
     "@proof@", management.WINDOW_ISSUE.decode("ascii")) + r"""
 try {
@@ -459,7 +484,10 @@ def _window_api(args, profile, switch=None, app=None):
     # Use the account proof by default. Never retry with a more privileged
     # credential after denial. Retain the management-key route for older grants.
     owner = None
-    if app is not None and not (app == "-" if switch == "list" else management.APP_ID.fullmatch(app)):
+    if switch == "request":
+        if not management.valid_app_args(management.APP_REQUEST, {"app": app}):
+            raise ValueError("Use a lowercase application filename only, e.g. sublime_text.exe.")
+    elif app is not None and not (app == "-" if switch == "list" else management.APP_ID.fullmatch(app)):
         raise ValueError("Use a saved application grant ID from --app-snapshots.")
     if not app and not switch and not profile.get("sshWindowGranted") and (os.environ.get("WBSM_MANAGEMENT_KEY_"+suffix)
                                                 or os.environ.get("WBSM_MANAGEMENT_KEY")):
@@ -474,21 +502,18 @@ def _window_api(args, profile, switch=None, app=None):
         if out.suffix.casefold() != ".png" or out.exists() or not out.parent.is_dir():
             raise ValueError("Choose a new local .png file in an existing folder.")
         script = _WINDOW_HTTP
+    elif switch == "request":
+        script = _APP_REQUEST_HTTP
     else:
         if switch not in ("pause", "resume") and not (app and switch == "list"):
             raise ValueError("Unsupported window operation.")
         proof = ("wbsm-app-v1:" + switch + ":" + app if app else
                  next(k.decode("ascii") for k,v in management.WINDOW_SWITCHES.items() if v == "desktop.wbsm." + switch))
-        script = _WINDOW_REQUEST.replace("@operation@", switch).replace("@proof@", proof) + r"""
-try {
-    if ([int]$res.StatusCode -ne 200 -or $res.ContentType -notlike 'application/json*' -or
-        $res.ContentLength -lt 1 -or $res.ContentLength -gt 512) { exit 46 }
-    [Console]::WriteLine(([IO.StreamReader]::new($res.GetResponseStream())).ReadToEnd())
-} finally { $res.Close() }
-"""
-    if app:
+        script = (_WINDOW_REQUEST.replace("@operation@", switch).replace("@proof@", proof)
+                  + _WINDOW_JSON.replace("@status@", "200").replace("@limit@", "16384" if switch == "list" else "512"))
+    if app and switch != "request":
         if switch == "list":
-            script = script.replace("/wbsm/list", "/apps").replace("-gt 512", "-gt 16384")
+            script = script.replace("/wbsm/list", "/apps")
         else:
             script = script.replace("/wbsm/", "/apps/" + app + "/")
             if not switch:
@@ -498,6 +523,8 @@ try {
                             connect_timeout=management.DESKTOP_SSH_TIMEOUT)
     cmd[2:2] = ["-o","ClearAllForwardings=yes","-o","ForwardAgent=no","-o","ForwardX11=no"]
     request = dict(primary=primary, machine=profile["machine"], instance=profile["instance"], port=args.api_port or 8765)
+    if switch == "request":
+        request["app"] = app
     if owner:
         request["management"] = owner
     payload = json.dumps(request, ensure_ascii=True).encode("ascii")
@@ -506,6 +533,15 @@ try {
                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     raw = proc.stdout.strip()
     if proc.returncode:
+        if switch == "request":
+            if proc.returncode == 48 or raw == b"http 403":
+                raise ConnectionError("Snapshot request denied. Check approval policy, SSH enrollment and API authentication.")
+            if raw == b"http 400":
+                raise ConnectionError("This application filename is not eligible for snapshot requests.")
+            if raw == b"http 409":
+                raise ConnectionError("Check existing grants or pending requests. The request queue may be busy.")
+            if raw == b"http 503":
+                raise ConnectionError("Snapshot request unavailable. Check --desktop-health and pending requests.")
         if proc.returncode == 45:
             # Never print server-supplied details, paths, titles or driver output.
             match = re.fullmatch(rb"(http (?:403|409|503)) ([a-z-]{2,40})", raw)
@@ -530,6 +566,13 @@ try {
         }.get(raw, "WBSM window request failed. Check --desktop-health before retrying."))
     if switch:
         reply = json.loads(raw)
+        if switch == "request":
+            if (not isinstance(reply, dict) or set(reply) != {"requestId", "app", "state", "expiresAt"}
+                    or not isinstance(reply["requestId"], str) or not management.IDENT.fullmatch(reply["requestId"])
+                    or reply["app"] != app or reply["state"] != "pending"
+                    or type(reply["expiresAt"]) is not int or reply["expiresAt"] <= 0):
+                raise ValueError("Invalid application snapshot request receipt.")
+            return reply
         if switch == "list":
             rows = reply.get("applications") if isinstance(reply,dict) and set(reply)=={"applications"} else None
             if (not isinstance(rows,list) or len(rows)>32 or any(
@@ -659,6 +702,7 @@ def main():
     parser.add_argument("--directory", help="Absolute Windows working directory")
     parser.add_argument("--timeout", type=int, help="Stop waiting after this many seconds")
     parser.add_argument("--api-port", type=int, help="Local API port for desktop health or WBSM snapshot operations (default 8765)")
+    parser.add_argument("--instance", help="Trusted WBSM instance ID for a snapshot request only. Does not modify the alias.")
     parser.add_argument("--password-prompt", action="store_true", help="Allow OpenSSH to ask for a password in the local terminal")
     parser.add_argument("--endpoint", help="Verified IPv4:port for enrollment. Never guesses a public address.")
     parser.add_argument("--identity", type=Path, help="Existing private key path on the controller for this alias")
@@ -676,6 +720,8 @@ def main():
     mode.add_argument("--resume-wbsm-screenshot", dest="window_switch", action="store_const", const="resume",
                       help="Resume a paused SSH main-window grant without granting new access")
     mode.add_argument("--app-snapshots", action="store_true", help="Check locally approved applications only")
+    mode.add_argument("--request-app-snapshot", metavar="EXE",
+                      help="Request read-only app snapshots by lowercase filename. Requires separate owner approval.")
     mode.add_argument("--app-screenshot", nargs=2, metavar=("GRANT", "FILE.png"), help="Request one visible read-only application snapshot")
     mode.add_argument("--pause-app-screenshot", metavar="GRANT", help="Pause an existing application grant")
     mode.add_argument("--resume-app-screenshot", metavar="GRANT", help="Undo an API pause; cannot override a local pause")
@@ -690,7 +736,10 @@ def main():
         parser.error("target must be an OpenSSH host alias")
     if args.timeout is not None and args.timeout < 1:
         parser.error("timeout must be a positive number of seconds")
-    app_mode = args.app_snapshots or args.app_screenshot or args.pause_app_screenshot or args.resume_app_screenshot
+    if args.instance is not None and (args.request_app_snapshot is None or not re.fullmatch("[a-f0-9]{20}", args.instance)):
+        parser.error("--instance requires --request-app-snapshot and 20 lowercase hexadecimal characters.")
+    app_mode = (args.request_app_snapshot is not None or args.app_snapshots or args.app_screenshot
+                or args.pause_app_screenshot is not None or args.resume_app_screenshot is not None)
     if args.api_port is not None and (not (app_mode or args.wbsm_screenshot or args.desktop_health or args.window_switch) or not 1 <= args.api_port <= 65535):
         parser.error("--api-port requires a WBSM snapshot or GUI health operation and a valid port")
     if ((app_mode or args.cua_status or args.desktop_health or args.window_switch or args.wbsm_screenshot)
@@ -718,6 +767,18 @@ def main():
             result = _desktop_health(args, profile)
         elif args.app_snapshots:
             result = _window_api(args,profile,"list","-")
+        elif args.request_app_snapshot is not None:
+            if args.instance is not None:
+                if not profile or (profile.get("instance") is not None and profile["instance"] != args.instance):
+                    raise PermissionError("The supplied instance must match the enrolled SSH alias.")
+                profile = dict(profile, instance=args.instance)
+            # A diagnostic-only alias cannot silently supply a management instance.
+            if profile and profile.get("instance"):
+                _health_instance(profile)
+            result = _window_api(args, profile, "request", args.request_app_snapshot)
+            result["instance"] = profile["instance"]
+            result["next"] = ("Pending independent owner approval. On the owner's controller, run "
+                              f"python approve_app.py OWNER_ALIAS {result['requestId']} --instance {profile['instance']}")
         elif args.app_screenshot:
             grant, output = args.app_screenshot
             args.wbsm_screenshot = Path(output)

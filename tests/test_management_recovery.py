@@ -91,6 +91,94 @@ class ListenerRecoveryTests(unittest.TestCase):
         self.assertEqual("当前已暂停" in info["aiInstructions"], state == "paused")
         self.assertEqual("公钥已变更" in info["aiInstructions"], state == "keys-changed")
 
+    def test_owner_peer_needs_the_owner_sid_and_a_separate_session(self):
+        adv, kernel = Mock(), Mock()
+        session = 2
+
+        def token_info(_, kind, value, length, returned):
+            if kind == 12:
+                value._obj.value = session
+            return True
+
+        def session_id(_, result):
+            result._obj.value = 2
+            return True
+
+        adv.GetTokenInformation.side_effect = token_info
+        kernel.ProcessIdToSessionId.side_effect = session_id
+        with patch.object(cua_session, "adv", adv), patch.object(cua_session, "kernel", kernel), \
+                patch.object(cua_session, "sid_text", return_value="S-1-5-43") as read:
+            self.assertFalse(service._owner_peer(20, self.policy["sid"]))
+            session = 0
+            self.assertTrue(service._owner_peer(20, self.policy["sid"]))
+            self.assertFalse(service._owner_peer(20, "S-1-5-43"))
+            read.return_value = self.policy["sid"]
+            self.assertFalse(service._owner_peer(20, self.policy["sid"]))
+            self.assertEqual(adv.RevertToSelf.call_count, 3)
+            self.assertEqual(kernel.CloseHandle.call_count, 3)
+
+    def test_controller_approval_separates_owner_and_ssh_and_preserves_scope(self):
+        import management_client as wire
+        import app_approvals
+        manager = self.start()
+        server = manager.service
+        self.assertTrue(server.ready.wait(3))
+        server.ops.main_widget = 1
+        ident = "a"*32
+        proof = wire.APP_REQUEST_PREFIX + b"sample.exe"
+        review = b"wbsm-owner-review-v1:" + ident.encode()
+        def peer(pipe, expected, *, separate_session=False):
+            return ((pipe == 10 and not separate_session and expected == "S-1-5-42")
+                    or (pipe == 20 and separate_session and expected == "S-1-5-43"))
+        row = dict(id="b"*16, name="sample.exe", sha256="c"*64, revision="revision-a",
+                   path=r"C:\fixture\sample.exe", paused=False)
+        args = dict(app="sample.exe")
+        with patch.object(service, "_account_peer", side_effect=peer), \
+                patch.object(service, "_window_peer", side_effect=lambda pipe: pipe == 30), \
+                patch.object(wire, "_window_exchange", side_effect=lambda _, data, t: server.handle(data, pipe=30)), \
+                patch.object(app_approvals, "_target", return_value=(row, "Fixture title", b"binding")) as target:
+            self.assertEqual(server.handle(proof, pipe=20), b"denied")
+            ticket = server.handle(proof, pipe=10).decode()
+            with self.assertRaises(PermissionError):
+                wire.call(ticket, wire.APP_REQUEST, {"app":"other.exe"}, operation_id=ident)
+            response = wire.call(ticket, wire.APP_REQUEST, args, operation_id=ident)
+            self.assertEqual(response["state"], "pending")
+            self.assertNotIn("appSnapshots", self.store.read())
+            self.assertEqual(server.handle(review, pipe=10), b"denied")
+            self.assertEqual(server.handle(review, pipe=30), b"denied")
+            target.assert_not_called()
+            with self.assertRaises(PermissionError):
+                wire.call(ticket, wire.APP_REQUEST, args)
+            with self.assertRaises(PermissionError):
+                wire.call(server.key, wire.APP_REQUEST, args)
+            challenge = json.loads(server.handle(review, pipe=20))["challenge"]
+            approve = f"wbsm-owner-approve-v1:{ident}:{challenge}".encode()
+            self.assertEqual(server.handle(approve, pipe=10), b"denied")
+            self.assertNotIn("appSnapshots", self.store.read())
+            reply = json.loads(server.handle(approve, pipe=20))
+            self.assertEqual(reply, dict(state="approved", requestId=ident, grant=row["id"]))
+            self.assertIn("error", json.loads(server.handle(approve, pipe=20)))
+            self.assertEqual(manager.settings, self.store.read())
+            self.assertEqual(manager.settings["key"], self.saved["key"])
+            self.assertEqual(manager.settings["sshWindowRevision"], self.saved["sshWindowRevision"])
+            self.assertTrue(manager.settings["appSnapshots"][0]["viaController"])
+            server.ops.check_identity()
+            with self.assertRaises(ValueError):
+                manager.configure(self.policy, expected_apps=[])
+            self.assertEqual(manager.settings, self.store.read())
+            manager.close()
+            manager = self.start()
+            server = manager.service
+            self.assertTrue(server.ready.wait(3))
+            self.assertEqual(manager.settings["appSnapshots"][0]["id"], row["id"])
+            revoke = b"wbsm-owner-revoke-v1:" + row["id"].encode()
+            self.assertEqual(server.handle(revoke, pipe=10), b"denied")
+            self.assertEqual(json.loads(server.handle(revoke, pipe=20))["state"], "revoked")
+            self.assertFalse(self.store.read()["appSnapshots"])
+            self.assertIn("error", json.loads(server.handle(revoke, pipe=20)))
+            self.assertNotIn(b"Fixture title",self.store.database.read_bytes())
+            self.assertNotIn(challenge.encode(),self.store.database.read_bytes())
+
     def test_pausing_preserves_the_saved_grant_for_the_enrolled_account_only(self):
         manager = self.start()
         self.assertTrue(manager.service.ready.wait(3))

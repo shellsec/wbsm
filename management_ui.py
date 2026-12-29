@@ -5,6 +5,7 @@ import os
 import json
 import secrets
 import sqlite3
+import threading
 import time
 import tkinter as tk
 from tkinter import messagebox, ttk
@@ -30,6 +31,7 @@ class Management:
         self.maintenance = maintenance
         self.api_settings = api_settings
         self.store = Enrollment(core.CONFIG_PATH.parent, data)
+        self._policy_lock = threading.RLock()
         self.share = lambda: None
         self.notices = Notices()
         self.settings = None
@@ -54,8 +56,23 @@ class Management:
                               main_widget=self.main_widget)
             ops.app_notice = lambda name: self.notices.request(name, settings["account"])
             return ops
-        self.service = Service(settings, self.store.database, operations_factory=operations)
+        self.service = Service(settings, self.store.database, operations_factory=operations,
+                               save_apps=self._replace_apps)
         self.service.start()
+
+    def _replace_apps(self, service, policy, rows):
+        # The listener holds its operation lock. Do not call Tk or restart the
+        # listener here. Refuse a racing GUI save instead of waiting on it.
+        if not self._policy_lock.acquire(blocking=False):
+            raise RuntimeError("Scope change in progress.")
+        try:
+            if (self._closed or service is not self.service or service.stopped.is_set()
+                    or self.settings is not policy):
+                raise PermissionError("Management enrollment changed.")
+            saved = self.store.save(dict(policy, appSnapshots=rows), expected=policy)
+            policy["appSnapshots"] = saved["appSnapshots"]
+        finally:
+            self._policy_lock.release()
 
     def listener_health(self):
         """Safe for diagnostics. No DPAPI, file or pipe access and no raw errors."""
@@ -104,11 +121,17 @@ class Management:
             self._retries += 1
             self._start()
 
-    def configure(self, settings, *, rotate=False):
+    def configure(self, settings, *, rotate=False, expected_apps=None):
+        with self._policy_lock:
+            if expected_apps is not None and (self.settings or {}).get("appSnapshots", []) != expected_apps:
+                raise ValueError("应用授权已变化，请重新打开远程管理。 / App grants changed. Reopen management.")
+            self._configure(settings, rotate)
+
+    def _configure(self, settings, rotate):
         if (self.service and self.service.active and
                 self.service.last_event not in (*WINDOW_ACTIONS, APP_CAPTURE)):
             raise RuntimeError("请等待当前操作完成。 / Wait for the active operation.")
-        saved = self.store.save(settings, rotate=rotate)
+        saved = self.store.save(settings, rotate=rotate, expected=... if self.fault else self.settings)
         self.close()
         self.settings, self.fault = saved, ""
         self._closed = False
@@ -127,10 +150,11 @@ class Management:
             self.service = None
 
     def disable(self):
-        self.close()
-        self.store.clear()
-        self.settings, self.fault = None, ""
-        self._closed = False
+        with self._policy_lock:
+            self.close()
+            self.store.clear()
+            self.settings, self.fault = None, ""
+            self._closed = False
 
     def active(self):
         return bool(self.service and self.service.ready.is_set() and not self.service.stopped.is_set())
@@ -454,7 +478,8 @@ def show(manager, parent, account, tr, changed):
             manager.configure(dict(account=account, sid=sid, keys=keys.get(), appSnapshots=app_tab.policy(sid),
                                    updates=updates.get(), forwarding=values, ports=sorted(set(map(int, ports_text))),
                                    directories=grants, wbsmWindow=main_view.get(),
-                                   sshWindowRevision=revision if ssh_view.get() else None), rotate=renew or bool(manager.fault))
+                                   sshWindowRevision=revision if ssh_view.get() else None),
+                              rotate=renew or bool(manager.fault), expected_apps=app_tab.original)
             app_tab.committed()
             note.set(tr("正在检查管理通道…", "Checking management channel…"))
             finish()

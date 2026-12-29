@@ -253,6 +253,19 @@ def check(ssh, archive=None, native=False, no_listener=False, apps=False, paint=
             assert outcome["lastCapture"] == ("self-render" if paint else "native" if native else "cua"), outcome
             print("Live GUI heartbeat confirmed backend:", outcome["lastCapture"])
             if apps:
+                # The temporary SSH server and GUI deliberately run as the
+                # same Windows user here. Even the desktop owner cannot approve
+                # their own deployment account in this arrangement.
+                import approve_app
+                pending = remote_cli._window_api(args, profile, "request", "sample.exe")
+                assert pending["state"] == "pending", pending
+                try:
+                    approve_app._exchange("qa", profile, "wbsm-owner-review-v1:" + pending["requestId"])
+                except approve_app.ApprovalError as exc:
+                    assert str(exc) == approve_app._ERRORS["denied"], exc
+                else:
+                    raise AssertionError("Deployment login could review its own application request")
+                print("HTTP request queued via SSH, same-SID self-approval denied.")
                 def status():
                     reply = remote_cli._window_api(args,profile,"list","-")
                     assert len(reply["applications"]) == 1,reply

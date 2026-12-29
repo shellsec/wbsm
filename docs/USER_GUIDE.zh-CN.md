@@ -478,7 +478,18 @@ python .\remote_cli.py office --manage history
 
 每个实例最多保存 32 个应用。全选不包含未来新打开的其他程序。该 SSH 账号下的已授权公钥共享权限。即使标题不变，窗口内容也可能变化，请仅选择不含敏感信息的固定窗口。浏览器、终端、登录和提权窗口等不适用。此功能只读，与 WBSM 主窗口及临时控制授权独立。
 
-控制端通过 SSH 取得绑定操作和授权编号的一次性凭证，调用目标机回环 API 的 `POST /remote-access/desktop/apps` 和 `POST /remote-access/desktop/apps/{grant}/{screenshot|pause|resume}`。接口只返回已授权条目，不能添加应用、指定进程或切换到全屏。
+控制端通过 SSH 取得绑定操作和授权编号的一次性凭证，调用目标机回环 API 的 `POST /remote-access/desktop/apps` 和 `POST /remote-access/desktop/apps/{grant}/{screenshot|pause|resume}`。列表只返回已授权条目。申请接口不会直接授权，截图不能指定进程或切换到全屏。
+
+**在控制端申请和审批（v1.3.104）**
+
+以 Sublime Text 为例。目标机先启用远程管理、SSH 和已鉴权的本机 API。两端均使用本版 `wbsm-operations` 包。申请人使用已登记的运维账号别名 `office`，审批人使用运行 WBSM 的 Windows 桌面所有者的独立 SSH 别名 `owner`。两者须指向同一台已核验的主机和实例。审批人的 Windows 账号必须已有独立的 SSH 登录权限，不能和运维账号共用 Windows 身份。没有该登录时只能使用原有本机授权。升级不创建账号、不导入公钥、不放宽 SSH 访问策略。
+
+1. 申请人在控制端运行 `python remote_cli.py office --request-app-snapshot sublime_text.exe`。客户端对本机回环接口 `POST /remote-access/desktop/apps/requests` 提交程序文件名和一次性 SSH 凭证。`202 pending` 表示已受理，尚无截图权限。申请不返回窗口标题或画面，10 分钟后或管理通道重启时过期。
+2. 桌面所有者在自己的控制端终端运行 `python approve_app.py owner <申请编号> --instance <已核验的实例号>`，核对主机、运维账号、唯一可见窗口的标题和程序 SHA-256，按提示确认。拒绝时加 `--deny`。窗口变化、同名窗口不唯一、应用受限或已有授权时不会新增权限。审批不使用 API 密钥或管理密钥，运维账号不能自行批准。
+3. 批准后运行 `python remote_cli.py office --app-snapshots`，确认授权编号及状态为 `ready`，再执行 `python remote_cli.py office --app-screenshot <授权编号> sublime.png`。授权保留到重启后，无需逐次审批。每次取图仍有本机取消提示。
+4. 所有者可用 `python approve_app.py owner --revoke <授权编号> --instance <已核验的实例号>` 撤销控制端批准的授权。本机授权仍在原界面管理。操作记录不保存窗口标题、审批挑战值或图片。
+
+仅使用可信来源核对实例号。若旧别名未登记实例，申请时可显式传入 `--instance`，不会改写别名。日常截图请使用包含实例号的最新接入信息登记别名。
 
 **没有可选应用时**，看「状态 / 处理建议」。最小化的普通窗口可以先添加，还原后再截图。批量添加会跳过灰色项，某个窗口临时关闭不影响其余有效项。iOA 等安全客户端和登录窗口不支持远程截图，提升 WBSM 权限也无法添加。灰色项只在本机显示。WBSM 主窗口在「管理范围」中授权。
 
@@ -519,7 +530,7 @@ python .\remote_cli.py office --manage history
 | `windowGrant: saved` | 已保存授权，继续检查窗口状态。 |
 | `applicationShare: off` | 临时共享已关闭。主窗口授权和已保存的应用授权仍独立有效。 |
 
-控制端通过 SSH 获取一次性凭证，调用 `POST /remote-access/desktop/wbsm/screenshot`。优先使用 Cua，仅在驱动通信故障时，64 位 Windows 10 Build 18362 及以上的兼容环境可尝试原生 Windows Graphics Capture。两种方式都不会绕过锁屏、弹窗或授权拒绝。目标机不保存图片。PNG 可能包含任务、地址和日志。原有管理密钥授权仍可单独使用。
+控制端通过 SSH 获取一次性凭证，调用 `POST /remote-access/desktop/wbsm/screenshot`。64 位 Windows Build 18362–19040 使用主窗口自身绘制，较新系统优先使用 Cua，仅在驱动通信故障时尝试 Windows Graphics Capture。锁屏、弹窗或拒绝授权时停止。目标机不保存图片。PNG 可能包含任务、地址和日志。原有管理密钥授权仍可单独使用。
 
 **截图接口与排障**。SSH 方式的三项操作均由控制端自动提交 `X-API-Key` 和一次性 `X-WBSM-SSH-Window`，凭证须在 30 秒内提交。只有截图接口另支持已授权的管理密钥方式，使用 `X-API-Key` 和 `X-WBSM-Management-Key`。两种方式分别对应 `desktop.sshWindowGranted` 和 `desktop.wbsmWindowGranted`。成功响应包含 `X-WBSM-Capture-Target: wbsm-main-window` 和 `X-WBSM-Operation-Id`。接口不接受 PID、应用名或窗口编号。403 时核对账号、授权、审批策略和实例。409 时检查桌面、最小化状态、其他对话框及 Cua 是否可用。管理历史只记操作元数据。调用 `desktop.info` 可了解 `eligible`、`minimized`、`untitled`、`hidden`、`excluded`、`restricted` 和当前会话的 `availableInGrant`。各字段可能分别按窗口或进程统计，不宜相加。自检请单独使用 `POST /remote-access/desktop/test`，测试窗口取图后自动关闭。
 

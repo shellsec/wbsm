@@ -509,6 +509,10 @@ def _connection_handoff(connection, detected_public_ip=None, *, tailscale=None, 
             "只返回本实例主窗口，不能改截其他应用或用测试图替代。")
     elif management and management.get("sshWindowState") == "keys-changed":
         access_help += "SSH 公钥已变更或无法核实。需要在本机重新确认主窗口截图授权。"
+    if management and management.get("instance"):
+        access_help += (
+            "未授权的普通应用，仅在用户明确要求时才用 python remote_cli.py <alias> --request-app-snapshot <app.exe> 提交只读截图申请。"
+            "pending 只表示待审批。把申请编号交给独立的 Windows 桌面所有者在控制端核对，不代批、不索取凭据。审批后用 --app-snapshots 核对状态。")
     if management and management.get("appSnapshots"):
         access_help += (
             "普通应用截图请用已登记的 SSH 别名和本机 API 主密钥 WBSM_API_KEY，运行 python remote_cli.py <alias> --app-snapshots。"

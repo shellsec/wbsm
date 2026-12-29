@@ -105,7 +105,7 @@ from pathlib import Path
 try:
     from version import __version__
 except ImportError:
-    __version__ = "1.3.103"
+    __version__ = "1.3.104"
 
 ROOT = Path(__file__).resolve().parent
 # 主程序：有 main.py 时用当前 Python 跑 CLI，避免拉起需 UAC 的 GUI exe（WinError 740）
@@ -817,6 +817,7 @@ _management_slots = threading.BoundedSemaphore(2)
 _capture_slot = threading.BoundedSemaphore(1)
 _window_slot = threading.BoundedSemaphore(1)
 _APP_LIST = "desktop.apps.list"
+_APP_REQUEST = "desktop.apps.request"
 _APP_CAPTURE = "desktop.apps.screenshot"
 _APP_CONTROLS = ("desktop.apps.pause", "desktop.apps.resume")
 _WINDOW_ACTION = "desktop.wbsm.screenshot"
@@ -931,6 +932,12 @@ def management_available():
             and not hmac.compare_digest(API_KEY.encode(), _management_key.get().encode()))
 
 
+def _valid_snapshot_request(args):
+    # The standalone API script cannot import the packaged management client.
+    return (isinstance(args, dict) and set(args) == {"app"} and isinstance(args["app"], str)
+            and ".." not in args["app"] and bool(re.fullmatch(r"[a-z0-9][a-z0-9_.+-]{0,63}\.exe", args["app"])))
+
+
 def management_request(body, *, window=False, window_ticket=None):
     """The SSH proof is for one dedicated window endpoint and one target."""
     if window_ticket is not None:
@@ -949,7 +956,10 @@ def management_request(body, *, window=False, window_ticket=None):
         if not window or not window_ticket:
             raise HTTPException(status_code=403, detail="Use a dedicated application endpoint and SSH proof.")
         args = body.get("args", {})
-        if action == _APP_LIST and args == {}:
+        if action == _APP_REQUEST:
+            if not _valid_snapshot_request(args) or "id" not in body:
+                raise HTTPException(status_code=400, detail="Use a lowercase application filename ending in .exe.")
+        elif action == _APP_LIST and args == {}:
             pass
         elif (action not in (_APP_CAPTURE, *_APP_CONTROLS) or not isinstance(args,dict)
               or set(args) != {"grant"} or not isinstance(args["grant"],str)
@@ -1727,6 +1737,7 @@ DOCS_HTML = r"""<!DOCTYPE html>
   <tr><td>GET</td><td><code>/remote-access/status</code></td><td>可用操作和地址 · primary X-API-Key + X-WBSM-Management-Key via loopback or HTTPS. Confirmed default requires loopback.</td></tr>
   <tr><td>GET</td><td><code>/remote-access/desktop/readiness</code></td><td>本机鉴权查询桌面管理通道，不截图 · Local desktop diagnostics without capture</td></tr>
   <tr><td>POST</td><td><code>/remote-access/desktop/apps</code></td><td>已授权应用状态 · Approved applications only (SSH + local API)</td></tr>
+  <tr><td>POST</td><td><code>/remote-access/desktop/apps/requests</code></td><td>提交只读截图申请 <code>{"app":"sublime_text.exe"}</code>，需 SSH 一次性凭证与本机 API 鉴权。202 表示等待独立审批 · Submit only. No approval or image in the response.</td></tr>
   <tr><td>POST</td><td><code>/remote-access/desktop/apps/&lt;grant&gt;/screenshot | pause | resume</code></td><td>按本机授权编号截图、暂停或恢复 · Scoped SSH proof required</td></tr>
   <tr><td>POST</td><td><code>/remote-access/desktop/wbsm/screenshot</code></td><td>本实例主窗口 PNG，授权 SSH 账号 + API 主密钥，兼容原双密钥方式 · Main window only, approved SSH account and local API, no parameters</td></tr>
   <tr><td>POST</td><td><code>/remote-access/desktop/{install,verify,start,info,stop}</code></td><td>Cua 安装、验收、按本次授权启用、查询、停止</td></tr>
@@ -2225,6 +2236,28 @@ def create_app(*, allow_default_key=False):
                 or not re.fullmatch(r"[\w .()+-]{1,72}\.exe",row["app"],re.I) for row in rows)):
             raise HTTPException(status_code=503, detail="Cannot verify application grants.")
         return JSONResponse({"applications":rows}, headers={"Cache-Control":"no-store"})
+
+    @app.post("/remote-access/desktop/apps/requests", status_code=202,
+              summary="Submit a request for read-only app snapshots. Approval is separate.")
+    def request_app_snapshot(request: Request, body: object = Body(None, examples=[{"app":"sublime_text.exe"}]),
+                             x_api_key: str = Header(None, alias="X-API-Key")):
+        proof = window_proof(request, None, x_api_key)
+        if not proof:
+            raise HTTPException(status_code=403, detail="Use a fresh SSH account proof.")
+        if not _valid_snapshot_request(body):
+            raise HTTPException(status_code=400, detail="Provide only a lowercase .exe filename in app.")
+        ident = os.urandom(16).hex()
+        result = management_request({"action": _APP_REQUEST, "id": ident, "args": body},
+                                    window=True, window_ticket=proof)
+        if result.get("error"):
+            code = result.get("status")
+            raise HTTPException(status_code=code if code in (400, 403, 409) else 503,
+                                detail="Cannot submit this application snapshot request.")
+        if (set(result) != {"requestId", "app", "state", "expiresAt"} or result["requestId"] != ident
+                or result["app"] != body["app"] or result["state"] != "pending"
+                or type(result["expiresAt"]) is not int or result["expiresAt"] <= 0):
+            raise HTTPException(status_code=503, detail="Invalid application snapshot request receipt.")
+        return JSONResponse(result, status_code=202, headers={"Cache-Control":"no-store"})
 
     @app.post("/remote-access/desktop/apps/{grant}/{operation}", summary="Read, pause or resume a local snapshot grant")
     def snapshot_app(request: Request, grant: str, operation: str, body: object = Body(None),

@@ -121,13 +121,14 @@ class AppTab:
         self.account, self.revision = account, revision
         self.sid = saved.get("sid")
         self.rows = [dict(row) for row in saved.get("appSnapshots", [])]
+        self.original = [dict(row) for row in self.rows]
         self.known = {row["id"] for row in self.rows}
         self.states = {}
         self.pending_scan = False
         self.replacements = {}
         ttk.Label(pane, text=tr(
-            f"仅授权 {account} 通过 SSH 和本机 API 读取所选窗口。该账号所有已授权公钥共享权限。保存后关闭窗口或重启仍有效。每次截图前本机可取消。",
-            f"Allow {account} and its SSH keys to read selected windows via the local API. Saved grants persist across restarts. Each read has a local cancel notice."),
+            f"仅授权 {account} 通过 SSH 和本机 API 读取所选窗口。该账号所有已授权公钥共享权限。保存后关闭窗口或重启仍有效。每次截图前本机可取消。桌面所有者也可在控制端用独立 SSH 身份复核申请。",
+            f"Allow {account} and its SSH keys to read selected windows via the local API. Saved grants persist across restarts. Each read has a local cancel notice. The desktop owner can review requests using a separate SSH login."),
             wraplength=530, justify="left").pack(anchor="w")
         self.tree = _table(pane, [(tr("应用", "App"),195),(tr("授权编号", "Grant"),150),(tr("状态", "State"),150)])
         selection = ttk.Frame(pane)
@@ -243,7 +244,8 @@ class AppTab:
         tr = self.tr
         self.tree.delete(*self.tree.get_children())
         for row in self.rows:
-            self.tree.insert("", "end", iid=row["id"], values=(row["name"],row["id"],self._state(row)))
+            self.tree.insert("", "end", iid=row["id"], values=(row["name"] + (tr(" · 控制端", " · Controller") if row.get("viaController") else ""),
+                                                               row["id"],self._state(row)))
         self.hint.configure(text=tr(f"共 {len(self.rows)} 个应用。修改后请保存。本机暂停只能在这里恢复，API 暂停需通过 API 恢复。",
                                     f"{len(self.rows)} apps. Save to apply. Resume a pause where it was set (here or API)."))
         if not self.rows and not self.known:
@@ -276,6 +278,7 @@ class AppTab:
     def committed(self, disabled=False):
         if disabled:
             self.rows.clear()
+        self.original = [dict(row) for row in self.rows]
         self.known = {r["id"] for r in self.rows}
         self.replacements.clear()
         self.draw()

@@ -259,7 +259,18 @@ An active or waiting desktop share no longer occupies the app snapshot slot. In 
 
 Each instance supports up to 32 grants. New apps are never selected automatically. All keys for the enrolled SSH account share these permissions. Content can change without a title change. Select only stable, non-sensitive windows. Browsers, terminals, login prompts and elevated windows are excluded. This read-only scope is separate from WBSM main-window access and temporary control.
 
-The CLI obtains a single-use SSH proof bound to the action and grant for the target's loopback API. It uses `POST /remote-access/desktop/apps` and `POST /remote-access/desktop/apps/{grant}/{screenshot|pause|resume}`. Only saved grants are listed. The API cannot add apps, select a process or capture the entire desktop.
+The CLI obtains a single-use SSH proof bound to the action and grant for the target's loopback API. It uses `POST /remote-access/desktop/apps` and `POST /remote-access/desktop/apps/{grant}/{screenshot|pause|resume}`. Only saved grants are listed. A request alone cannot grant access, select a process or capture the entire desktop.
+
+**Request and review on the controller (v1.3.104)**
+
+Enable remote management, SSH and authenticated local API access. Use the current `wbsm-operations` package on both controllers. The operator alias `office` and owner alias `owner` must pin the same verified host and WBSM instance. The owner must already have a separate SSH login as the Windows user running the WBSM desktop. Without that login, use local approval. Updating WBSM never provisions an account or changes SSH login rights.
+
+1. Run `python remote_cli.py office --request-app-snapshot sublime_text.exe`. The CLI sends the executable name and a single-use SSH proof to the loopback endpoint `POST /remote-access/desktop/apps/requests`. A `202 pending` receipt gives no access to titles or images. It expires after ten minutes or when the management listener restarts.
+2. In a separate interactive terminal the owner runs `python approve_app.py owner <requestId> --instance <verified-instance>`. Review the host, operator account, unique window title and binary SHA-256 before confirming. Add `--deny` to decline. Changed, ambiguous, restricted or previously granted apps cannot be added. API keys and management keys cannot approve requests. The operator cannot self-approve.
+3. After approval, run `python remote_cli.py office --app-snapshots` and verify the grant is `ready`. Use `python remote_cli.py office --app-screenshot <grant> sublime.png`. Approval persists across restarts. Each capture retains the local cancellation notice.
+4. Use `python approve_app.py owner --revoke <grant> --instance <verified-instance>` to revoke a controller-approved grant. Local grants remain under local control. Audit receipts omit titles, challenges and images.
+
+Verify the instance independently. For a legacy alias, `--instance` on the request applies only to that request. Enroll the current handoff with the instance ID for subsequent snapshots.
 
 **If no app is selectable**, check **Status / Next step**. You can add minimized windows and restore them before capture. **Add all** skips gray rows. A window closing during review does not cancel the other valid grants. Security clients such as iOA and sign-in windows remain unavailable even when WBSM runs as administrator. Gray rows stay local. Use **Scope** for WBSM itself.
 

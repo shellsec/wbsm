@@ -35,9 +35,12 @@ WINDOW_SWITCHES = {
 }
 WINDOW_CONTROLS = tuple(WINDOW_SWITCHES.values())
 APP_LIST = "desktop.apps.list"
+APP_REQUEST = "desktop.apps.request"
 APP_CAPTURE = "desktop.apps.screenshot"
 APP_CONTROLS = ("desktop.apps.pause", "desktop.apps.resume")
-APP_ACTIONS = (APP_LIST, APP_CAPTURE, *APP_CONTROLS)
+APP_ACTIONS = (APP_LIST, APP_REQUEST, APP_CAPTURE, *APP_CONTROLS)
+APP_EXE = re.compile(r"[a-z0-9][a-z0-9_.+-]{0,63}\.exe")
+APP_REQUEST_PREFIX = b"wbsm-app-request-v1:"
 APP_ID = re.compile("[0-9a-f]{16}")
 APP_PROOF = re.compile(rb"wbsm-app-v1:(list|screenshot|pause|resume):([0-9a-f]{16}|-)")
 
@@ -45,8 +48,19 @@ APP_PROOF = re.compile(rb"wbsm-app-v1:(list|screenshot|pause|resume):([0-9a-f]{1
 def valid_app_args(action, args):
     if action == APP_LIST:
         return args == {}
+    if action == APP_REQUEST:
+        return (isinstance(args, dict) and set(args) == {"app"}
+                and isinstance(args["app"], str) and ".." not in args["app"]
+                and bool(APP_EXE.fullmatch(args["app"])))
     return (action in APP_ACTIONS and isinstance(args, dict) and set(args) == {"grant"}
             and isinstance(args["grant"], str) and bool(APP_ID.fullmatch(args["grant"])))
+
+
+def app_proof_args(purpose, target):
+    if purpose == APP_REQUEST:
+        return {"app": target}
+    return {"grant": target} if target else {}
+
 # Only these fixed states can cross the SSH readiness channel. No image,
 # driver payload, pipe name, application name or credential is returned.
 WINDOW_STATES = frozenset({
