@@ -601,16 +601,30 @@ class Service:
             state = "succeeded"
         except Exception as exc:
             if action in (*wire.WINDOW_ACTIONS, wire.APP_CAPTURE):
+                import cua_runtime
                 reason = str(exc)
-                if action == wire.APP_CAPTURE:
+                if isinstance(exc, cua_runtime.DriverFrameError):
+                    known = {"blank-image", "invalid-image", "no-image", "tool-error",
+                             "wrong-window", "driver-eof", "frame-too-large"}
+                    data = error(503, exc.reason if exc.reason in known else "driver-frame-error")
+                elif isinstance(exc, TimeoutError):
+                    data = error(503, "capture-timeout")
+                elif isinstance(exc, cua_runtime.DriverStartupError):
+                    data = error(503, "driver-start-failed")
+                elif action == wire.APP_CAPTURE:
                     from app_snapshots import STATES
                     data = error(403 if isinstance(exc, PermissionError) else 409,
                                  reason if reason in STATES else "Application unavailable. Check the grant and Cua.")
                 elif isinstance(exc, PermissionError):
                     data = error(403, "WBSM window authorization changed or was revoked.")
                 elif reason in {"interactive-desktop-required", "wbsm-window-not-visible",
-                                "wbsm-dialog-open", "cua-not-installed", "cua-runtime-busy"}:
+                                "wbsm-dialog-open", "cua-not-installed", "cua-runtime-busy",
+                                "wbsm-window-size", "wbsm-window-resized", "wbsm-window-too-large"}:
                     data = error(409, reason)
+                elif reason.startswith("wbsm-render-"):
+                    data = error(503, "wbsm-render-failed")
+                elif reason.startswith("wbsm-wgc-"):
+                    data = error(503, "wbsm-wgc-failed")
                 else:
                     data = error(503, "WBSM window capture failed. Check Cua and the visible main window.")
             else:

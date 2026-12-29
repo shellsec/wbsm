@@ -4,6 +4,7 @@ import io
 import json
 import os
 from pathlib import Path
+import tempfile
 import threading
 import unittest
 from unittest.mock import Mock, patch
@@ -54,6 +55,41 @@ class SessionTests(unittest.TestCase):
         data = {"method":"tools/call","jsonrpc":"2.0","id":5,
                 "params":{"name":"computer","arguments":kwargs}}
         return json.loads(self.share._dispatch(None, data))["result"]
+
+    def test_app_snapshot_uses_own_worker_while_desktop_shared(self):
+        import app_snapshots as apps
+
+        root = Path(self.stack.enter_context(tempfile.TemporaryDirectory()))
+        self.stack.enter_context(rt._runtime_lock(root, usage="share"))
+        self.share._connect(self.proc, False)
+        live = self.share.driver
+        target = (Mock(pid=456), 777, ())
+        worker = Mock()
+        authorize, notice = Mock(), Mock()
+        with patch.object(rt, "home", return_value=root), \
+                patch.object(rt, "supported", return_value=True), \
+                patch.object(rt, "installed", return_value=True), \
+                patch.object(apps, "resolve", return_value=target), \
+                patch.object(self.cs.standard, "prepare_worker", return_value=("standard", None)), \
+                patch.object(rt, "_spawn", return_value=nullcontext(worker)) as spawn, \
+                patch.object(rt, "driver_rpc", return_value={"result": {}}) as rpc, \
+                patch.object(rt, "check_wbsm_frame", return_value="png") as check:
+            entry = {"name": "sample.exe"}
+            self.assertEqual(apps.capture(entry, authorize, notice, threading.Event()), ("png", target))
+            spawn.assert_called_once_with(rt.executable(root), 456, fresh=True)
+            notice.assert_called_once_with("sample.exe")
+            self.assertIs(rpc.call_args.args[0], worker)
+            check.assert_called_once_with({}, 777)
+            worker.terminate.assert_called_once()
+            live.terminate.assert_not_called()
+            self.assertIs(self.share.driver, live)
+            self.assertIs(self.share.process, self.proc)
+            self.assertTrue(self.share.valid())
+            authorize.reset_mock()
+            authorize.side_effect = PermissionError("revoked")
+            with self.assertRaises(PermissionError):
+                apps.capture(entry, authorize, notice, threading.Event())
+            spawn.assert_called_once()
 
     def test_bound_catalog_and_info_are_only_the_granted_mode(self):
         s = self.share

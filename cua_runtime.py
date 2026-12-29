@@ -59,14 +59,16 @@ def _driver_lock_byte(handle, offset):
 
 @contextmanager
 def _runtime_lock(root, *, usage=None):
-    """One reader per use (share, test, main window), none during replacement."""
+    """One isolated worker per use, none during runtime replacement."""
     if usage is None or os.name != "nt":
         # Install, remove and previous WBSM releases exclusively lock byte zero.
         with _exclusive_lock(root):
             yield
         return
     import msvcrt
-    slot = {"share": 1, "test": 2, "wbsm": 3}[usage]
+    # A desktop share keeps its slot even while waiting for the SSH client.
+    # A separately approved app snapshot has its own short-lived PID-bound worker.
+    slot = {"share": 1, "test": 2, "wbsm": 3, "app": 4}[usage]
     with _open_runtime_lock(root) as stream:
         handle = msvcrt.get_osfhandle(stream.fileno())
         with _driver_lock_byte(handle, 0), _driver_lock_byte(handle, slot):

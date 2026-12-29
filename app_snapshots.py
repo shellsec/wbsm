@@ -330,7 +330,7 @@ def capture(entry, authorize, notice, stop):
         if stop.is_set() or resolve(entry) != target:
             raise PermissionError("window-changed")
 
-    with rt._runtime_lock(root, usage="share"), ExitStack() as stack:
+    with rt._runtime_lock(root, usage="app"), ExitStack() as stack:
         exe = rt.executable(root)
         rt._validate(exe.parent)
         verify()

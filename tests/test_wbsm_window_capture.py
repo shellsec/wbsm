@@ -72,6 +72,17 @@ class NativeTests(unittest.TestCase):
                 native.capture_main(123, Mock())
             dll.assert_not_called()
 
+    def test_self_render_rejects_revocation_and_protected_frames(self):
+        with patch.object(native, "supported", return_value=True), \
+                patch.object(native.cua_session, "_main_window", return_value=11), \
+                patch.object(native.cua_session.user, "GetWindowDisplayAffinity", return_value=0), \
+                patch.object(native.cua_session.user, "PrintWindow") as paint:
+            with self.assertRaisesRegex(PermissionError, "revoked"):
+                native.capture_main(123, lambda: False, paint=True)
+            with self.assertRaisesRegex(PermissionError, "protected"):
+                native.capture_main(123, lambda: True, paint=True)
+            paint.assert_not_called()
+
     def test_deadline_fails_closed_and_cannot_accumulate_workers(self):
         halt = threading.Event()
         try:
@@ -105,14 +116,14 @@ def live():
 
     def work():
         try:
-            for _ in range(2):
+            for paint in (False, True):
                 authorized = Mock()
-                data = native.capture_main(widget, authorized)
+                data = native.capture_main(widget, authorized, paint=paint)
                 width, height, rows = decode(data)
                 assert width > 300 and height > 200
                 assert rows.count(b"\xff\0\0" * 40) and rows.count(b"\0\0\xff" * 40)
                 assert authorized.call_count >= 5
-                print("Own synthetic WGC frame:", width, height, len(data), "bytes, verified colors and authorization.")
+                print("Own synthetic frame:", "self-render" if paint else "WGC", width, height, len(data), "bytes, verified colors and authorization.")
             result.append(True)
         except BaseException as exc:
             result.append(exc)

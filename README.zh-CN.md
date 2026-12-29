@@ -255,6 +255,8 @@ python .\remote_cli.py office --manage status
 3. 在控制端使用已登记的 SSH 别名和 `WBSM_API_KEY`，运行 `python remote_cli.py office --app-snapshots`。找到状态为 `ready` 的授权编号，再运行 `python remote_cli.py office --app-screenshot <授权编号> app.png`，使用新文件名。本机显示 4 秒取消提示，无需逐次点击确认。图片只写入控制端，操作记录不保存图片。
 4. 已授权列表也可全选，批量暂停、恢复或撤销后保存。远程可用 `--pause-app-screenshot <授权编号>` 和 `--resume-app-screenshot <授权编号>` 管理 API 暂停。本机暂停只能在本机恢复。撤销后需重新添加。
 
+桌面共享处于待接入或已连接状态时，已授权应用仍可单独截图。在「应用截图」点「刷新状态」可查看每条授权。若应用更新或 SSH 公钥变更，核对匹配窗口后点「重新授权」并保存范围，已暂停的授权不会自动恢复。遇到空白画面、驱动断开或窗口受限时，控制端会提示原因，不保存无效图片。
+
 每个实例最多保存 32 个应用。全选不包含未来新打开的其他程序。该 SSH 账号下的已授权公钥共享权限。即使标题不变，窗口内容也可能变化，请仅选择不含敏感信息的固定窗口。浏览器、终端、登录和提权窗口等不适用。此功能只读，与 WBSM 主窗口及临时控制授权独立。
 
 控制端通过 SSH 取得绑定操作和授权编号的一次性凭证，调用目标机回环 API 的 `POST /remote-access/desktop/apps` 和 `POST /remote-access/desktop/apps/{grant}/{screenshot|pause|resume}`。接口只返回已授权条目，不能添加应用、指定进程或切换到全屏。
@@ -296,7 +298,7 @@ python .\remote_cli.py office --manage status
 | `windowGrant: saved` | 已保存授权，继续检查窗口状态。 |
 | `applicationShare: off` | 临时共享已关闭。主窗口授权和已保存的应用授权仍独立有效。 |
 
-控制端通过 SSH 获取一次性凭证，调用 `POST /remote-access/desktop/wbsm/screenshot`。优先使用 Cua，仅在驱动通信故障时，64 位 Windows 10 Build 18362 及以上的兼容环境可尝试原生 Windows Graphics Capture。两种方式都不会绕过锁屏、弹窗或授权拒绝。目标机不保存图片。PNG 可能包含任务、地址和日志。原有管理密钥授权仍可单独使用。
+控制端通过 SSH 获取一次性凭证，调用 `POST /remote-access/desktop/wbsm/screenshot`。64 位 Windows Build 18362–19040 上，WBSM 校验已安装的 Cua 后直接绘制自身主窗口，`--desktop-health` 中的 `lastCapture` 显示 `self-render`。较新的受支持系统优先使用 Cua，仅在驱动通信故障时尝试 Windows Graphics Capture。遇到锁屏、WBSM 弹窗或授权拒绝时均会停止。目标机不保存图片。PNG 可能包含任务、地址和日志。原有管理密钥授权仍可单独使用。
 
 **仅做截图自检**。安装 Cua、启用 SSH 接入，让 API 在已登录、已解锁的 Windows 桌面中运行。用主密钥调用 `POST /remote-access/desktop/test`（空请求体）或 MCP 工具 `test_cua_capture`。WBSM 会临时打开自己的测试窗口，返回包含主机名、版本和时间的 PNG，随后关闭窗口。无需在远程机器点确认。此接口不接受进程或窗口参数，不授予其他应用的查看或操作权限。
 

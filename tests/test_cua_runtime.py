@@ -83,8 +83,9 @@ class DesktopTests(unittest.TestCase):
             self.assertEqual(self.cs._window_unavailable(1, "app"), "")
 
     def test_distinct_readers_can_coexist_but_writer_stays_exclusive(self):
-        for first in ("share", "test", "wbsm", None):
-            for second in ("share", "test", "wbsm", None):
+        uses = ("share", "test", "wbsm", "app", None)
+        for first in uses:
+            for second in uses:
                 with self.subTest(first=first, second=second), rt._runtime_lock(self.root, usage=first):
                     if first and second and first != second:
                         with rt._runtime_lock(self.root, usage=second):

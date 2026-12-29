@@ -87,6 +87,34 @@ def _selection_buttons(bar, tree, tr, selectable=None):
     return select, clear
 
 
+def _read_states(rows, replies):
+    """Hash executables off the Tk thread. No Tk objects cross this boundary."""
+    try:
+        live = apps.summary({"appSnapshots": rows}, (), live=True)
+        states = {r["grant"]: r["state"] for r in live}
+    except (OSError, RuntimeError, ValueError, KeyError):
+        states = {}
+    replies.put(states)
+
+
+def _state_label(state, tr):
+    labels = {
+        "ready": ("窗口就绪", "Window ready"),
+        "keys-changed": ("公钥变更，需重新授权", "Keys changed · renew"),
+        "app-changed": ("程序已更新，需重新授权", "App updated · renew"),
+        "window-changed": ("标题或窗口已变化", "Window changed"),
+        "not-open": ("应用未打开", "Not open"),
+        "minimized": ("已最小化，请还原", "Minimized · restore"),
+        "hidden": ("窗口不可见", "Hidden"),
+        "multiple-windows": ("同名窗口无法区分", "Ambiguous window"),
+        "desktop-locked": ("桌面锁定或已断开", "Desktop locked/offline"),
+        "cua-not-installed": ("未安装 Cua", "Install Cua"),
+        "restricted": ("应用受限或无法核验", "Restricted"),
+        "checking": ("正在检查…", "Checking…"),
+    }
+    return tr(*labels.get(state, ("请刷新状态", "Refresh status")))
+
+
 class AppTab:
     def __init__(self, top, pane, saved, manager, account, revision, tr):
         self.top, self.manager, self.tr = top, manager, tr
@@ -94,6 +122,9 @@ class AppTab:
         self.sid = saved.get("sid")
         self.rows = [dict(row) for row in saved.get("appSnapshots", [])]
         self.known = {row["id"] for row in self.rows}
+        self.states = {}
+        self.pending_scan = False
+        self.replacements = {}
         ttk.Label(pane, text=tr(
             f"仅授权 {account} 通过 SSH 和本机 API 读取所选窗口。该账号所有已授权公钥共享权限。保存后关闭窗口或重启仍有效。每次截图前本机可取消。",
             f"Allow {account} and its SSH keys to read selected windows via the local API. Saved grants persist across restarts. Each read has a local cancel notice."),
@@ -109,6 +140,10 @@ class AppTab:
             count.configure(text=tr(f"已选 {n} 个", f"{n} selected"))
         self.tree.bind("<<TreeviewSelect>>", show_count)
         show_count()
+        self.refresh_btn = ttk.Button(selection, text=tr("刷新状态", "Refresh status"), command=self.refresh)
+        self.refresh_btn.pack(side="right")
+        ttk.Button(selection, text=tr("重新授权", "Renew grant"), command=self.renew).pack(side="right", padx=4)
+        pane.bind("<Map>", lambda _: self.refresh(), add="+")
         bar = ttk.Frame(pane)
         bar.pack(fill="x")
         for label, callback in [(tr("添加应用…", "Add apps…"), self.pick),
@@ -120,16 +155,95 @@ class AppTab:
         self.hint.pack(anchor="w", pady=6)
         self.draw()
 
+    def _state(self, row):
+        tr = self.tr
+        if row["id"] not in self.known:
+            return tr("待保存 · 暂停", "Unsaved · paused") if row["paused"] else tr("待保存", "Unsaved")
+        if row["id"] in getattr(self.manager.service, "paused_apps", ()):
+            return tr("API 已暂停", "API paused")
+        if row["paused"]:
+            return tr("本机暂停", "Local pause")
+        if row["revision"] != self.revision:
+            return _state_label("keys-changed", tr)
+        return _state_label(self.states.get(row["id"]), tr)
+
+    def refresh(self):
+        if self.pending_scan:
+            return
+        rows = [dict(r) for r in self.rows if r["id"] in self.known and not r["paused"]]
+        if not rows:
+            return
+        self.pending_scan = True
+        self.refresh_btn.state(["disabled"])
+        replies = queue.SimpleQueue()
+        def render():
+            for row in self.rows:
+                self.tree.set(row["id"], 2, self._state(row))
+        def poll():
+            try:
+                self.states = replies.get_nowait()
+            except queue.Empty:
+                self.top.after(100, poll)
+                return
+            self.pending_scan = False
+            self.refresh_btn.state(["!disabled"])
+            render()
+            if {r["id"] for r in rows} != {r["id"] for r in self.rows if r["id"] in self.known and not r["paused"]}:
+                self.refresh()
+        self.states = {r["id"]: "checking" for r in rows}
+        render()
+        threading.Thread(target=_read_states, args=(rows, replies), daemon=True).start()
+        self.top.after(100, poll)
+
+    def renew(self):
+        """Rebind exactly one existing window with explicit local approval, never in bulk."""
+        tr = self.tr
+        ids = self.tree.selection()
+        if len(ids) != 1 or ids[0] not in self.known:
+            self.hint.configure(text=tr("请选择一个已保存的授权。", "Select one saved grant."))
+            return
+        ident = ids[0]
+        if ident in getattr(self.manager.service, "paused_apps", ()):
+            self.hint.configure(text=tr("该授权已由 API 暂停，请先通过 API 恢复。", "Resume the API pause first."))
+            return
+        old = next(r for r in self.rows if r["id"] == ident)
+        try:
+            if (self.sid != apps.cs.account_sid(self.account) or not isinstance(self.revision, str)
+                    or self.revision != apps.cs.grant_revision()):
+                self.hint.configure(text=tr("账号或公钥已变化，请重新打开远程管理。", "Account or keys changed. Reopen management."))
+                return
+            matches = [e for e in apps.candidates() if apps.matches_entry(old, e)]
+            if len(matches) != 1:
+                self.hint.configure(text=tr("找不到唯一的原窗口。请打开原应用和原文档，标题变化时请另行添加。",
+                                            "Open the original app and document. Add a changed title separately."))
+                return
+            entry = matches[0]
+            if not messagebox.askyesno(tr("重新授权", "Renew grant"), tr(
+                    f"为 {self.account} 及其当前全部 SSH 公钥重新授权只读截图？\n\n{entry[2]}\n{entry[4]}\n\n保存后将以新的授权编号替换 {ident}，保留本机暂停设置。请确认应用来源和窗口内容。",
+                    f"Renew read-only snapshots for {self.account} and all current SSH keys?\n\n{entry[2]}\n{entry[4]}\n\nSaving replaces {ident} with a new ID and preserves local pause. Verify the app and window contents."),
+                    parent=self.top, default="no"):
+                return
+            new = apps.enroll(entry, self.revision)
+            if (self.revision != apps.cs.grant_revision() or ident in getattr(self.manager.service, "paused_apps", ())
+                    or new["id"] in self.known or not apps.matches_entry(new, entry)):
+                raise PermissionError("changed")
+        except (OSError, ValueError, RuntimeError, apps.cs.psutil.Error):
+            self.hint.configure(text=tr("无法核验窗口或授权已变化，原授权未更改。请刷新。",
+                                        "Cannot verify app or grant changed. Original grant preserved. Refresh."))
+            return
+        new["paused"] = old["paused"]
+        self.replacements[new["id"]] = ident
+        self.rows[self.rows.index(old)] = new
+        self.draw()
+        self.tree.selection_set(new["id"])
+        self.hint.configure(text=tr("已重新核验窗口。请保存范围，新编号将在保存后生效。",
+                                    "Window verified. Save scope to apply the new grant ID."))
+
     def draw(self):
         tr = self.tr
         self.tree.delete(*self.tree.get_children())
-        paused = getattr(self.manager.service, "paused_apps", ())
         for row in self.rows:
-            state = (tr("公钥变更，请重新添加", "Keys changed") if row["revision"] != self.revision else
-                     tr("本机暂停", "Local pause") if row["paused"] else
-                     tr("API 已暂停", "API paused") if row["id"] in paused else
-                     tr("已授权", "Granted") if row["id"] in self.known else tr("待保存", "Unsaved"))
-            self.tree.insert("", "end", iid=row["id"], values=(row["name"],row["id"],state))
+            self.tree.insert("", "end", iid=row["id"], values=(row["name"],row["id"],self._state(row)))
         self.hint.configure(text=tr(f"共 {len(self.rows)} 个应用。修改后请保存。本机暂停只能在这里恢复，API 暂停需通过 API 恢复。",
                                     f"{len(self.rows)} apps. Save to apply. Resume a pause where it was set (here or API)."))
         if not self.rows and not self.known:
@@ -153,13 +267,19 @@ class AppTab:
     def policy(self, sid):
         if self.rows and (sid != self.sid or self.revision != apps.cs.grant_revision()):
             raise ValueError(self.tr("账号或公钥已变化，请重新打开授权窗口。", "Account or keys changed. Reopen management."))
+        paused = getattr(self.manager.service, "paused_apps", ())
+        if any(self.replacements.get(r["id"]) in paused for r in self.rows):
+            raise ValueError(self.tr("原授权已由 API 暂停。请重新打开远程管理并核对状态。",
+                                     "Original grant paused via API. Reopen management and review."))
         return self.rows
 
     def committed(self, disabled=False):
         if disabled:
             self.rows.clear()
         self.known = {r["id"] for r in self.rows}
+        self.replacements.clear()
         self.draw()
+        self.refresh()
 
     def pick(self):
         tr = self.tr
@@ -192,7 +312,7 @@ class AppTab:
         blocked = set()
         select, clear = _selection_buttons(bar, tree, tr, lambda: tuple(items))
         reasons = {
-            "added": tr("已添加，请返回查看", "Already added"),
+            "added": tr("已添加，返回列表可重新授权", "Already added · renew in grants"),
             "minimized": tr("已最小化，请还原窗口", "Minimized · restore window"),
             "hidden": tr("不可见，请切回该桌面", "Hidden · show on this desktop"),
             "untitled": tr("窗口没有标题", "No window title"),
@@ -242,7 +362,8 @@ class AppTab:
             if items:
                 text = tr(f"已选 {n} / {len(items)} 个可添加窗口，添加后请保存。",f"{n} of {len(items)} available windows selected. Save after adding.")
             elif blocked and all(reason == "added" for _, reason in blocked):
-                text = tr("已全部添加，返回授权列表即可查看。", "All apps already added. Return to the grants list.")
+                text = tr("已全部添加。公钥或程序更新后，请返回授权列表，选中原授权并点「重新授权」。",
+                          "Already added. If the keys or app changed, return to the grants list and choose Renew grant.")
             elif any(reason == "security-client" for _, reason in blocked):
                 text = tr("当前可添加 0 个。iOA 等安全客户端不支持远程截图，提升 WBSM 权限无效。其他应用请看上方的处理建议。",
                           "0 available. Elevating WBSM cannot enable snapshots of security clients such as iOA. See each row for other apps.")

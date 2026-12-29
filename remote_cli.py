@@ -397,8 +397,15 @@ if ($inputInfo.management) {
 try { $res=$req.GetResponse() }
 catch [Net.WebException] {
     if ($_.Exception.Response) {
-        [Console]::WriteLine('http '+[int]$_.Exception.Response.StatusCode)
-        $_.Exception.Response.Close()
+        $errRes=$_.Exception.Response
+        $msg='http '+[int]$errRes.StatusCode
+        try {
+            if ($errRes.ContentLength -gt 0 -and $errRes.ContentLength -le 512) {
+                $d=([IO.StreamReader]::new($errRes.GetResponseStream())).ReadToEnd() | ConvertFrom-Json
+                if ($d.detail -cmatch '^[a-z-]{2,40}$') { $msg+=' '+$d.detail }
+            }
+        } catch {} finally { $errRes.Close() }
+        [Console]::WriteLine($msg)
     }
     exit 45
 }
@@ -420,6 +427,28 @@ try {
     [Console]::WriteLine($res.Headers['X-WBSM-Operation-Id']+' '+[Convert]::ToBase64String($buf))
 } finally { $res.Close() }
 """
+
+
+_CAPTURE_ERRORS = {
+    "cua-runtime-busy": "Cua is busy with another capture or maintenance. Wait for it to finish.",
+    "cua-not-installed": "Verify the installed Cua driver in the Windows desktop session.",
+    "driver-start-failed": "Cua could not start in the current Windows session.",
+    "driver-eof": "Cua disconnected before returning an image.",
+    "capture-timeout": "The capture timed out. Check the interactive display and GUI responsiveness.",
+    "blank-image": "The window returned a blank frame. No screenshot was saved.",
+    "invalid-image": "The driver returned an invalid or oversized image.",
+    "wrong-window": "The driver did not verify the exact requested window. Frame discarded.",
+    "wbsm-render-failed": "WBSM could not render its own window.",
+    "wbsm-wgc-failed": "Windows Graphics Capture could not obtain a WBSM frame.",
+    "wbsm-dialog-open": "Close the WBSM dialog before capturing its main window.",
+    "wbsm-window-not-visible": "Restore the WBSM main window.",
+    "interactive-desktop-required": "An unlocked, active Windows desktop is required.",
+    "window-changed": "The approved window changed. Check its original title and grant.",
+    "local-cancelled": "The local user cancelled capture. Do not retry.",
+    "notice-unavailable": "The local cancellation prompt was unavailable.",
+    "minimized": "Restore the approved application window first.",
+    "app-changed": "Application binary changed. Review the saved grant before renewing.",
+}
 
 
 def _window_api(args, profile, switch=None, app=None):
@@ -477,6 +506,14 @@ try {
                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     raw = proc.stdout.strip()
     if proc.returncode:
+        if proc.returncode == 45:
+            # Never print server-supplied details, paths, titles or driver output.
+            match = re.fullmatch(rb"(http (?:403|409|503)) ([a-z-]{2,40})", raw)
+            if match:
+                raw = match[1]
+                reason = match[2].decode("ascii")
+                if reason in _CAPTURE_ERRORS:
+                    raise ConnectionError(f"{reason}: {_CAPTURE_ERRORS[reason]}")
         if app and proc.returncode in (48,52):
             raise ConnectionError("Application snapshots paused." if proc.returncode == 52 else
                                   "Application not granted or locally paused. Check --app-snapshots.")
@@ -489,6 +526,7 @@ try {
             b"http 403":"Check window permission, approval policy, instance and API authentication.",
             b"http 404":"Upgrade the WBSM API script to a version supporting this snapshot operation.",
             b"http 409":"Check for pending operations." if switch else "Unlock and restore WBSM, close its dialogs, and check Cua availability.",
+            b"http 503":"HTTP 503: the window or capture driver did not return an image. Check --desktop-health.",
         }.get(raw, "WBSM window request failed. Check --desktop-health before retrying."))
     if switch:
         reply = json.loads(raw)

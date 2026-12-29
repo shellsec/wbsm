@@ -644,6 +644,13 @@ class ProtocolTests(unittest.TestCase):
             run.return_value = SimpleNamespace(returncode=45,stdout=b"http 403")
             with self.assertRaises(ConnectionError):
                 remote_cli._wbsm_screenshot(args,profile)
+            run.return_value = SimpleNamespace(returncode=45,stdout=b"http 503 blank-image")
+            with self.assertRaisesRegex(ConnectionError, "blank-image"):
+                remote_cli._wbsm_screenshot(args,profile)
+            run.return_value = SimpleNamespace(returncode=45,stdout=b"http 503 private-output")
+            with self.assertRaisesRegex(ConnectionError, "HTTP 503") as exc:
+                remote_cli._wbsm_screenshot(args,profile)
+            self.assertNotIn("private-output", str(exc.exception))
             self.assertFalse(args.wbsm_screenshot.exists())
 
     def test_desktop_command_activates_only_an_armed_session(self):

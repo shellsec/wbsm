@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import sys
 import threading
 import time
 
@@ -20,6 +21,12 @@ import runtime_checks
 from wbsm_window_worker import WindowWorker, WorkerUnavailable
 from management_client import WINDOW_CAPTURE, SSH_WINDOW_CAPTURE, WINDOW_ACTIONS
 from version import __version__
+
+
+def _legacy_window_renderer():
+    # Windows 10 1903/1909 has the original WGC HWND implementation. The
+    # installed driver and WGC can both fail on these virtual displays.
+    return sys.platform == "win32" and 18362 <= sys.getwindowsversion().build < 19041
 
 
 # READ denotes no change to user configuration. Network checks can still take time.
@@ -519,7 +526,10 @@ class Operations:
             check()
             entry = app_snapshots.authorized(self.policy, args["grant"])
             self._app_target = None
-            png, self._app_target = app_snapshots.capture(entry, check, self.app_notice, self._app_stop)
+            try:
+                png, self._app_target = app_snapshots.capture(entry, check, self.app_notice, self._app_stop)
+            except cua_runtime.DriverBusy:
+                raise RuntimeError("cua-runtime-busy") from None
             return png
         if action in WINDOW_ACTIONS:
             def authorize():
@@ -533,12 +543,15 @@ class Operations:
             self._captured_hwnd = None
             try:
                 hwnd = cua_session._main_window(self.main_widget)
-                try:
-                    png = self._window_worker.capture(authorize)
-                    backend = "cua"
-                except WorkerUnavailable:
-                    # Only a worker transport failure qualifies. Never switch
-                    # targets, retry a denied capture, or bypass an uninstall.
+                paint = _legacy_window_renderer()
+                backend = "self-render" if paint else "cua"
+                if not paint:
+                    try:
+                        png = self._window_worker.capture(authorize)
+                    except WorkerUnavailable:
+                        backend = "native"
+                if backend != "cua":
+                    # Never retry a denied capture or read a different target.
                     import wbsm_window_capture as native
                     authorize()
                     if hwnd != cua_session._main_window(self.main_widget):
@@ -548,9 +561,8 @@ class Operations:
                         raise RuntimeError("cua-not-installed")
                     with cua_runtime._runtime_lock(root, usage="wbsm"):
                         cua_runtime._validate(cua_runtime.executable(root).parent)
-                        report("desktop.wbsm.native")
-                        png = native.capture_main(self.main_widget, authorize)
-                    backend = "native"
+                        report("desktop.wbsm." + backend)
+                        png = native.capture_main(self.main_widget, authorize, paint=paint)
                 authorize()
                 if hwnd != cua_session._main_window(self.main_widget):
                     raise PermissionError("wbsm-window-changed")

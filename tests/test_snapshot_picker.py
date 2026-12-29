@@ -5,6 +5,81 @@ import unittest
 from unittest.mock import Mock, patch
 
 import app_snapshots as apps
+import app_snapshot_ui as ui
+
+
+class RenewTests(unittest.TestCase):
+    def setUp(self):
+        self.tab = tab = ui.AppTab.__new__(ui.AppTab)
+        tab.top, tab.tree, tab.hint, tab.draw = Mock(), Mock(), Mock(), Mock()
+        tab.manager = SimpleNamespace(service=SimpleNamespace(paused_apps=()))
+        tab.tr = lambda zh, en: en
+        tab.sid, tab.account, tab.revision = "sid", "demo", "new"
+        self.entry = (Mock(), 11, "D:/Editor.exe", "Main", "File 1")
+        self.old = dict(id="old-id", path=self.entry[2], windowClass="Main",
+                        name="Editor.exe", titleId=apps._title_id("File 1"),
+                        revision="old", sha256="old-digest", paused=True)
+        tab.rows = [self.old]
+        tab.known = {"old-id"}
+        tab.replacements = {}
+        tab.states = {}
+        tab.tree.selection.return_value = ("old-id",)
+        self.new = dict(self.old,id="new-id",sha256="new-digest",revision="new",paused=False)
+        def stub(obj, name, value):
+            p = patch.object(obj, name, return_value=value)
+            self.addCleanup(p.stop)
+            return p.start()
+        self.confirm = stub(ui.messagebox, "askyesno", True)
+        self.candidates = stub(apps, "candidates", [self.entry])
+        self.enroll = stub(apps, "enroll", self.new)
+        self.revision = stub(apps.cs, "grant_revision", "new")
+        stub(apps.cs, "account_sid", "sid")
+
+    def test_rebind_replaces_one_id_and_preserves_local_pause(self):
+        self.tab.renew()
+        self.confirm.assert_called_once()
+        self.assertEqual(self.confirm.call_args.kwargs["default"], "no")
+        self.enroll.assert_called_once_with(self.entry, "new")
+        self.assertEqual(self.tab.policy("sid"), [self.new])
+        self.assertTrue(self.new["paused"])
+        self.assertEqual(self.tab.known, {"old-id"})
+        self.assertIn("Unsaved", self.tab._state(self.new))
+
+    def test_decline_ambiguous_changed_title_and_multiple_selection(self):
+        self.confirm.return_value = False
+        self.tab.renew()
+        self.candidates.return_value = [self.entry, self.entry]
+        self.tab.renew()
+        self.candidates.return_value = [(*self.entry[:-1], "File 2")]
+        self.tab.renew()
+        self.tab.tree.selection.return_value = ("old-id", "second-id")
+        self.tab.renew()
+        self.confirm.assert_called_once()
+        self.enroll.assert_not_called()
+        self.assertEqual(self.tab.rows,[self.old])
+
+    def test_revocation_during_review_and_remote_pause_before_save(self):
+        self.tab.manager.service.paused_apps = {"old-id"}
+        self.tab.renew()
+        self.confirm.assert_not_called()
+        self.tab.manager.service.paused_apps = set()
+        self.revision.side_effect = ["new", "changed"]
+        self.tab.renew()
+        self.assertEqual(self.tab.rows, [self.old])
+        self.revision.side_effect = None
+        self.tab.renew()
+        self.tab.manager.service.paused_apps = {"old-id"}
+        with self.assertRaisesRegex(ValueError, "paused"):
+            self.tab.policy("sid")
+
+    def test_status_distinguishes_key_change_binary_change_and_minimized(self):
+        self.old["paused"] = False
+        self.assertIn("Keys changed", self.tab._state(self.old))
+        self.old["revision"] = "new"
+        self.tab.states["old-id"] = "app-changed"
+        self.assertIn("App updated", self.tab._state(self.old))
+        self.tab.states["old-id"] = "minimized"
+        self.assertIn("restore", self.tab._state(self.old))
 
 
 class AppPickerTests(unittest.TestCase):

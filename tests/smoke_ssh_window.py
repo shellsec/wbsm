@@ -41,21 +41,50 @@ class InventoryDemo {
     [System.Runtime.InteropServices.DllImport("user32.dll", CharSet=System.Runtime.InteropServices.CharSet.Unicode)]
     static extern IntPtr CreateWindowEx(int ex, string cls, string title, uint style, int x, int y,
         int w, int h, IntPtr owner, IntPtr menu, IntPtr instance, IntPtr data);
-    [STAThread] static void Main(string[] args) {
-        Form form = new Form { Text="Inventory Demo", Width=640, Height=410 };
-        if (args.Length != 0 && args[0] == "other") form.Text = "Other Sample";
+    static readonly Color[] Markers = { Color.Red, Color.Lime, Color.Blue, Color.Yellow };
+    static bool Near(Color a, Color b) {
+        return a.A >= 240 && Math.Abs(a.R-b.R) <= 12 && Math.Abs(a.G-b.G) <= 12 && Math.Abs(a.B-b.B) <= 12;
+    }
+    // Decode the actual delivered PNG with Windows GDI+, independently of the driver.
+    static int Verify(string file) {
+        using (Bitmap image = new Bitmap(file)) {
+            int[] hits = new int[4];
+            int other = 0;
+            for (int y=0; y<image.Height; y+=2)
+                for (int x=0; x<image.Width; x+=2) {
+                    Color pixel = image.GetPixel(x,y);
+                    int corner = (y < image.Height/2 ? 0 : 2) + (x < image.Width/2 ? 0 : 1);
+                    if (Near(pixel, Markers[corner])) hits[corner]++;
+                    if (Near(pixel, Color.Magenta)) other++;
+                }
+            Console.WriteLine("Frame {0}x{1}, TL/TR/BL/BR samples [{2}], occluder samples {3}",
+                              image.Width, image.Height, String.Join(",", hits), other);
+            return Array.TrueForAll(hits, n => n >= 40) && other == 0 ? 0 : 1;
+        }
+    }
+    [STAThread] static int Main(string[] args) {
+        if (args.Length == 2 && args[0] == "verify") return Verify(args[1]);
+        bool other = args.Length != 0 && args[0] == "other";
+        Form form = new Form { Text=other ? "Other Sample" : "Inventory Demo",
+            StartPosition=FormStartPosition.CenterScreen, ClientSize=new Size(640,410) };
         if (args.Length != 0 && args[0] == "helper") {
             // WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE. This helper has no pixels or title.
             var helper = CreateWindowEx(0x08000080, "STATIC", "", 0x90000000, 0, 0, 0, 0,
                 IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
             if (helper == IntPtr.Zero) throw new Exception("No helper");
         }
-        form.BackColor = Color.AliceBlue;
+        form.BackColor = other ? Color.Magenta : Color.AliceBlue;
         form.Paint += (s,e) => {
+            if (other) return;
+            for (int i=0; i<4; i++)
+                using (SolidBrush marker = new SolidBrush(Markers[i]))
+                    e.Graphics.FillRectangle(marker, i%2 == 0 ? 6 : form.ClientSize.Width-34,
+                                             i<2 ? 6 : form.ClientSize.Height-34, 28, 28);
             e.Graphics.DrawString("Sample inventory", new Font("Arial",20), Brushes.Navy,32,32);
             for(int i=0;i<6;i++) e.Graphics.FillRectangle(Brushes.Teal, 38+i*92, 135+20*i,70,180-20*i);
         };
         Application.Run(form);
+        return 0;
     }
 }
 """,encoding="utf8")
@@ -84,7 +113,7 @@ class InventoryDemo {
     return launch
 
 
-def check(ssh, archive=None, native=False, no_listener=False, apps=False):
+def check(ssh, archive=None, native=False, no_listener=False, apps=False, paint=False):
     with tempfile.TemporaryDirectory(dir=ROOT / "build") as tmp, ExitStack() as stack:
         work = Path(tmp).resolve()
         local = work / "profile"
@@ -93,8 +122,9 @@ def check(ssh, archive=None, native=False, no_listener=False, apps=False):
         local.mkdir()
         for src in ROOT.glob("*.py"):
             shutil.copyfile(src, app / src.name)
+        runtime = local / "WindowsBatchScriptManager" / "Cua"
         if not no_listener:
-            rt.install(local / "WindowsBatchScriptManager" / "Cua", lambda *_: None, offline=archive.resolve())
+            rt.install(runtime, lambda *_: None, offline=archive.resolve())
         # A separate sshd runs as the test user on 127.0.0.1. Only the disposable
         # GUI receives its fixture account instead of the machine's registry identity.
         info = stack.enter_context(smoke_management.loopback(work, ssh))
@@ -134,6 +164,9 @@ def check(ssh, archive=None, native=False, no_listener=False, apps=False):
         setup = ("import remote_access, main\nfrom unittest.mock import patch\n"
                  "with patch.object(remote_access,'_load_connection_info',return_value="+repr(info)+"):\n"
                  "    main.BatchManagerApp().run()\n")
+        if paint:
+            setup = ("import management_actions\n"
+                     "management_actions._legacy_window_renderer = lambda: True\n" + setup)
         if native:
             # Simulate just the driver failure in this disposable GUI, never in product code.
             setup = ("from wbsm_window_worker import WindowWorker, WorkerUnavailable\n"
@@ -213,11 +246,11 @@ def check(ssh, archive=None, native=False, no_listener=False, apps=False):
             # rather than sampling one refresh interval after the receipt.
             deadline = time.monotonic() + 20
             while time.monotonic() < deadline:
-                if read_heartbeat(app).get("lastCapture") in ("native", "cua"):
+                if read_heartbeat(app).get("lastCapture") in ("native", "cua", "self-render"):
                     break
                 time.sleep(.2)
             outcome = remote_cli._desktop_health(args,profile)
-            assert outcome["lastCapture"] == ("native" if native else "cua"), outcome
+            assert outcome["lastCapture"] == ("self-render" if paint else "native" if native else "cua"), outcome
             print("Live GUI heartbeat confirmed backend:", outcome["lastCapture"])
             if apps:
                 def status():
@@ -234,8 +267,13 @@ def check(ssh, archive=None, native=False, no_listener=False, apps=False):
                 stop(gui)
                 gui = subprocess.Popen([sys.executable, "-c", setup], **options)
                 stack.callback(stop, gui)
-                time.sleep(3)
-                assert gui.poll() is None
+                deadline = time.monotonic() + 30
+                while True:
+                    health = read_heartbeat(app)
+                    if health.get("listenerState") == "ready" and health.get("gui") == "reporting":
+                        break
+                    assert gui.poll() is None and time.monotonic() < deadline, ("GUI restart", gui.poll(), health)
+                    time.sleep(.2)
                 assert status()=="paused"
                 try:
                     remote_cli._wbsm_screenshot(args,profile,grant)
@@ -263,14 +301,28 @@ def check(ssh, archive=None, native=False, no_listener=False, apps=False):
                     raise AssertionError("Legacy single-window grant was expanded")
                 assert status()=="ready"
                 print("App list, pause, resume, restart, missing and duplicate windows OK")
-                shot = remote_cli._wbsm_screenshot(args,profile,grant)
+                # The GUI and controller are distinct processes. Hold the same reader
+                # slot as an active share without granting any extra window or input.
+                with rt._runtime_lock(runtime, usage="share"):
+                    try:
+                        shot = remote_cli._wbsm_screenshot(args,profile,grant)
+                    except Exception:
+                        print("Application capture failed under share lock. GUI/target/other exit codes:",
+                              gui.poll(), target.poll(), second.poll(), "heartbeat:", read_heartbeat(app), flush=True)
+                        raise
                 data = args.wbsm_screenshot.read_bytes()
                 assert shot["target"] == "app-"+grant and data != png
                 rt._check_png_frame({"content":[{"type":"image","data":base64.b64encode(data).decode()}]},2560,4096)
+                assert target.poll() is None and second.poll() is None
+                verify = subprocess.run([str(work/"InventoryDemo.exe"), "verify", str(args.wbsm_screenshot)],
+                                        capture_output=True, timeout=15, text=True)
+                print(verify.stdout.strip(), flush=True)
+                assert verify.returncode == 0, ("Wrong app or incomplete window", verify.returncode, verify.stderr[:300])
                 with closing(sqlite3.connect(store.database)) as db:
                     row=db.execute("SELECT action,state FROM receipts WHERE id=?",(shot["operationId"],)).fetchone()
                     assert row == (wire.APP_CAPTURE,"succeeded"),row
-                print("Application PNG over SSH + API:",len(data),"bytes, receipt verified.")
+                print("Application PNG over SSH + API during share lock:",len(data),
+                      "bytes, four corners verified, no overlay pixels, receipt verified.")
                 store.save(dict(policy,appSnapshots=[]))
                 args.wbsm_screenshot=work/"revoked.png"
                 try:
@@ -305,9 +357,10 @@ if __name__=="__main__":
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--apps",action="store_true")
     mode.add_argument("--native", action="store_true")
+    mode.add_argument("--paint", action="store_true")
     mode.add_argument("--no-listener", action="store_true",
                       help="Only test API diagnostics, without installing a driver or granting window access")
     args=parser.parse_args()
     if not args.no_listener and not args.archive:
         parser.error("archive is required for capture tests")
-    check(args.ssh.resolve(),args.archive,args.native,args.no_listener,args.apps)
+    check(args.ssh.resolve(),args.archive,args.native,args.no_listener,args.apps,args.paint)

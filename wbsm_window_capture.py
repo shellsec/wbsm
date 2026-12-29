@@ -1,4 +1,4 @@
-"""Windows Graphics Capture for this process's authorized WBSM frame only.
+"""Native rendering for this process's authorized WBSM frame only.
 
 Use SDK winrt/windows.graphics.capture.h and um/d3d11.h directly. The driver
 and this fallback use the same window policy. Never read the screen or a
@@ -238,11 +238,78 @@ def supported():
     return sys.platform == "win32" and sys.getwindowsversion().build >= 18362 and c.sizeof(_P) == 8
 
 
-def capture_main(widget, authorize):
+def _paint_own_frame(widget, hwnd, authorize, deadline):
+    """Ask our own Tk frame to paint into a private, top-down DIB on older Windows.
+
+    No screen DC, foreign HWND, desktop switch, activation or user input.
+    PrintWindow is synchronous. Only call it on the bounded capture thread.
+    """
+    user = cua_session.user
+    target = w.HWND(hwnd)
+
+    def verify():
+        if time.monotonic() >= deadline:
+            raise TimeoutError("wbsm-render-timeout")
+        if authorize() is False or cua_session._main_window(widget) != hwnd:
+            raise PermissionError("wbsm-window-changed")
+        protected = w.DWORD()
+        if not user.GetWindowDisplayAffinity(target, c.byref(protected)) or protected.value:
+            raise PermissionError("wbsm-window-protected")
+        bounds = w.RECT()
+        if not user.GetWindowRect(target, c.byref(bounds)):
+            raise RuntimeError("wbsm-window-size")
+        return bounds.right-bounds.left, bounds.bottom-bounds.top
+
+    width, height = verify()
+    if not (200 <= width <= 8192 and 100 <= height <= 8192 and width*height <= 16_777_216):
+        raise RuntimeError("wbsm-window-size")
+    gdi = c.WinDLL("gdi32.dll", winmode=0x800)
+    for name in ("CreateCompatibleDC", "CreateDIBSection", "SelectObject"):
+        getattr(gdi, name).restype = _P
+    with ExitStack() as stack:
+        dc = _P(gdi.CreateCompatibleDC(None))
+        if not dc:
+            raise RuntimeError("wbsm-render-dc")
+        stack.callback(gdi.DeleteDC, dc)
+        # BITMAPINFOHEADER, BI_RGB. Negative height puts the first row at the top.
+        header = c.create_string_buffer(struct.pack("<IiiHHIIiiII", 40, width, -height,
+                                                   1, 32, 0, 0, 0, 0, 0, 0))
+        bits = _P()
+        bitmap = _P(gdi.CreateDIBSection(dc, header, 0, c.byref(bits), None, 0))
+        if not bitmap:
+            raise RuntimeError("wbsm-render-bitmap")
+        stack.callback(gdi.DeleteObject, bitmap)
+        previous = _P(gdi.SelectObject(dc, bitmap))
+        if not previous or not bits:
+            raise RuntimeError("wbsm-render-bitmap")
+        stack.callback(gdi.SelectObject, dc, previous)
+        if verify() != (width, height):
+            raise RuntimeError("wbsm-window-resized")
+        if not user.PrintWindow(target, dc, 0) or not gdi.GdiFlush():
+            raise RuntimeError("wbsm-render-failed")
+        if verify() != (width, height):
+            raise RuntimeError("wbsm-window-resized")
+        pixels = bytearray(c.string_at(bits, width*height*4))
+    # GDI has no alpha channel. Reject a painted title bar over an empty client.
+    pixels[3::4] = b"\xff" * (width*height)
+    x = width // 8
+    sample = (height//5*width + x)*4
+    solid = pixels[sample:sample+4] * (width-2*x)
+    if all(pixels[(y*width+x)*4:((y+1)*width-x)*4] == solid
+           for y in range(height//5, height*9//10)):
+        raise cua_runtime.DriverFrameError("blank-image")
+    data = _encode(pixels, width, height)
+    if verify() != (width, height):
+        raise RuntimeError("wbsm-window-resized")
+    return data
+
+
+def capture_main(widget, authorize, *, paint=False):
     """Return the approved WBSM frame as PNG bytes. No file or session is retained."""
     if not supported():
         raise RuntimeError("wbsm-wgc-unsupported")
-    authorize()
+    if authorize() is False:
+        raise PermissionError("wbsm-window-revoked")
     hwnd = cua_session._main_window(widget)
     if not _active.acquire(blocking=False):
         raise RuntimeError("wbsm-wgc-busy")
@@ -251,7 +318,8 @@ def capture_main(widget, authorize):
 
     def worker():
         try:
-            answer.append(_frame(widget, hwnd, authorize, deadline))
+            renderer = _paint_own_frame if paint else _frame
+            answer.append(renderer(widget, hwnd, authorize, deadline))
         except Exception as exc:
             answer.append(exc)
         finally:
@@ -265,7 +333,7 @@ def capture_main(widget, authorize):
         raise
     thread.join(_TIMEOUT)
     if thread.is_alive() or time.monotonic() >= deadline:
-        raise TimeoutError("wbsm-wgc-timeout")
+        raise TimeoutError("wbsm-render-timeout" if paint else "wbsm-wgc-timeout")
     if not answer:
         raise RuntimeError("wbsm-wgc-failed")
     result = answer.pop()
@@ -273,7 +341,8 @@ def capture_main(widget, authorize):
         raise result
     if not isinstance(result, bytes):
         raise RuntimeError("wbsm-wgc-failed") from result
-    authorize()
+    if authorize() is False:
+        raise PermissionError("wbsm-window-revoked")
     if cua_session._main_window(widget) != hwnd:
         raise PermissionError("wbsm-window-changed")
     return result

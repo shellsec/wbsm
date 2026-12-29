@@ -17,7 +17,7 @@ FIELDS = {
                        "pipe-unavailable", "audit-unavailable", "listener-exited", "operation-finishing"),
     "windowGrant": ("not-configured", "not-granted", "keys-changed", "saved", "paused", "unknown"),
     "worker": ("idle", "starting", "capturing", "ready", "stopping", "closed"),
-    "lastCapture": ("none", "cua", "native", "failed"),
+    "lastCapture": ("none", "cua", "native", "self-render", "failed"),
 }
 
 
