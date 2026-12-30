@@ -103,6 +103,9 @@ def _state_label(state, tr):
         "keys-changed": ("公钥变更，需重新授权", "Keys changed · renew"),
         "app-changed": ("程序已更新，需重新授权", "App updated · renew"),
         "elevated": ("应用以管理员身份运行", "App running as administrator"),
+        "picker-ended": ("需重新系统选窗", "Select again in Windows"),
+        "picker-unavailable": ("系统选窗不可用", "Picker unavailable"),
+        "picker-no-frame": ("系统未返回图像", "No window image"),
         "window-changed": ("标题或窗口已变化", "Window changed"),
         "not-open": ("应用未打开", "Not open"),
         "minimized": ("已最小化，请还原", "Minimized · restore"),
@@ -134,8 +137,8 @@ def _picker_summary(available, selected, blocked, tr):
                   "0 available. Check the reasons above. Open a standard-user app on this desktop and select Refresh.")
     if "elevated" in reasons:
         text += "\n" + tr(
-            "以管理员身份运行的应用无法添加截图授权。请先保存工作，再从普通用户会话以非管理员身份重新打开该应用，然后点「刷新」。",
-            "Apps running as administrator can't receive snapshot grants. Save your work first. Reopen the app without admin rights from a standard user session, then select Refresh.")
+            "以管理员身份运行的应用不能添加普通截图授权。系统选窗不可用时，请先保存工作，再从普通用户会话以非管理员身份重新打开该应用，然后点「刷新」。",
+            "Apps running as administrator need Windows picker for this session. For persistent snapshot grants, use a standard user session. Save your work, reopen the app without admin rights, then select Refresh.")
     return text
 
 
@@ -150,9 +153,10 @@ class AppTab:
         self.states = {}
         self.pending_scan = False
         self.replacements = {}
+        top.bind("<Destroy>", self._discard_choice, add="+")
         ttk.Label(pane, text=tr(
-            f"仅授权 {account} 通过 SSH 和本机 API 读取所选窗口。该账号所有已授权公钥共享权限。保存后关闭窗口或重启仍有效。每次截图前本机可取消。桌面所有者也可在控制端用独立 SSH 身份复核申请。",
-            f"Allow {account} and its SSH keys to read selected windows via the local API. Saved grants persist across restarts. Each read has a local cancel notice. The desktop owner can review requests using a separate SSH login."),
+            f"允许 {account} 的已授权 SSH 公钥通过本机 API 只读截图。普通授权重启后保留。系统选窗仅在当前应用窗口和 WBSM 打开期间有效。每次截图前可在本机取消。",
+            f"Allow {account} and its SSH keys to request snapshots via the local API. Ordinary grants survive restarts. Windows selections last until WBSM or that window closes. Each read has a local cancel notice."),
             wraplength=530, justify="left").pack(anchor="w")
         self.tree = _table(pane, [(tr("应用", "App"),195),(tr("授权编号", "Grant"),150),(tr("状态", "State"),150)])
         selection = ttk.Frame(pane)
@@ -179,6 +183,12 @@ class AppTab:
         self.hint = ttk.Label(pane, wraplength=530)
         self.hint.pack(anchor="w", pady=6)
         self.draw()
+
+    def _discard_choice(self, event):
+        if event.widget is self.top:
+            for row in self.rows:
+                if row.get("systemPicker") and row["id"] not in self.known:
+                    apps.selection.close(row["id"])
 
     def _state(self, row):
         tr = self.tr
@@ -232,6 +242,9 @@ class AppTab:
             self.hint.configure(text=tr("该授权已由 API 暂停，请先通过 API 恢复。", "Resume the API pause first."))
             return
         old = next(r for r in self.rows if r["id"] == ident)
+        if old.get("systemPicker"):
+            self.pick(reselect=old)
+            return
         try:
             if (self.sid != apps.cs.account_sid(self.account) or not isinstance(self.revision, str)
                     or self.revision != apps.cs.grant_revision()):
@@ -268,7 +281,9 @@ class AppTab:
         tr = self.tr
         self.tree.delete(*self.tree.get_children())
         for row in self.rows:
-            self.tree.insert("", "end", iid=row["id"], values=(row["name"] + (tr(" · 控制端", " · Controller") if row.get("viaController") else ""),
+            suffix = tr(" · 系统", " · Windows") if row.get("systemPicker") else (
+                tr(" · 控制端", " · Controller") if row.get("viaController") else "")
+            self.tree.insert("", "end", iid=row["id"], values=(row["name"] + suffix,
                                                                row["id"],self._state(row)))
         self.hint.configure(text=tr(f"共 {len(self.rows)} 个应用。修改后请保存。本机暂停只能在这里恢复，API 暂停需通过 API 恢复。",
                                     f"{len(self.rows)} apps. Save to apply. Resume a pause where it was set (here or API)."))
@@ -283,6 +298,9 @@ class AppTab:
                     f"撤销选中的 {len(ids)} 个应用授权？保存范围后生效。",
                     f"Revoke {len(ids)} grants? Save the scope to apply."),parent=self.top,default="no"):
                 return
+            for row in self.rows:
+                if row["id"] in ids and row.get("systemPicker") and row["id"] not in self.known:
+                    apps.selection.close(row["id"])
             self.rows = [r for r in self.rows if r["id"] not in ids]
         else:
             for row in self.rows:
@@ -302,13 +320,80 @@ class AppTab:
     def committed(self, disabled=False):
         if disabled:
             self.rows.clear()
+        for previous in self.original:
+            if previous.get("systemPicker") and not any(r["id"] == previous["id"] for r in self.rows):
+                apps.selection.close(previous["id"])
         self.original = [dict(row) for row in self.rows]
         self.known = {r["id"] for r in self.rows}
         self.replacements.clear()
         self.draw()
         self.refresh()
 
-    def pick(self):
+    def _pick_native(self, child, entry, previous, close):
+        """Keep Tk pumping while Windows shows its own consent dialog on an STA."""
+        tr = self.tr
+        parent = int(str(child.wm_frame()), 0)
+        revision = self.revision
+        result = queue.SimpleQueue()
+        cancelled = threading.Event()
+
+        def discard(*_):
+            cancelled.set()
+            try:
+                row, _ = result.get_nowait()
+            except queue.Empty:
+                return
+            if row:
+                apps.selection.close(row["id"])
+
+        def select():
+            try:
+                row = apps.pick_system_window(parent, entry, revision)
+            except Exception as exc:
+                result.put((None, str(exc)))
+            else:
+                result.put((row, ""))
+            if cancelled.is_set():
+                discard()
+
+        def poll():
+            try:
+                row, reason = result.get_nowait()
+            except queue.Empty:
+                child.after(120, poll)
+                return
+            close()
+            if row is None:
+                self.hint.configure(text=tr(
+                    "本机无法启用 Windows 选窗。请检查系统版本、图形支持和 x64 软件包。",
+                    "Windows picker unavailable. Check the OS, graphics support and x64 package.")
+                    if reason == "picker-unavailable" else tr(
+                    "未添加。选择已取消或系统无法验证同一窗口。请还原该窗口后重试，或改用普通权限应用。",
+                    "No grant added. Selection cancelled or Windows could not verify this exact window. Restore it or use a standard app."))
+                return
+            if previous:
+                row["paused"] = previous["paused"]
+                self.replacements[row["id"]] = self.replacements.get(previous["id"], previous["id"])
+                self.rows[self.rows.index(previous)] = row
+            else:
+                self.rows.append(row)
+            self.draw()
+            self.tree.selection_set(row["id"])
+            self.hint.configure(text=tr("已选定当前窗口。请保存范围。退出 WBSM 或关闭该窗口后需重新选择。",
+                                        "Save the scope to apply. Reselect after WBSM or the window closes."))
+
+        child.bind("<Destroy>", lambda e: discard() if e.widget is child else None, add="+")
+        # Prevent a second action in the same dialog while the picker owns the operation.
+        def disable_actions(widget):
+            if isinstance(widget, ttk.Button):
+                widget.configure(command="", state="disabled")
+            for control in widget.winfo_children():
+                disable_actions(control)
+        disable_actions(child)
+        threading.Thread(target=select, daemon=True).start()
+        child.after(120, poll)
+
+    def pick(self, reselect=None):
         tr = self.tr
         sid = apps.cs.account_sid(self.account)
         if not isinstance(self.revision, str) or (self.rows and self.sid != sid):
@@ -336,6 +421,7 @@ class AppTab:
         bar = ttk.Frame(panel)
         bar.pack(fill="x")
         items = {}
+        system_items = {}
         blocked = set()
         select, clear = _selection_buttons(bar, tree, tr, lambda: tuple(items))
         reasons = {
@@ -358,13 +444,17 @@ class AppTab:
         def refresh():
             tree.delete(*tree.get_children())
             items.clear()
+            system_items.clear()
             blocked.clear()
+            choices = []
             try:
-                entries = apps.candidates(blocked=blocked)
+                entries = apps.candidates(blocked=blocked, system_choices=choices)
             except (OSError, RuntimeError, ValueError):
                 entries = []
                 blocked.add(("", "inventory-unavailable"))
             for entry in entries:
+                if reselect:
+                    continue
                 name = Path(entry[2]).name
                 if any(apps.matches_entry(r, entry) for r in self.rows):
                     blocked.add((name, "added"))
@@ -373,22 +463,56 @@ class AppTab:
                              if apps.cs.user.IsIconic(apps.w.HWND(entry[1])) else tr("可添加", "Available"))
                     iid = tree.insert("", "end", values=(name, state, entry[4]))
                     items[iid] = entry
+            for entry in choices:
+                if reselect and not apps.matches_entry(reselect, entry):
+                    continue
+                name = Path(entry[2]).name
+                iid = tree.insert("", "end", values=(name, tr("管理员 · 需系统选窗", "Admin · Windows picker"), entry[4]))
+                system_items[iid] = entry
             for name, reason in sorted(blocked, key=lambda row: (row[1] == "protected", row[0].casefold())):
                 tree.insert("", "end", values=(name or "—",reasons.get(reason, reasons["cannot-verify"]),"—"),tags=("blocked",))
-            if not items and not blocked:
+            if not items and not blocked and not system_items:
                 tree.insert("", "end", values=("—", tr("当前桌面未检测到应用窗口", "No app windows detected"),"—"), tags=("blocked",))
             select.configure(state="normal" if items else "disabled")
             add_all.configure(state="normal" if items else "disabled")
             update()
 
         def update(*_):
-            invalid = tuple(i for i in tree.selection() if i not in items)
+            invalid = tuple(i for i in tree.selection() if i not in items and i not in system_items)
             if invalid:
                 tree.selection_remove(invalid)
             n = len(tree.selection())
-            summary.configure(text=_picker_summary(len(items), n, blocked, tr))
+            has_system = any(i in system_items for i in tree.selection())
+            if system_items:
+                summary.configure(text=tr(
+                    f"普通窗口 {len(items)} 个。管理员窗口请单选后点「系统选窗」，再在 Windows 中选择同一窗口。仅限一个，重启后需重选。",
+                    f"{len(items)} ordinary windows. Select one admin window and choose it again in Windows picker. One at a time. Reselect after restart."))
+            else:
+                summary.configure(text=_picker_summary(len(items), n, blocked, tr))
             clear.configure(state="normal" if n else "disabled")
-            add.configure(state="normal" if n else "disabled")
+            add.configure(state="normal" if n and not has_system else "disabled")
+            pick_one.configure(state="normal" if n == 1 and has_system else "disabled")
+            add_all.configure(state="normal" if items and not has_system else "disabled")
+
+        def choose_system():
+            selected = tree.selection()
+            if len(selected) != 1 or selected[0] not in system_items:
+                return
+            entry = system_items[selected[0]]
+            previous = next((r for r in self.rows if r.get("systemPicker")), None)
+            if previous and previous["id"] in getattr(self.manager.service, "paused_apps", ()):
+                messagebox.showwarning("WBSM", tr("请先核对 API 暂停状态。", "Review the API pause first."), parent=child)
+                return
+            if (not previous and len(self.rows) >= apps.MAX_GRANTS) or any(
+                    apps.matches_entry(r, entry) for r in self.rows if not r.get("systemPicker")):
+                messagebox.showwarning("WBSM", tr("授权已满或已存在。请先核对保存的授权。", "Grant limit or duplicate. Review saved grants first."), parent=child)
+                return
+            if not messagebox.askyesno(child.title(), tr(
+                    f"允许 {self.account} 的已授权 SSH 公钥通过 API 读取这个窗口的图像？\n\n{entry[2]}\n{entry[4]}\n\n请排除敏感内容。继续会结束上次系统选窗。只能选择此窗口，不能选择屏幕。保存后生效，关闭应用窗口或退出 WBSM 即失效。",
+                    f"Allow the SSH keys for {self.account} to read this window via the API?\n\n{entry[2]}\n{entry[4]}\n\nCheck for sensitive data. Continuing ends the previous selection. Choose this window only, never a screen. Save to apply. Closing the window or exiting WBSM ends access."),
+                    parent=child, default="no"):
+                return
+            self._pick_native(child, entry, previous, close)
         def accept(all_available=False):
             selected = list(items.values()) if all_available else [items[i] for i in tree.selection() if i in items]
             if not selected:
@@ -436,5 +560,7 @@ class AppTab:
         add.pack(side="right",padx=5)
         add_all = ttk.Button(bar, text=tr("添加全部", "Add all"), command=lambda: accept(True))
         add_all.pack(side="right")
+        pick_one = ttk.Button(bar, text=tr("系统选窗", "Windows picker"), command=choose_system, state="disabled")
+        pick_one.pack(side="right", padx=4)
         tree.bind("<<TreeviewSelect>>", update)
         refresh()

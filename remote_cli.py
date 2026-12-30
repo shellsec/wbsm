@@ -475,6 +475,13 @@ _CAPTURE_ERRORS = {
     "notice-unavailable": "The local cancellation prompt was unavailable.",
     "minimized": "Restore the approved application window first.",
     "app-changed": "Application binary changed. Review the saved grant before renewing.",
+    "elevated": "The app is running as administrator. For a persistent grant, save work and reopen it as a standard user. "
+                "On supported systems the desktop owner can use Add apps > Windows picker locally for this window only.",
+    "picker-ended": "The window grant ended. Ask the desktop owner to use Add apps > Windows picker locally "
+                    "to select the same window again and save.",
+    "picker-unavailable": "The Windows picker cannot verify the exact window on this system. For a persistent grant, "
+                          "save work and reopen the app as a standard user.",
+    "picker-no-frame": "Windows returned no usable image for the selected window. Check --app-snapshots. Do not retry automatically.",
 }
 
 
@@ -621,7 +628,6 @@ def _app_screenshot_grant(args, profile, selector):
     if state != "ready":
         hint = {
             "not-open": "The approved window is not open. Ask the desktop owner to open it.",
-            "elevated": "The app is running as administrator. Save work and reopen it in a standard Windows session. Elevating WBSM will not help.",
             "multiple-windows": "Multiple application windows match. Ask the desktop owner to check the approved window.",
             "desktop-locked": "Ask the desktop owner to unlock the desktop.",
             "hidden": "Ask the desktop owner to show the approved window.",
@@ -759,12 +765,13 @@ def main():
                       help="Pause the existing SSH main-window grant across restarts")
     mode.add_argument("--resume-wbsm-screenshot", dest="window_switch", action="store_const", const="resume",
                       help="Resume a paused SSH main-window grant without granting new access")
-    mode.add_argument("--app-snapshots", action="store_true", help="Check locally approved applications only")
+    mode.add_argument("--app-snapshots", action="store_true", help="List approved app windows and their current states")
     mode.add_argument("--request-app-snapshot", metavar="EXE",
-                      help="Request read-only app snapshots by lowercase filename. Requires separate owner approval.")
+                      help="Request snapshots of a standard-user app by lowercase filename. Requires separate owner approval.")
     mode.add_argument("--app-screenshot", nargs=2, metavar=("GRANT_OR_EXE", "FILE.png"),
                       help="Take one visible read-only snapshot by grant ID or exact EXE filename. "
-                           "A filename must match exactly one grant and it must be ready.")
+                           "A filename must match exactly one grant and it must be ready. "
+                           "Windows picker grants require a custom primary API key.")
     mode.add_argument("--pause-app-screenshot", metavar="GRANT", help="Pause an existing application grant")
     mode.add_argument("--resume-app-screenshot", metavar="GRANT", help="Undo an API pause; cannot override a local pause")
     mode.add_argument("--wbsm-screenshot", type=Path, metavar="FILE.png", help="Read the opted-in WBSM main window via SSH and its local API")

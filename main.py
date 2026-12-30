@@ -13288,6 +13288,10 @@ def _read_worker():
 
 
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--internal-picker-health"]:
+        from window_picker import selection
+        print(json.dumps({"picker": selection.readiness()}))
+        sys.exit(0)
     if sys.argv[1:] == ["--internal-desktop-health"]:
         from desktop_health import read
         print(json.dumps(read(CONFIG_PATH.parent), ensure_ascii=True))

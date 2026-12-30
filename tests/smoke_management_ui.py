@@ -110,7 +110,8 @@ def check(snapshot=lambda name, dialog: None):
                         titleId=app_snapshots._title_id(entry[4]), windowClass=entry[3])
         available = []
         rejected = set()
-        def scan(*, blocked=None):
+        def scan(*, blocked=None, system_choices=None):
+            assert isinstance(system_choices, list) and not system_choices
             if blocked is not None:
                 blocked.update(rejected)
             return available

@@ -38,6 +38,24 @@ class OwnerConsentAPI(unittest.TestCase):
     def call(self, body=None, *, path=PATH, key=KEY, headers=(OWNER,), method="POST", **kwargs):
         return asyncio.run(request(self.app, path, body, key, headers=headers, method=method, **kwargs))
 
+    def test_picker_readiness_is_local_and_never_reveals_choices(self):
+        probe = "/remote-access/desktop/picker/readiness"
+        def check(**kwargs):
+            return self.call(path=probe, method="GET", **kwargs)
+        with patch.object(api, "run_cli", return_value=('{"picker":"available"}', "", 0)) as run:
+            self.assertEqual(check(client="192.0.2.1")[0], 403)
+            self.assertEqual(check(key="incorrect")[0], 401)
+            self.assertEqual(check(headers=[(b"x-forwarded-for", b"localhost")])[0], 403)
+            run.assert_not_called()
+            status, data, headers = check(headers=[])
+            self.assertEqual(status, 200)
+            self.assertEqual(headers[b"cache-control"], b"no-store")
+            self.assertEqual(data, {"picker":"available", "windowVerification":"requires-selection"})
+            run.assert_called_once_with("--internal-picker-health", json_out=False, timeout=25)
+            run.return_value = ('{"picker":"available","title":"private"}', "", 0)
+            self.assertEqual(check()[0], 503)
+        self.bridge.assert_not_called()
+
     def test_only_owner_proof_and_bound_action_reach_the_bridge(self):
         for client in ("127.0.0.1", "::1"):
             with self.subTest(client=client):

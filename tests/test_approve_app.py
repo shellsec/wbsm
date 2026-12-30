@@ -180,6 +180,8 @@ class OwnerTests(unittest.TestCase):
             _, err = self.invoke(self.request, *options)
             self.assertIn("standard Windows user", err)
             self.assertIn("Running WBSM as administrator will not help", err)
+            self.assertIn("Windows picker locally", err)
+            self.assertIn("this session only", err)
             self.assertNotIn("APPROVE", err)
             self.ssh.assert_called_once()
         self.ssh.reset_mock()

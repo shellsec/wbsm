@@ -513,11 +513,11 @@ def _connection_handoff(connection, detected_public_ip=None, *, tailscale=None, 
     if management and management.get("instance"):
         access_help += (
             "未授权的普通应用，仅在用户明确要求时才用 python remote_cli.py <alias> --request-app-snapshot <app.exe> 提交只读截图申请。"
-            "pending 只表示待审批。请将申请编号和实例号交给独立的 Windows 桌面所有者。所有者可在控制端运行 python approve_app.py <owner> <申请编号> --instance <实例号> --via-api 核对窗口并确认。不要代批或索取凭据。管理员窗口不适用，提升 WBSM 权限无效。审批后用 --app-snapshots 核对状态。")
+            "pending 只表示待审批。请将申请编号和实例号交给独立的 Windows 桌面所有者。所有者可在控制端运行 python approve_app.py <owner> <申请编号> --instance <实例号> --via-api 核对窗口并确认。不要代批或索取凭据。管理员窗口仅使用桌面所有者经 Windows 系统选窗确认的当前授权，不能通过远程申请代选。遇到 picker-ended 应停止，提示该窗口需重新系统选窗。审批后用 --app-snapshots 核对状态。")
     if management and management.get("appSnapshots"):
         access_help += (
-            "普通应用截图请用已登记的 SSH 别名和本机 API 主密钥 WBSM_API_KEY。用户明确指定已授权的应用时，运行 python remote_cli.py <alias> --app-screenshot <app.exe> app.png，使用新文件名。"
-            "控制端自动核对唯一的 ready 授权，无需逐次审批。同名多条时用 --app-snapshots 核对，明确目标后再用 --app-screenshot <grant> app.png。"
+            "已授权应用截图请用已登记的 SSH 别名和本机 API 主密钥 WBSM_API_KEY。用户明确指定已授权的应用时，运行 python remote_cli.py <alias> --app-screenshot <app.exe> app.png，使用新文件名。"
+            "控制端自动核对唯一的 ready 授权，无需逐次审批。系统选窗需要自定义主密钥。同名多条时用 --app-snapshots 核对，明确目标后再用 --app-screenshot <grant> app.png。"
             "本机有取消提示。不要截取登录、验证码或敏感内容。暂停或撤销后停止，不自行恢复或改截其他窗口。")
     if management and management.get("wbsmWindowGranted") is True:
         access_help += (
@@ -2022,10 +2022,10 @@ def show_remote_access(parent, get_public_ip=lambda: None, *, get_task_api=None,
             label += tr(" · 关", " · Off")
         management_button.configure(text=label)
 
-    def open_management():
+    def open_management(*, snapshots=False):
         from management_ui import show
         if manager and connection:
-            show(manager, dialog, connection["account"], tr, access_overview)
+            show(manager, dialog, connection["account"], tr, access_overview, snapshots=snapshots)
 
     if manager:
         management_button = ttk.Button(copy_bar, command=open_management)
@@ -2089,7 +2089,8 @@ def show_remote_access(parent, get_public_ip=lambda: None, *, get_task_api=None,
     refresh_cua, stop_cua, get_share, get_desktop_endpoint = cua_ui.attach(
         dialog, connection, lambda:current_service_status, can_share, copy_text,
         lambda:current_handoff(connection) if connection else None,
-        refresh_preview, desktop_endpoints, extras=details, endpoint_row=endpoint_row, tr=tr, manager=manager)
+        refresh_preview, desktop_endpoints, extras=details, endpoint_row=endpoint_row, tr=tr, manager=manager,
+        open_snapshots=(lambda: open_management(snapshots=True)) if manager else None)
     if manager:
         manager.share = get_share
         last_management = None

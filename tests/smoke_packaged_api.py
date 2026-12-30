@@ -71,6 +71,10 @@ def run(binary, root):
             call(approve, {}, expected=401, key="invalid")
             call(approve, {}, expected=403)
             print("packaged owner approval requires independent consent",flush=True)
+            probe = call("/remote-access/desktop/picker/readiness")
+            assert probe["picker"] in ("available", "graphics-unavailable"), probe
+            assert probe["windowVerification"] == "requires-selection"
+            print("Windows picker platform check", probe, flush=True)
             assert len(call("/list"))==3
             assert call("/status?id=2")==call("/status?id_or_name=example2")
             args={"ids":[3,1,99]}

@@ -70,8 +70,9 @@ _ERRORS = {
     "busy": "WBSM is busy. Check the request status before trying again.",
     "request-unavailable": "The request is missing, expired or already handled.",
     "window-unavailable": "No unique, eligible application window is available.",
-    "app-elevated": "The remote desktop owner must run the target application as a standard Windows user. "
-                    "Running WBSM as administrator will not help.",
+    "app-elevated": "Remote approval requires the target app to run as a standard Windows user. "
+                    "Running WBSM as administrator will not help. On supported systems the desktop owner can "
+                    "use Add apps > Windows picker locally, select the same window and save for this session only.",
     "authorization-changed": "The application or authorization changed. Review a fresh request.",
     "owner-unavailable": "The desktop owner could not be verified.",
     "approval-failed": "WBSM could not commit this change. Check the saved grants.",

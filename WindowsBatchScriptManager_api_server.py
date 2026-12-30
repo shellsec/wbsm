@@ -105,7 +105,7 @@ from pathlib import Path
 try:
     from version import __version__
 except ImportError:
-    __version__ = "1.3.108"
+    __version__ = "1.3.109"
 
 ROOT = Path(__file__).resolve().parent
 # 主程序：有 main.py 时用当前 Python 跑 CLI，避免拉起需 UAC 的 GUI exe（WinError 740）
@@ -870,14 +870,20 @@ def _can_test_capture():
             and len(API_KEY) >= 16 and not any(c.isspace() for c in API_KEY))
 
 
-def _desktop_health():
+def _desktop_health(*, picker=False):
     """Read the GUI heartbeat without a management pipe, screenshot or desktop privilege."""
     if not _health_slot.acquire(blocking=False):
         raise HTTPException(status_code=409, detail="Desktop diagnostics already running.")
     try:
-        out, _, code = run_cli("--internal-desktop-health", json_out=False, timeout=25)
+        command = "--internal-picker-health" if picker else "--internal-desktop-health"
+        out, _, code = run_cli(command, json_out=False, timeout=25)
         try:
             data = json.loads(out) if code == 0 and len(out) <= 1024 else None
+            if picker:
+                if (not isinstance(data, dict) or set(data) != {"picker"}
+                        or data["picker"] not in ("available", "graphics-unavailable", "component-unavailable")):
+                    raise ValueError
+                return dict(data, windowVerification="requires-selection")
             if not isinstance(data, dict) or not re.fullmatch("[a-f0-9]{20}", data.get("instance", "")):
                 raise ValueError
             fields = {"gui", "listenerState", "listenerReason", "windowGrant", "worker", "lastCapture"}
@@ -1751,6 +1757,7 @@ DOCS_HTML = r"""<!DOCTYPE html>
   <tr><td>GET</td><td><code>/task-runs</code></td><td>Run history and approvals</td></tr>
   <tr><td>GET</td><td><code>/remote-access/status</code></td><td>可用操作和地址 · primary X-API-Key + X-WBSM-Management-Key via loopback or HTTPS. Confirmed default requires loopback.</td></tr>
   <tr><td>GET</td><td><code>/remote-access/desktop/readiness</code></td><td>本机鉴权查询桌面管理通道，不截图 · Local desktop diagnostics without capture</td></tr>
+  <tr><td>GET</td><td><code>/remote-access/desktop/picker/readiness</code></td><td>检查系统选窗组件和图形支持，不选窗、不截图 · Check Windows picker support only</td></tr>
   <tr><td>POST</td><td><code>/remote-access/desktop/apps</code></td><td>已授权应用状态 · Approved applications only (SSH + local API)</td></tr>
   <tr><td>POST</td><td><code>/remote-access/desktop/apps/requests</code></td><td>提交只读截图申请 <code>{"app":"sublime_text.exe"}</code>，需 SSH 一次性凭证与本机 API 鉴权。202 表示等待独立审批 · Submit only. No approval or image in the response.</td></tr>
   <tr><td>POST</td><td><code>/remote-access/desktop/apps/requests/&lt;id&gt;/approve</code></td><td>由桌面所有者在控制端确认后提交，限本机回环、自定义主密钥及一次性所有者凭证 · Apply independent owner consent from the controller.</td></tr>
@@ -2221,6 +2228,7 @@ def create_app(*, allow_default_key=False):
         return Response(_test_capture({} if body is None else body), media_type="image/png",
                         headers={"Cache-Control": "no-store", "X-WBSM-Capture-Target": "wbsm-test-window"})
 
+    @app.get("/remote-access/desktop/picker/readiness", summary="Check Windows picker support without capturing")
     @app.get(_DESKTOP_HEALTH, summary="Local, read-only status of the GUI listener, independent of its pipe")
     def desktop_health(request: Request, x_api_key: str = Header(None, alias="X-API-Key")):
         require_api_key(x_api_key)
@@ -2229,7 +2237,8 @@ def create_app(*, allow_default_key=False):
             raise HTTPException(status_code=403, detail="Desktop diagnostics require local primary authentication.")
         if request.query_params:
             raise HTTPException(status_code=400, detail="Desktop diagnostics accept no parameters.")
-        return JSONResponse(_desktop_health(), headers={"Cache-Control": "no-store"})
+        data = _desktop_health(picker=True) if request.url.path.endswith("/picker/readiness") else _desktop_health()
+        return JSONResponse(data, headers={"Cache-Control": "no-store"})
 
     def window_proof(request, body, x_api_key):
         require_api_key(x_api_key)

@@ -20,6 +20,11 @@ DATAS.append((os.path.join(ROOT, "third_party_licenses"), "third_party_licenses"
 from build_cua_host import build as build_cua_host
 CUA_HOST = build_cua_host(Path(workpath) / "cua-host")
 DATAS.append((str(CUA_HOST), "cua-host"))
+from build_window_picker import build as build_picker
+PICKER = build_picker(Path(workpath) / "window-picker")
+(CUA_HOST.parent / "_wbsm_picker_hash.py").write_text(
+    "SHA256 = '" + hashlib.sha256(PICKER.read_bytes()).hexdigest() + "'\n", encoding="ascii")
+DATAS.append((str(PICKER), "window-picker"))
 SSH_INSTALLER = os.environ.get("WBSM_OPENSSH_MSI")
 if SSH_INSTALLER:
     installer = Path(SSH_INSTALLER).resolve()
@@ -57,7 +62,7 @@ a = Analysis(
     pathex=[ROOT, str(CUA_HOST.parent)],
     binaries=[],
     datas=DATAS,
-    hiddenimports=["psutil", "_wbsm_cua_host", *LOCALE_MODULES.values()],
+    hiddenimports=["psutil", "_wbsm_cua_host", "_wbsm_picker_hash", *LOCALE_MODULES.values()],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],

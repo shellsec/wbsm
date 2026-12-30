@@ -14,7 +14,7 @@ from managed_dialog import ManagedDialog
 
 
 def attach(dialog, connection, service, authorized, copy, handoff, display, endpoints,
-           *, extras, endpoint_row, tr, manager=None):
+           *, extras, endpoint_row, tr, manager=None, open_snapshots=None):
     bar = ttk.Frame(dialog)
     bar.grid(row=8, column=0, sticky="ew", padx=12, pady=(0, 10))
     setup = ttk.Frame(extras)
@@ -34,7 +34,7 @@ def attach(dialog, connection, service, authorized, copy, handoff, display, endp
     auto_copied = False
     setup_failure = None
     setup_generation = 0
-    online_share = offline_share = False
+    online_share = offline_share = install_for_snapshots = False
 
     def show_targets(apps, counts=None, *, active=False):
         # Only display executable names locally. Never send this inventory or
@@ -134,7 +134,7 @@ def attach(dialog, connection, service, authorized, copy, handoff, display, endp
         picker.configure(state="readonly" if editable and len(choices)>1 else "disabled")
 
     def update():
-        nonlocal auto_copied, copied_until, online_share, offline_share
+        nonlocal auto_copied, copied_until, online_share, offline_share, install_for_snapshots
         if busy:
             return
         diagnostic.pack_forget()
@@ -182,6 +182,19 @@ def attach(dialog, connection, service, authorized, copy, handoff, display, endp
             offline.configure(text=tr(f"离线 ZIP 并允许{permission}", f"ZIP & allow {permission}"))
         else:
             offline.configure(text=tr("仅安装离线 ZIP", "Install ZIP only"))
+        if open_snapshots:
+            install_for_snapshots = not ready
+            snapshots.configure(text=tr("安装 Cua 并设置截图", "Install Cua & set up snapshots") if install_for_snapshots
+                                else tr("设置应用截图", "Set up snapshots"))
+            configured = connection.get("enabled") and connection.get("account")
+            snapshots.state(["!disabled" if configured and available and not active else "disabled"])
+            if active:
+                snapshot_note.configure(text=tr("本次桌面共享结束后可设置。", "Available after desktop sharing ends."))
+            elif not configured:
+                snapshot_note.configure(text=tr("请先启用 SSH。", "Enable SSH first."))
+            else:
+                snapshot_note.configure(text=tr("选择窗口并保存后才授权只读截图。",
+                                                "Select windows and save to grant read-only snapshots."))
         if manager and manager.active() and can_start:
             delegated.configure(text=tr(f"允许 API 启动{permission}", f"Allow API to start {permission}"))
             delegated.pack(side="left", before=single_status, padx=(0,5))
@@ -236,6 +249,16 @@ def attach(dialog, connection, service, authorized, copy, handoff, display, endp
         nonlocal busy
         account = connection.get("account")
         generation = setup_generation
+        if action == "snapshots":
+            if (busy or (share and share.state != "ended") or not account
+                    or not connection.get("enabled") or not cs.desktop_open()):
+                return
+            if not install_for_snapshots:
+                if rt.installed(root):
+                    open_snapshots()
+                else:
+                    update()
+                return
         selected_endpoint = endpoint()
         selected_view = view_only.get()
         start_after = action == "share" or apps is not None
@@ -278,10 +301,11 @@ def attach(dialog, connection, service, authorized, copy, handoff, display, endp
 
         def poll():
             nonlocal busy, share, setup_failure, cancelled
-            if start_after and (generation != setup_generation or not cs.desktop_open()
-                                or account != connection.get("account") or not connection.get("enabled")
-                                or selected_endpoint != endpoint() or service() != "Running"
-                                or selected_view != view_only.get()):
+            if (start_after or action == "snapshots") and (
+                    generation != setup_generation or not cs.desktop_open()
+                    or account != connection.get("account") or not connection.get("enabled")
+                    or (start_after and (selected_endpoint != endpoint() or service() != "Running"
+                                        or selected_view != view_only.get()))):
                 cancelled = True
             while not reports.empty():
                 kind, value = reports.get_nowait()
@@ -310,6 +334,12 @@ def attach(dialog, connection, service, authorized, copy, handoff, display, endp
                         hint.set(tr("本次共享已取消或环境已变化，未启用桌面。", "Share cancelled or setup changed. Desktop remains off."))
                 else:
                     display()
+                    if action == "snapshots":
+                        if not cancelled and rt.installed(root) and dialog.grab_current() in (None, dialog):
+                            open_snapshots()
+                        else:
+                            snapshot_note.configure(text=tr("未打开授权页，请核对环境后重试。",
+                                                            "Setup changed. Review and retry snapshot setup."))
                 return
             dialog.after(120,poll)
         threading.Thread(target=run,daemon=True).start()
@@ -580,6 +610,13 @@ def attach(dialog, connection, service, authorized, copy, handoff, display, endp
     diagnostic = ttk.Button(actions, text=tr("复制诊断", "Copy diagnostics"), command=copy_diagnostic)
     delegated = ttk.Button(sharing, command=lambda:enable(direct_control=True, defer=True))
     buttons = (install,offline,local,select,direct,remote,codex,end,remove,read_only,delegated)
+    if open_snapshots:
+        snapshot_row = ttk.Frame(extras)
+        snapshot_row.pack(anchor="w", pady=3)
+        snapshots = button(snapshot_row, "", lambda: operate("snapshots"))
+        snapshot_note = ttk.Label(snapshot_row, wraplength=360)
+        snapshot_note.pack(side="left")
+        buttons += (snapshots,)
     single_status = ttk.Label(sharing,textvariable=status)
     single_status.pack(side="left")
     ttk.Label(bar, textvariable=targets, wraplength=530).pack(anchor="w", pady=(3,0))

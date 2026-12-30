@@ -336,6 +336,12 @@ def check_wbsm_frame(result, hwnd):
     return _check_png_frame(result, 2560, 4096)
 
 
+def checked_window_png(raw):
+    """Apply the same image size, CRC and blank-frame checks to a consented native frame."""
+    image = dict(type="image", data=base64.b64encode(raw).decode("ascii"))
+    return _check_png_frame({"content": [image]}, 2560, 4096)
+
+
 def _check_png_frame(result, max_width, max_height):
     if not isinstance(result, dict) or result.get("isError"):
         raise DriverFrameError("tool-error")

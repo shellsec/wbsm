@@ -471,22 +471,30 @@ python .\remote_cli.py office --manage history
 
 **普通应用授权一次，按需截图**
 
-1. 在目标机安装 Cua，启用 SSH 和本机 API 鉴权。打开「远程运维 → 远程管理 → 应用截图 → 添加应用」。点「添加全部」一次加入列表里所有可用窗口，也可只选几个再点「添加选中」。核对名单并确认，点「保存范围」。首次配置时点「启用远程管理」。
+1. 在目标机启用 SSH 和本机 API 鉴权。打开「远程运维 → 更多设置」，点「安装 Cua 并设置截图」。已安装时点「设置应用截图」。在「添加应用」中选好普通应用，点「添加选中」，也可用「添加全部」加入当前可用的普通窗口。核对名单后点「保存范围」，首次配置时点「启用远程管理」。
 2. 关闭「远程管理」和「远程运维」后，保持 WBSM、API 和应用运行，桌面已登录、解锁，目标窗口可见且未最小化。授权在重启后保留。程序路径、文件内容、窗口类、标题和 SSH 公钥授权必须与保存时一致。新增授权可按不同标题区分同一应用的多个窗口，例如两个不同文件名的记事本窗口。标题相同、无法区分时不取图。已有的单窗口授权范围保持不变。
 3. 在控制端使用已登记的 SSH 别名和 `WBSM_API_KEY`，运行 `python remote_cli.py office --app-snapshots`。找到状态为 `ready` 的授权编号，再运行 `python remote_cli.py office --app-screenshot <授权编号> app.png`，使用新文件名。本机显示 4 秒取消提示，无需逐次点击确认。图片只写入控制端，操作记录不保存图片。
 4. 已授权列表也可全选，批量暂停、恢复或撤销后保存。远程可用 `--pause-app-screenshot <授权编号>` 和 `--resume-app-screenshot <授权编号>` 管理 API 暂停。本机暂停只能在本机恢复。撤销后需重新添加。
 
-每个实例最多保存 32 个应用。全选不包含未来新打开的其他程序。该 SSH 账号下的已授权公钥共享权限。即使标题不变，窗口内容也可能变化，请仅选择不含敏感信息的固定窗口。浏览器、终端、登录和提权窗口等不适用。此功能只读，与 WBSM 主窗口及临时控制授权独立。
+**可选的管理员窗口截图**
 
-控制端通过 SSH 取得绑定操作和授权编号的一次性凭证，调用目标机回环 API 的 `POST /remote-access/desktop/apps` 和 `POST /remote-access/desktop/apps/{grant}/{screenshot|pause|resume}`。列表只返回已授权条目。申请接口不会直接授权，截图不能指定进程或切换到全屏。
+由目标机的桌面所有者在「添加应用」中选中管理员窗口所在行，点「系统选窗」，确认后在 Windows 弹出的选择器中选中**同一个窗口**，再保存范围。窗口必须与 WBSM 属于同一 Windows 用户和桌面会话。此时由 Windows 原生组件取图，无需提升 Cua 或 WBSM 权限。一次仅限一个窗口，确认重新选窗会结束上次选择。关闭该窗口或退出 WBSM 后授权即失效，重启后须重新选窗。
 
-**在控制端申请和审批（v1.3.104）**
+系统选窗需要 x64 打包版 WBSM 和能核验所选窗口的 Windows，旧版系统可能不支持。取图时除 SSH 凭证外，还须使用**自定义 API 主密钥**（`WBSM_API_KEY`）。公开默认密钥不能用于系统选窗，普通应用的密钥要求不变。
+
+看到 `picker-ended` 时，请桌面所有者在本机重新选窗并保存。`picker-unavailable` 表示系统选窗不可用，`picker-no-frame` 表示 Windows 未返回可用画面。锁屏、窗口受保护或本机取消时不返回图片，也不会改截整个桌面。
+
+每个实例最多保存 32 条授权。该 SSH 账号下的已授权公钥共享权限。即使标题不变，窗口内容也可能变化，请仅选择不含敏感信息的固定窗口。浏览器、终端和登录窗口等不适用。此功能只读，与 WBSM 主窗口及临时控制授权独立。
+
+两种截图都使用上述命令和已登记的 SSH 账号。控制端通过 SSH 取得绑定操作和授权编号的一次性凭证，调用目标机回环 API 的 `POST /remote-access/desktop/apps` 和 `POST /remote-access/desktop/apps/{grant}/{screenshot|pause|resume}`。列表只返回已授权条目。API 不能自行授权或选择新窗口。
+
+**在控制端申请和审批普通应用**
 
 以 Sublime Text 为例。目标机先启用远程管理、SSH 和已鉴权的本机 API。两端均使用本版 `wbsm-operations` 包。申请人使用已登记的运维账号别名 `office`，审批人使用运行 WBSM 的 Windows 桌面所有者的独立 SSH 别名 `owner`。两者须指向同一台已核验的主机和实例。审批人的 Windows 账号必须已有独立的 SSH 登录权限，不能和运维账号共用 Windows 身份。没有该登录时只能使用原有本机授权。升级不创建账号、不导入公钥、不放宽 SSH 访问策略。
 
 1. 申请人在控制端运行 `python remote_cli.py office --request-app-snapshot sublime_text.exe`。客户端对本机回环接口 `POST /remote-access/desktop/apps/requests` 提交程序文件名和一次性 SSH 凭证。`202 pending` 表示已受理，尚无截图权限。申请不返回窗口标题或画面，10 分钟后或管理通道重启时过期。
 2. 桌面所有者可在控制端运行 `python approve_app.py owner <申请编号> --instance <已核验的实例号> --via-api`。使用独立的所有者 SSH 登录和自定义主密钥 `WBSM_API_KEY`。核对主机、申请账号、窗口标题及程序 SHA-256 后，在自己的终端确认。工具通过目标机回环接口 `POST /remote-access/desktop/apps/requests/{id}/approve` 提交。所有者凭证限该次审阅，30 秒内有效，仅可使用一次。自定义端口可加 `--api-port`。省略 `--via-api` 可沿用所有者 SSH 审批，拒绝申请时使用 `--deny`。运维账号、API 密钥或管理密钥均不能单独批准。
-3. 批准后运行 `python remote_cli.py office --app-screenshot sublime_text.exe sublime.png`。同一授权重启后仍有效，无需逐次审批。每次取图仍有本机取消提示。若提示应用以管理员身份运行，请先保存工作，再在普通用户桌面以非管理员身份打开目标程序。给 WBSM 提权不会让管理员窗口变为可截图。
+3. 批准后运行 `python remote_cli.py office --app-screenshot sublime_text.exe sublime.png`。普通应用授权重启后仍有效，每次取图仍有本机取消提示。若提示 `elevated`，请先保存工作，再以普通权限打开应用。若需保留管理员权限，只能由桌面所有者在目标机使用「系统选窗」。
 4. 所有者可用 `python approve_app.py owner --revoke <授权编号> --instance <已核验的实例号>` 撤销控制端批准的授权。本机授权仍在原界面管理。操作记录不保存窗口标题、审批挑战值或图片。
 
 仅使用可信来源核对实例号。若旧别名未登记实例，申请时可显式传入 `--instance`，不会改写别名。日常截图请使用包含实例号的最新接入信息登记别名。

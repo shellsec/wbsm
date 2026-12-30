@@ -133,7 +133,7 @@ class Management:
                 self.service.last_event not in (*WINDOW_ACTIONS, APP_CAPTURE)):
             raise RuntimeError("请等待当前操作完成。 / Wait for the active operation.")
         saved = self.store.save(settings, rotate=rotate, expected=... if self.fault else self.settings)
-        self.close()
+        self._stop_listener()
         self.settings, self.fault = saved, ""
         self._closed = False
         try:
@@ -143,6 +143,10 @@ class Management:
             raise
 
     def close(self):
+        app_snapshots.selection.close()
+        self._stop_listener()
+
+    def _stop_listener(self):
         self._closed = True
         self._retry_at = None
         self._retries = 0
@@ -215,7 +219,7 @@ class Management:
         self.api_settings["auth"] = auth
 
 
-def show(manager, parent, account, tr, changed):
+def show(manager, parent, account, tr, changed, *, snapshots=False):
     saved = manager.settings or {}
     if saved.get("account") != account:
         saved = {}
@@ -283,6 +287,8 @@ def show(manager, parent, account, tr, changed):
     except OSError:
         revision = None
     app_tab = AppTab(top, applications, saved, manager, account, revision, tr)
+    if snapshots:
+        tabs.select(applications)
     ttk.Checkbutton(basic, text=tr("允许添加和撤销 SSH 公钥（保留最后一把）", "Allow SSH key changes (keep the last key)"),
                     variable=keys).pack(anchor="w")
     ttk.Checkbutton(basic, text=tr("允许请求 WBSM 官方更新", "Allow official WBSM update requests"),
@@ -524,8 +530,12 @@ def show(manager, parent, account, tr, changed):
         btn.pack(side="left", padx=(0, 6))
     ttk.Button(bar, text=tr("关闭窗口", "Close window"), command=top.destroy).pack(side="right", padx=(6, 0))
     save.pack(side="right", padx=(10, 0))
-    note.set(tr("修改勾选项后请保存。Cua 应用共享和本工具主窗口截图分别授权。",
-                "Save changes to apply them. App sharing and WBSM window snapshots use separate grants."))
+    if snapshots:
+        note.set(tr("请核对「管理范围」。选择窗口后，点「保存范围」或「启用远程管理」完成授权。",
+                    "Review Scope. After selecting windows, choose Save scope or Enable management to grant access."))
+    else:
+        note.set(tr("修改勾选项后请保存。Cua 应用共享和本工具主窗口截图分别授权。",
+                    "Save changes to apply them. App sharing and WBSM window snapshots use separate grants."))
     display()
     top.after(1000, observe)
     return top

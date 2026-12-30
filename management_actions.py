@@ -262,7 +262,10 @@ class Operations:
                 if not app_snapshots.safe_name(args["app"]):
                     raise PermissionError("Application ineligible for a snapshot request.")
             elif action != wire.APP_LIST:
-                app_snapshots.authorized(self.policy, args["grant"])
+                entry = app_snapshots.authorized(self.policy, args["grant"])
+                if (action == wire.APP_CAPTURE and entry.get("systemPicker") is True
+                        and not custom_api(self.core.read_api_server_launch_settings())):
+                    raise PermissionError("A custom API key is required for Windows picker grants.")
             return
         if action not in self.available():
             raise PermissionError("Action not available in the current Windows session or management scope.")

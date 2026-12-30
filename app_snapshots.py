@@ -15,6 +15,7 @@ import secrets
 import cua_runtime as rt
 import cua_session as cs
 from management_client import APP_ID
+from window_picker import selection
 
 MAX_GRANTS = 32
 # Exclude credentials, browsers, shells, remote desktops and security clients.
@@ -83,6 +84,15 @@ def _app_frames(handles):
 
 
 def _window(process, frames, *, for_picker=False):
+    return _check_frame(process, frames, for_picker=for_picker, system_choice=False)
+
+
+def _system_window(process, handle):
+    # Metadata only. The picker itself is the sole source of pixels for this route.
+    return _check_frame(process, [handle], for_picker=False, system_choice=True)
+
+
+def _check_frame(process, frames, *, for_picker, system_choice):
     if len(frames) != 1:
         raise RuntimeError("multiple-windows")
     handle = frames[0]
@@ -100,7 +110,11 @@ def _window(process, frames, *, for_picker=False):
             or not 0 < count < len(title)-1 or not cs.user.GetClassNameW(hwnd, cls, len(cls))):
         raise PermissionError("cannot-verify")
     restriction = cs.standard.target_restriction(process.pid)
-    if restriction:
+    if system_choice:
+        # target_restriction only returns elevated after comparing both session and SID.
+        if restriction != "elevated":
+            raise PermissionError("window-changed")
+    elif restriction:
         raise PermissionError(restriction)
     if not cs.user.IsWindowEnabled(hwnd) or cls.value == "#32770" or cs.user.GetWindow(hwnd, 4):
         raise PermissionError("dialog")
@@ -147,8 +161,8 @@ def matches_entry(saved, entry):
             and saved["windowClass"] == entry[3] and saved["titleId"] == _title_id(entry[4]))
 
 
-def candidates(*, blocked=None):
-    """Local picker only. Ineligible rows never carry a title, path or window handle."""
+def candidates(*, blocked=None, system_choices=None):
+    """Only the local picker passes a separate list for explicit OS selection."""
     def reject(name, reason):
         if blocked is not None:
             blocked.add((name, reason))
@@ -208,6 +222,14 @@ def candidates(*, blocked=None):
                 entries.append((proc, hwnd, path, cls, title))
             except (cs.psutil.Error, OSError, ValueError, RuntimeError) as exc:
                 reason = str(exc)
+                if reason == "elevated" and system_choices is not None:
+                    try:
+                        hwnd, cls, title = _system_window(proc, handle)
+                        if not key or key == _title_id(title):
+                            system_choices.append((proc, hwnd, path, cls, title))
+                            continue
+                    except (cs.psutil.Error, OSError, ValueError, RuntimeError) as failure:
+                        reason = str(failure)
                 reject(name, reason if reason in {"protected", "minimized", "hidden", "untitled", "restricted",
                                                   "dialog", "different-session", "elevated"}
                        else "cannot-verify")
@@ -227,6 +249,27 @@ def enroll(entry, revision):
     if resolve(saved, for_picker=True)[:2] != (proc, hwnd):
         raise PermissionError("window-changed")
     return saved
+
+
+def pick_system_window(parent, entry, revision):
+    """Only called from the local picker's own button. Never issued by a remote request."""
+    proc, hwnd, path, cls, title = entry
+    if (not cs.desktop_open() or not isinstance(revision, str) or revision != cs.grant_revision()
+            or not safe_name(Path(path).name) or proc.exe() != path
+            or _system_window(proc, hwnd) != (hwnd, cls, title)):
+        raise PermissionError("window-changed")
+    row = dict(id=secrets.token_hex(8), name=Path(path).name, path=path, sha256=_digest(path),
+               titleId=_title_id(title), windowClass=cls, revision=revision, paused=False,
+               exactWindow=True, systemPicker=True)
+    selection.choose(parent, row, proc, hwnd, title)
+    try:
+        if (cs.grant_revision() != revision
+                or resolve(row, verify_binary=True)[:2] != (proc, hwnd)):
+            raise PermissionError("window-changed")
+        return row
+    except Exception:
+        selection.close(row["id"])
+        raise
 
 
 def authorized(policy, grant):
@@ -271,7 +314,11 @@ def resolve(entry, *, verify_binary=False, for_picker=False):
         process, handle = found[0]
         frames = [handle]
     try:
-        hwnd, cls, title = _window(process, frames, for_picker=for_picker)
+        if entry.get("systemPicker") is True:
+            selection.verify(entry, process, frames[0])
+            hwnd, cls, title = _system_window(process, frames[0])
+        else:
+            hwnd, cls, title = _window(process, frames, for_picker=for_picker)
         if cls != entry["windowClass"] or _title_id(title) != entry["titleId"]:
             raise RuntimeError("window-changed")
         stamp = _file(entry["path"])
@@ -304,7 +351,7 @@ def summary(policy, paused, *, live=False):
                 state = "paused"
             elif live:
                 resolve(item, verify_binary=True)
-                state = "ready" if installed else "cua-not-installed"
+                state = "ready" if installed or item.get("systemPicker") is True else "cua-not-installed"
         except (ValueError, RuntimeError, OSError) as exc:
             state = str(exc) if str(exc) in STATES else "restricted"
         rows.append(dict(grant=item["id"], app=item["name"], state=state))
@@ -312,24 +359,35 @@ def summary(policy, paused, *, live=False):
 
 
 STATES = {"saved", "ready", "paused", "local-pause", "keys-changed", "window-changed", "app-changed", "elevated",
+          "picker-ended", "picker-unavailable", "picker-no-frame",
           "desktop-locked", "minimized", "hidden", "untitled", "multiple-windows", "not-open",
           "restricted", "cua-not-installed", "cua-runtime-busy", "local-cancelled", "notice-unavailable"}
 
 
 def capture(entry, authorize, notice, stop):
-    """One explicitly requested, visible, exact-window Cua read, no input or fallback."""
+    """One requested, visible window read. Never fall back to a different backend or target."""
     authorize()
     target = resolve(entry, verify_binary=True)
     process, hwnd, _ = target
-    root = rt.home()
-    if not rt.supported() or not rt.installed(root):
-        raise RuntimeError("cua-not-installed")
-
     def verify():
         authorize()
         if stop.is_set() or resolve(entry) != target:
             raise PermissionError("window-changed")
 
+    if entry.get("systemPicker") is True:
+        verify()
+        notice(entry["name"])
+        verify()
+        _, cls, title = _system_window(process, hwnd)
+        if cls != entry["windowClass"] or _title_id(title) != entry["titleId"]:
+            raise PermissionError("window-changed")
+        raw = selection.frame(entry, process, hwnd, title)
+        verify()
+        return rt.checked_window_png(raw), target
+
+    root = rt.home()
+    if not rt.supported() or not rt.installed(root):
+        raise RuntimeError("cua-not-installed")
     with rt._runtime_lock(root, usage="app"), ExitStack() as stack:
         exe = rt.executable(root)
         rt._validate(exe.parent)
