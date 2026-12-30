@@ -8,6 +8,7 @@ from tkinter import ttk, filedialog, messagebox, simpledialog
 
 import ops_store as data
 import ops_fleet as fleet
+from secret_ui import show_secret
 
 
 def stamp(value):
@@ -129,8 +130,8 @@ def keys(app,core):
         p.render(data.rows(root,"SELECT * FROM credentials ORDER BY rowid DESC"),lambda r:(
             r["name"],r["role"],r["tasks"],stamp(r["expires"]),stamp(r["last_used"]),
             t("已撤销","Revoked") if r["revoked"] else t("过期","Expired") if r["expires"]<=time.time() else t("有效","Active")))
-        p.text.set(t("需开启鉴权并设置自定义主密钥。read 查询，request 申请执行和交接，upgrade 提交升级，disk 磁盘分析与申请清理（不限定任务）。密钥只显示一次。",
-                     "Enable authentication with a custom primary key. read: query, request: approvals and handoffs, upgrade: updates, disk: disk reports and cleanup requests (no task filter). Keys shown once."))
+        p.text.set(t("需开启鉴权并设置自定义主密钥。read 查询，request 申请执行和交接，upgrade 提交升级，disk 磁盘分析与申请清理（不限定任务）。仅在新建时可查看和复制密钥。",
+                     "Enable authentication with a custom primary key. read: query, request: approvals and handoffs, upgrade: updates, disk: disk reports and cleanup requests (no task filter). View or copy a key only when creating it."))
     def create():
         settings=core.read_api_server_launch_settings()
         if not settings.get("auth_enabled") or settings.get("api_key") in (None,"","change-me-in-production"):
@@ -148,13 +149,8 @@ def keys(app,core):
             raise ValueError(t("申请执行必须指定任务 ID","Request keys require task IDs"))
         token=data.issue(root,name,role,ids,int(days))
         refresh()
-        win=tk.Toplevel(p.win)
-        win.title(t("请立即保存，关闭后无法再次查看","Save now. Not recoverable after closing."))
-        field=ttk.Entry(win,width=65)
-        field.insert(0,token)
-        field.configure(state="readonly")
-        field.pack(padx=12,pady=12)
-        ttk.Button(win,text=t("复制密钥","Copy key"),command=lambda:app._copy_to_clipboard(token)).pack(pady=8)
+        show_secret(p.win, t, t("请立即保存，关闭后无法再次查看", "Save now. Not recoverable after closing."),
+                    token, lambda: app._copy_to_clipboard(token))
     def revoke():
         key=p.one()
         if p.confirm(t("撤销后新请求立即失效。已提交的操作仍需单独审核。","Block future requests? Existing operations still require review.")+"\n"+key["name"]):

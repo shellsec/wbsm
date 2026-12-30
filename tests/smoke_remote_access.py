@@ -113,6 +113,23 @@ def check(snapshot=lambda name, window: None):
         capture("running")
         button("更多设置").invoke()
         until(lambda: visible("修复或更新") and visible("停止服务") and visible("停止新截图"))
+        button("查看密码").invoke()
+        until(lambda: visible("隐藏密码"))
+        view = root.grab_current()
+        field = next(w for w in widgets(view) if isinstance(w, ttk.Entry))
+        assert field.get() == "sample-only" and field.instate(["readonly"]) and not copies
+        button("隐藏密码").invoke()
+        assert field.cget("show") == "*"
+        view.tk.call(view.protocol("WM_DELETE_WINDOW"))
+        button("修改密码").invoke()
+        editor = root.grab_current()
+        field = next(w for w in widgets(editor) if isinstance(w, ttk.Entry))
+        assert not field.get() and field.cget("show") == "*"
+        field.insert(0, "test-only")
+        next(w for w in widgets(editor) if isinstance(w, ttk.Button) and w.cget("text")=="查看密码").invoke()
+        assert field.cget("show") == "" and field.get() == "test-only"
+        editor.destroy()
+        assert not copies
         assert all("sample-only" not in w.get("1.0","end") for w in widgets(root) if isinstance(w, tk.Text))
         capture("more")
         with patch.object(ra.browser_runtime, "toggle_captures") as toggle:
@@ -128,6 +145,7 @@ def check(snapshot=lambda name, window: None):
         load.return_value = dict(info, account="wbsm-other")
         button("复制 AI").invoke()
         until(lambda: has_label("账号已变化") and has_label("wbsm-other"))
+        assert not button("查看密码").winfo_manager()
         assert not copies
         button("复制 AI").invoke()
         until(lambda: len(copies) == 1)

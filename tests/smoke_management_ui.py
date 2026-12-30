@@ -87,6 +87,7 @@ def check(snapshot=lambda name, dialog: None):
         ra.show_remote_access(root)
         click("远程管理")
         top = button("启用远程管理").winfo_toplevel()
+        assert button("查看管理密钥").instate(["disabled"])
         notebook = next(w for w in widgets(top) if isinstance(w, ttk.Notebook))
         snapshot("manage", top)
         click("生成本机 API Key")
@@ -168,6 +169,19 @@ def check(snapshot=lambda name, dialog: None):
         click("撤销选中")
         click("启用远程管理")
         until(manager.active)
+        click("查看管理密钥")
+        view = button("隐藏密钥").winfo_toplevel()
+        entry = next(w for w in widgets(view) if isinstance(w, ttk.Entry))
+        assert entry.instate(["readonly"]) and entry.get() == manager.settings["key"]
+        assert entry.cget("show") == "" and not copies
+        click("隐藏密钥")
+        assert entry.cget("show") == "*"
+        click("查看密钥")
+        view.event_generate("<FocusOut>")
+        root.update()
+        assert entry.cget("show") == "*" and not copies
+        view.tk.call(view.protocol("WM_DELETE_WINDOW"))
+        assert root.grab_current() == top
         click("复制管理密钥")
         key = copies.pop()
         result = call(key, "status")

@@ -360,6 +360,10 @@ Copy AI Connection includes the task API process status, access scope, port, and
 2. **Access scope** defaults to **Local only** at `http://127.0.0.1:8765/mcp`. Use **Copy MCP URL** or **Open API Page**.
 3. For network access, enable authentication, save a key, change the scope and restart API/MCP. Send the key in `X-API-Key`. A unique, randomly generated key is recommended. The public default `change-me-in-production` requires explicit confirmation in Authentication settings. Anyone who can reach the service knows this key and may control tasks. Keep the API local when using it. Disk permissions are unchanged.
 
+**Check a key locally.** In **Settings → API / MCP Authentication**, click **Show key** beside the primary key. In **Remote Access → Management**, use **View key** for the active management key. Use the same toggle on the API page’s host check and in a task’s HTTP headers containing `X-API-Key`. Viewing a value does not save it or copy it to the clipboard.
+
+Under **Remote Access → More**, you can view the SSH password only if it was set or generated in the current window. In **Manage Keys**, select an entry to view the public key. WBSM does not read your SSH private key.
+
 ### Update WBSM from the controller
 
 Run the Windows single-file app and authenticated API on the target. Send a custom primary key or a separate `upgrade` key in the `X-API-Key` header. Existing approval policies apply.
@@ -436,7 +440,7 @@ Filter by `task_id`, `trigger`, `status`, `since`, `until` (Unix seconds), `limi
 
 | Entry | Workflow |
 |---|---|
-| Settings → Independent API keys | Create expiring keys by role and task, review usage, revoke separately. New tokens are displayed once. |
+| Settings → Independent API keys | Create expiring keys by role and task, review usage, revoke separately. View or copy the key before closing the creation window. Only its digest is retained. |
 | Settings → Task versions | Compare changed field names and restore an entire task list. Up to 100 previous revisions are retained. |
 | Run history → Diagnose | Compare a run against the last visible success and inspect log hints. Missing snapshots remain unknown. |
 | Run history → Artifacts | Preview by age or size. Archive selected logs, screenshots and reports with a SHA-256 manifest. Removal requires confirmation and ZIP verification. |

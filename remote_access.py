@@ -24,6 +24,7 @@ import desktop_mcp
 import cua_session
 import cua_ui
 from managed_dialog import ManagedDialog
+from secret_ui import SecretField, show_secret
 
 
 def _desktop_mcp_root():
@@ -977,6 +978,11 @@ def show_remote_access(parent, get_public_ip=lambda: None, *, get_task_api=None,
             parent=dialog,
         )
 
+    def view_current_password():
+        if current_password:
+            show_secret(dialog, tr, tr("当前 SSH 密码", "Current SSH password"), current_password,
+                        copy_current_password, password=True, revealed=True)
+
     def current_handoff(info):
         selected_route = tailscale if use_tailscale.get() else None
         if selected_route and selected_route.get("status") != "ready":
@@ -1202,6 +1208,11 @@ def show_remote_access(parent, get_public_ip=lambda: None, *, get_task_api=None,
         enable.state(["!disabled"])
         for control in (disable, change_account, change_password, copy_password):
             control.state(["!disabled"] if connection else ["disabled"])
+        if connection and current_password:
+            view_password.pack(side="left", before=copy_password, padx=4)
+            view_password.state(["!disabled"])
+        else:
+            view_password.pack_forget()
         import_key.state(["!disabled"] if connection else ["disabled"])
         grant_directory.state(["!disabled"] if connection else ["disabled"])
         refresh_service.state(["!disabled"])
@@ -1229,7 +1240,7 @@ def show_remote_access(parent, get_public_ip=lambda: None, *, get_task_api=None,
             request["startWithApp"] = start_with_app.get()
         for control in (
             enable, disable, change_account, change_password, import_key,
-            copy_button, copy_account, copy_password, copy_ssh, startup,
+            copy_button, copy_account, view_password, copy_password, copy_ssh, startup,
             start_service, stop_service, restart_service, refresh_service, ssh_audit_button,
             uninstall_ssh, change_port, forward_button, target_button, grant_directory, browser_button, repair_browser, browser_zip_button, browser_remove_button,
             browser_toggle_button,
@@ -1710,6 +1721,7 @@ def show_remote_access(parent, get_public_ip=lambda: None, *, get_task_api=None,
                 editor.destroy()
                 start("key-revoke-all", account=connection["account"])
 
+        preview = tk.Text(editor, width=70, height=4, wrap="char", state="disabled")
         actions = ttk.Frame(editor)
         actions.pack(fill="x", padx=8, pady=(0, 8))
         ttk.Button(actions, text="导入公钥 / Import Key", command=import_key).pack(side="left")
@@ -1726,20 +1738,41 @@ def show_remote_access(parent, get_public_ip=lambda: None, *, get_task_api=None,
         revoke_all_button.pack(side="left", padx=(0, 6))
         if not keys:
             revoke_all_button.state(["disabled"])
+        def toggle_public_key(event=None):
+            if event and not table.identify_row(event.y):
+                return
+            selected = table.selection()
+            public_key = keys_by_row[selected[0]].get("publicKey") if selected else None
+            if preview.winfo_manager() or not public_key:
+                preview.pack_forget()
+                view_key.configure(text=tr("查看公钥", "View public key"))
+                return
+            preview.configure(state="normal")
+            preview.delete("1.0", "end")
+            preview.insert("1.0", public_key)
+            preview.configure(state="disabled")
+            preview.pack(fill="x", before=actions, padx=8, pady=(0, 8))
+            view_key.configure(text=tr("隐藏公钥", "Hide public key"))
+
+        view_key = ttk.Button(actions, text=tr("查看公钥", "View public key"), command=toggle_public_key)
+        view_key.pack(side="left", padx=(0, 6))
         copy_key = ttk.Button(actions, text="复制公钥 / Copy Public Key", command=copy_selected_key)
         copy_key.pack(side="left")
         copy_key_ai = ttk.Button(actions, text="复制公钥给 AI / Copy Key for AI", command=copy_key_for_ai)
         copy_key_ai.pack(side="left", padx=6)
 
         def update_key_actions(event=None):
+            if preview.winfo_manager():
+                toggle_public_key()
             selected = table.selection()
             revoke.state(["!disabled"] if selected else ["disabled"])
             can_copy = selected and keys_by_row[selected[0]].get("publicKey")
-            for button in (copy_key, copy_key_ai):
+            for button in (view_key, copy_key, copy_key_ai):
                 button.state(["!disabled"] if can_copy else ["disabled"])
 
         update_key_actions()
         table.bind("<<TreeviewSelect>>", update_key_actions)
+        table.bind("<Double-Button-1>", toggle_public_key)
 
     def select_public_key(draft=None, error=None):
         editor = tk.Toplevel(dialog)
@@ -1795,8 +1828,12 @@ def show_remote_access(parent, get_public_ip=lambda: None, *, get_task_api=None,
         editor.transient(dialog)
         editor.grab_set()
         ttk.Label(editor, text=title).pack(anchor="w", padx=10, pady=(10, 2))
-        entry = ttk.Entry(editor, width=34, show="*" if action == "password" else "")
-        entry.pack(fill="x", padx=10, pady=(0, 8))
+        if action == "password":
+            field_widget = SecretField(editor, tr, password=True, width=34)
+            entry = field_widget.entry
+        else:
+            entry = field_widget = ttk.Entry(editor, width=34)
+        field_widget.pack(fill="x", padx=10, pady=(0, 8))
         actions = ttk.Frame(editor)
         actions.pack(fill="x", padx=10, pady=(0, 10))
 
@@ -1909,6 +1946,7 @@ def show_remote_access(parent, get_public_ip=lambda: None, *, get_task_api=None,
     copy_password = ttk.Button(
         credentials, text=tr("复制密码", "Copy Password"), command=copy_current_password,
     )
+    view_password = ttk.Button(credentials, text=tr("查看密码", "Show password"), command=view_current_password)
     copy_ssh = ttk.Button(credentials, text=tr("复制 SSH 命令", "Copy SSH"), command=copy_ssh_command)
     copy_button = ttk.Button(copy_bar, text=tr("复制 AI 接入信息", "Copy AI Connection"), command=copy_connection)
     for button in (copy_account, copy_password, copy_ssh, copy_button):

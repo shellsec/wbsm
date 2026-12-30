@@ -19,6 +19,7 @@ from management_actions import (Operations, approved_directory, approved_targets
 import cua_session
 import remote_access as ra
 from managed_dialog import ManagedDialog
+from secret_ui import show_secret
 
 
 class Management:
@@ -409,7 +410,8 @@ def show(manager, parent, account, tr, changed):
                   "keys-changed": tr("SSH 公钥需复核", "Recheck SSH keys")
                   }.get(observed["window"], tr("SSH 主窗口未授权", "No SSH window grant"))
         title.set(f"{account}   ·   {state}   ·   {window}   ·   {manager.store.instance[:10]}")
-        copy.state(["!disabled"] if manager.active() else ["disabled"])
+        for control in (view, copy):
+            control.state(["!disabled"] if key_available() else ["disabled"])
         off.state(["!disabled"] if manager.settings or manager.fault else ["disabled"])
         rotate.state(["!disabled"] if manager.settings else ["disabled"])
         save.configure(text=tr("保存范围", "Save scope") if manager.settings else tr("启用远程管理", "Enable management"))
@@ -487,8 +489,16 @@ def show(manager, parent, account, tr, changed):
             note.set(str(exc))
             display()
 
+    def key_available():
+        return manager.active() and manager.settings and manager.settings.get("account") == account
+
+    def view_key():
+        if key_available():
+            show_secret(top, tr, tr("管理密钥", "Management key"), manager.settings["key"],
+                        copy_key, revealed=True)
+
     def copy_key():
-        if manager.active() and manager.settings["account"] == account:
+        if key_available():
             copy_value(manager.settings["key"])
             note.set(tr("管理密钥已复制。请存入控制端的安全环境变量，勿粘贴到聊天。", "Copied. Use a secret environment variable. Do not paste into chat."))
 
@@ -505,11 +515,12 @@ def show(manager, parent, account, tr, changed):
             except OSError as exc:
                 note.set(str(exc))
 
+    view = ttk.Button(bar, text=tr("查看管理密钥", "View key"), command=view_key)
     copy = ttk.Button(bar, text=tr("复制管理密钥", "Copy key"), command=copy_key)
     rotate = ttk.Button(bar, text=tr("重置密钥", "Reset key"), command=lambda: apply(True))
     off = ttk.Button(bar, text=tr("停用管理并作废密钥", "Disable and revoke key"), command=disable)
     save = ttk.Button(bar, command=apply)
-    for btn in (copy, rotate, off):
+    for btn in (view, copy, rotate, off):
         btn.pack(side="left", padx=(0, 6))
     ttk.Button(bar, text=tr("关闭窗口", "Close window"), command=top.destroy).pack(side="right", padx=(6, 0))
     save.pack(side="right", padx=(10, 0))

@@ -43,6 +43,7 @@ import update_receipts
 import schedule_engine, schedule_runtime, schedule_ui
 from task_features import FEATURE_FIELDS, migrate_items, parse_codes, link_ids, validate_links, environment_vars, merge_task_items
 from task_feature_ui import TaskFeatureMixin
+from secret_ui import HeaderField, SecretField
 from ui_language import (LANGUAGE_OPTIONS, detect_system_language, load_ui_catalogs,
                          normalize_language_preference, translate_inline)
 
@@ -3850,7 +3851,10 @@ class AddEditDialog(tk.Toplevel):
         self.combo_http_method.pack(anchor=tk.W)
         self.btn_fill_local_api.pack(anchor=tk.W, pady=(4, 0))
         ttk.Label(self._http_opts_frame, text=self._lang["label_http_headers"], wraplength=160).grid(row=1, column=0, sticky=tk.NW, padx=(0, 6), pady=2)
-        ttk.Entry(self._http_opts_frame, textvariable=self.var_http_headers, width=50).grid(row=1, column=1, sticky=tk.EW, padx=4, pady=2)
+        self.header_field = HeaderField(self._http_opts_frame,
+                                        lambda zh, en: translate_inline(self._current_language, zh, en),
+                                        self.var_http_headers)
+        self.header_field.grid(row=1, column=1, sticky=tk.EW, padx=4, pady=2)
         add_hint(self._http_opts_frame, 2, self._lang["hint_http_headers"])
         row += 1
         ttk.Label(tab_basic, text=self._lang["label_work_dir"]).grid(row=row, column=0, sticky=tk.W, padx=6, pady=4)
@@ -4757,6 +4761,7 @@ class AddEditDialog(tk.Toplevel):
                 self._on_task_type_changed()
         self.var_http_method.set(api_http_method_for_url(url))
         auth_on = bool(call.get("auth_enabled"))
+        self.header_field.hide()
         self.var_http_headers.set(ensure_api_key_header_line(
             self.var_http_headers.get(),
             call.get("api_key") or "",
@@ -8394,9 +8399,14 @@ class BatchManagerApp(TaskFeatureMixin):
         ttk.Checkbutton(frame, text=self._task_text("启用鉴权", "Require API key"),
                         variable=enabled).pack(anchor="w")
         ttk.Label(frame, text="API Key").pack(anchor="w", pady=(8, 0))
-        ttk.Entry(frame, textvariable=key, show="*", width=46).pack(fill="x")
+        field = SecretField(frame, self._task_text, textvariable=key, width=46)
+        field.pack(fill="x")
         buttons = ttk.Frame(frame)
         buttons.pack(fill="x", pady=(8, 0))
+
+        def generate_key():
+            field.hide()
+            key.set(token_urlsafe(32))
 
         def copy_key():
             if key.get():
@@ -8437,8 +8447,7 @@ class BatchManagerApp(TaskFeatureMixin):
                 "Settings saved. They apply on the next API / MCP start. Restart the running service to apply them."),
                 parent=self.root)
 
-        ttk.Button(buttons, text=self._task_text("随机生成", "Generate"),
-                   command=lambda: key.set(token_urlsafe(32))).pack(side="left")
+        ttk.Button(buttons, text=self._task_text("随机生成", "Generate"), command=generate_key).pack(side="left")
         ttk.Button(buttons, text=self._task_text("复制", "Copy"), command=copy_key).pack(side="left", padx=5)
         ttk.Button(buttons, text=self._task_text("保存", "Save"), command=save).pack(side="right")
 

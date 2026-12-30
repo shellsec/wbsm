@@ -105,7 +105,7 @@ from pathlib import Path
 try:
     from version import __version__
 except ImportError:
-    __version__ = "1.3.104"
+    __version__ = "1.3.105"
 
 ROOT = Path(__file__).resolve().parent
 # 主程序：有 main.py 时用当前 Python 跑 CLI，避免拉起需 UAC 的 GUI exe（WinError 740）
@@ -1665,7 +1665,9 @@ DOCS_HTML = r"""<!DOCTYPE html>
   .example{background:#0f3460;border:1px solid var(--line);border-radius:6px;padding:12px;margin:6px 0 10px;font-family:ui-monospace,Consolas,monospace;white-space:pre-wrap;font-size:13px;color:#a8e6cf;word-break:break-all}
   .note{color:var(--warn);margin:6px 0}
   .hint{color:var(--muted);font-size:13px}
-  .diag-key{background:var(--bg);color:var(--text);border:1px solid var(--line);border-radius:6px;padding:6px 8px;min-width:12rem}
+  .diag-key-field{display:flex;gap:8px;max-width:100%}
+  .diag-key-field .btn{white-space:nowrap}
+  .diag-key{background:var(--bg);color:var(--text);border:1px solid var(--line);border-radius:6px;padding:6px 8px;width:12rem;min-width:0}
   .diag-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:8px}
   .diag-metric{border:1px solid var(--line);border-radius:6px;padding:8px}
   .diag-table{overflow-x:auto}
@@ -1685,7 +1687,10 @@ DOCS_HTML = r"""<!DOCTYPE html>
   <p class="hint">读取目标机的资源、服务、监听端口和任务状态。开发机的实际连通性需另行验证。</p>
   <form id="diagForm" class="row">
     <label for="diagKey">API 密钥</label>
-    <input id="diagKey" class="diag-key" type="password" required autocomplete="off">
+    <span class="diag-key-field">
+      <input id="diagKey" class="diag-key" type="password" required autocomplete="off" spellcheck="false" autocapitalize="off" autocorrect="off">
+      <button id="diagKeyToggle" class="btn" type="button" aria-controls="diagKey">查看密钥</button>
+    </span>
     <button id="diagRefresh" class="btn" type="submit">刷新体检</button>
     <button id="diagCopy" class="btn" type="button" disabled>复制报告</button>
     <span id="diagCopied" class="hint" role="status"></span>
@@ -1841,6 +1846,7 @@ document.getElementById("sshEnrollmentCard").hidden = !CFG.sshEnrollmentEnabled;
 function setupDiagnostics(){
   const form = document.getElementById("diagForm");
   const key = document.getElementById("diagKey");
+  const keyToggle = document.getElementById("diagKeyToggle");
   const refresh = document.getElementById("diagRefresh");
   const copy = document.getElementById("diagCopy");
   const status = document.getElementById("diagStatus");
@@ -1902,13 +1908,24 @@ function setupDiagnostics(){
     const errors = Object.entries(data.errors || {});
     if(errors.length) table("采集异常", ["项目", "原因"], errors);
   }
+  function setKeyVisible(visible){
+    key.type = visible ? "text" : "password";
+    keyToggle.textContent = visible ? "隐藏密钥" : "查看密钥";
+  }
+  keyToggle.addEventListener("click", () => setKeyVisible(key.type === "password"));
+  document.addEventListener("visibilitychange", () => {
+    if(document.hidden) setKeyVisible(false);
+  });
+  window.addEventListener("pagehide", () => setKeyVisible(false));
   if(!CFG.authEnabled){
     refresh.disabled = true;
     key.disabled = true;
+    keyToggle.disabled = true;
     status.textContent = "请先启用 API 鉴权。";
   }
   form.addEventListener("submit", async event => {
     event.preventDefault();
+    setKeyVisible(false);
     const credential = key.value.trim();
     if(!CFG.authEnabled || !credential || refresh.disabled) return;
     refresh.disabled = true;

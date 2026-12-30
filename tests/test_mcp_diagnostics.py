@@ -113,6 +113,66 @@ class MCPDiagnosticsTests(unittest.TestCase):
         self.assertNotIn('private-test-secret', html)
         self.assertIn('YOUR_API_KEY', html)
 
+    def test_diagnostics_key_visibility(self):
+        try:
+            from playwright.sync_api import sync_playwright
+        except ImportError:
+            self.skipTest("Optional Playwright browser test")
+
+        with sync_playwright() as web:
+            if not Path(web.chromium.executable_path).is_file():
+                self.skipTest("Playwright Chromium is unavailable")
+            browser = web.chromium.launch()
+            page = browser.new_page(viewport={"width": 360, "height": 720})
+            config = {"authEnabled": False}
+            requests = []
+
+            def mock_diagnostics(route):
+                requests.append(route.request.headers.get("x-api-key"))
+                route.fulfill(json={})
+
+            page.route("**/*", lambda route: route.abort())
+            page.route("**/host/diagnostics", mock_diagnostics)
+            page.route("http://127.0.0.1/", lambda route: route.fulfill(
+                content_type="text/html", body=api.DOCS_HTML.replace("__CFG_JSON__", json.dumps(config))
+            ))
+            page.goto("http://127.0.0.1/")
+            key = page.locator("#diagKey")
+            toggle = page.locator("#diagKeyToggle")
+            self.assertTrue(key.is_disabled())
+            self.assertTrue(toggle.is_disabled())
+            config["authEnabled"] = True
+            page.reload()
+            self.assertEqual(key.get_attribute("type"), "password")
+            self.assertEqual(key.input_value(), "")
+            key.fill("test-key")
+            for action in ("click", "visibilitychange", "pagehide", "submit"):
+                with self.subTest(action=action):
+                    self.assertEqual(toggle.inner_text(), "查看密钥")
+                    toggle.click()
+                    self.assertEqual(key.get_attribute("type"), "text")
+                    self.assertEqual(toggle.inner_text(), "隐藏密钥")
+                    self.assertEqual(requests, [])
+                    if action == "click":
+                        toggle.click()
+                    elif action == "visibilitychange":
+                        page.evaluate("""() => {
+                            Object.defineProperty(document, 'hidden', {value:true, configurable:true});
+                            document.dispatchEvent(new Event('visibilitychange'));
+                            delete document.hidden;
+                        }""")
+                    elif action == "pagehide":
+                        page.evaluate("window.dispatchEvent(new Event('pagehide'))")
+                    else:
+                        key.press("Enter")
+                        page.wait_for_selector("#diagCopy:enabled")
+                    self.assertEqual(key.get_attribute("type"), "password")
+                    self.assertEqual(toggle.inner_text(), "查看密钥")
+                    self.assertEqual(key.input_value(), "test-key")
+            self.assertEqual(requests, ["test-key"])
+            self.assertNotIn("test-key", page.content())
+            browser.close()
+
     def test_name_collision_does_not_leak_another_log(self):
         items = [{'id': 1, 'name': 'same?'}, {'id': 2, 'name': 'same*'}]
         with self.assertRaises(ValueError):

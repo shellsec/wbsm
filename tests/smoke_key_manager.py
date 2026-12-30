@@ -41,7 +41,9 @@ if __name__=="__main__":
     with patch.object(ra,"_load_connection_info",return_value=info),patch.object(ra,"_service_status",return_value="Running"), \
          patch.object(ra,"_detect_tailscale",return_value={"status":"missing"}), \
          patch.object(ra,"_configure",side_effect=[{"error":"test load failure"},{"error":"test cancellation"},
-                  dict(info,importedKeyFingerprint="test")]) as run:
+                  dict(info,importedKeyFingerprint="test"),
+                  {"keys":[{"fingerprint":"test","publicKey":"ssh-ed25519 AAAA smoke"},
+                           {"fingerprint":"no-public-value"}]}]) as run:
         ra.show_remote_access(root)
         wait()
         click("管理公钥")
@@ -55,5 +57,19 @@ if __name__=="__main__":
         assert entry().get("1.0","end-1c")==draft
         click("导入 / Import")
         assert run.call_count==3 and run.call_args.args[0]["publicKey"]==draft
+        click("管理公钥")
+        click("读取公钥")
+        editor=root.grab_current()
+        table=next(w for w in widgets(editor) if isinstance(w,ttk.Treeview))
+        table.selection_set(table.get_children()[0])
+        wait()
+        click("查看公钥")
+        preview=next(w for w in widgets(editor) if isinstance(w,tk.Text))
+        assert preview.get("1.0","end-1c")==draft and preview.winfo_manager()
+        table.selection_set(table.get_children()[1])
+        wait()
+        assert not preview.winfo_manager()
+        assert next(w for w in widgets(editor) if isinstance(w,ttk.Button)
+                    and w.cget("text")=="查看公钥").instate(["disabled"])
         print("Tk key manager: open, failed read, import, cancel and retry OK")
     root.destroy()
