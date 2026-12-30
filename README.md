@@ -266,8 +266,8 @@ python .\remote_cli.py office --manage status
 以 Sublime Text 为例。目标机先启用远程管理、SSH 和已鉴权的本机 API。两端均使用本版 `wbsm-operations` 包。申请人使用已登记的运维账号别名 `office`，审批人使用运行 WBSM 的 Windows 桌面所有者的独立 SSH 别名 `owner`。两者须指向同一台已核验的主机和实例。审批人的 Windows 账号必须已有独立的 SSH 登录权限，不能和运维账号共用 Windows 身份。没有该登录时只能使用原有本机授权。升级不创建账号、不导入公钥、不放宽 SSH 访问策略。
 
 1. 申请人在控制端运行 `python remote_cli.py office --request-app-snapshot sublime_text.exe`。客户端对本机回环接口 `POST /remote-access/desktop/apps/requests` 提交程序文件名和一次性 SSH 凭证。`202 pending` 表示已受理，尚无截图权限。申请不返回窗口标题或画面，10 分钟后或管理通道重启时过期。
-2. 桌面所有者在自己的控制端终端运行 `python approve_app.py owner <申请编号> --instance <已核验的实例号>`，核对主机、运维账号、唯一可见窗口的标题和程序 SHA-256，按提示确认。拒绝时加 `--deny`。窗口变化、同名窗口不唯一、应用受限或已有授权时不会新增权限。审批不使用 API 密钥或管理密钥，运维账号不能自行批准。
-3. 批准后运行 `python remote_cli.py office --app-screenshot sublime_text.exe sublime.png`。同一授权重启后仍有效，无需逐次审批。每次取图仍有本机取消提示。
+2. 桌面所有者可在控制端运行 `python approve_app.py owner <申请编号> --instance <已核验的实例号> --via-api`。使用独立的所有者 SSH 登录和自定义主密钥 `WBSM_API_KEY`。核对主机、申请账号、窗口标题及程序 SHA-256 后，在自己的终端确认。工具通过目标机回环接口 `POST /remote-access/desktop/apps/requests/{id}/approve` 提交。所有者凭证限该次审阅，30 秒内有效，仅可使用一次。自定义端口可加 `--api-port`。省略 `--via-api` 可沿用所有者 SSH 审批，拒绝申请时使用 `--deny`。运维账号、API 密钥或管理密钥均不能单独批准。
+3. 批准后运行 `python remote_cli.py office --app-screenshot sublime_text.exe sublime.png`。同一授权重启后仍有效，无需逐次审批。每次取图仍有本机取消提示。若提示应用以管理员身份运行，请先保存工作，再在普通用户桌面以非管理员身份打开目标程序。给 WBSM 提权不会让管理员窗口变为可截图。
 4. 所有者可用 `python approve_app.py owner --revoke <授权编号> --instance <已核验的实例号>` 撤销控制端批准的授权。本机授权仍在原界面管理。操作记录不保存窗口标题、审批挑战值或图片。
 
 仅使用可信来源核对实例号。若旧别名未登记实例，申请时可显式传入 `--instance`，不会改写别名。日常截图请使用包含实例号的最新接入信息登记别名。

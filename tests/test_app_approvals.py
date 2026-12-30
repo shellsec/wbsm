@@ -6,6 +6,7 @@ from unittest.mock import Mock, patch
 
 import app_approvals as approval
 import app_snapshots as apps
+import management_client as wire
 
 
 class AppApprovalsTests(unittest.TestCase):
@@ -130,6 +131,50 @@ class AppApprovalsTests(unittest.TestCase):
             self.review()
         self.save.assert_not_called()
         self.candidates.assert_not_called()
+
+    def test_elevated_status_is_reported_to_owner_only(self):
+        def elevated(*, blocked):
+            blocked.add((self.name, "elevated"))
+            return []
+        self.candidates.side_effect = elevated
+        self.assertEqual(self.request()["state"], "pending")
+        self.candidates.assert_not_called()
+        with self.assertRaisesRegex(PermissionError, "^app-elevated$"):
+            self.review()
+        self.save.assert_not_called()
+
+    def test_api_consent_is_bound_to_review_and_expires(self):
+        self.request()
+        issue = lambda challenge: self.queue.owner_consent(self.policy, self.ident, challenge, "1"*20)
+        def consume(key):
+            return self.queue.take_consent(self.ident, wire.sign(key, b"consent:", {"id": self.ident}))
+        with self.assertRaises(PermissionError):
+            issue("b"*32)
+        challenge = self.review()["challenge"]
+        first = issue(challenge)
+        self.assertNotIn(first, repr(self.queue._pending))
+        with self.assertRaises(PermissionError):
+            issue(challenge)
+        self.monotonic.return_value += 30
+        with self.assertRaises(PermissionError):
+            consume(first)
+        second = issue(self.review()["challenge"])
+        challenge = self.review()["challenge"]
+        with self.assertRaises(PermissionError):
+            consume(second)
+        current = issue(challenge)
+        with self.assertRaises(PermissionError):
+            consume(first)
+        proof, decision = consume(current)
+        self.assertEqual(proof, current)
+        self.assertNotEqual(proof, first)
+        self.assertNotEqual(decision, challenge)
+        with self.assertRaises(PermissionError):
+            consume(current)
+        self.digest.return_value = "a"*64
+        with self.assertRaisesRegex(PermissionError, "^window-changed$"):
+            self.approve(decision)
+        self.save.assert_not_called()
 
     def test_review_declines_ambiguous_paths_blocked_sibling_and_minimized(self):
         self.request()

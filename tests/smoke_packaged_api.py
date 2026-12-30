@@ -67,6 +67,10 @@ def run(binary, root):
                     time.sleep(.1)
             print("server",version,flush=True)
             call("/list",expected=401,key="invalid")
+            approve="/remote-access/desktop/apps/requests/"+("a"*32)+"/approve"
+            call(approve, {}, expected=401, key="invalid")
+            call(approve, {}, expected=403)
+            print("packaged owner approval requires independent consent",flush=True)
             assert len(call("/list"))==3
             assert call("/status?id=2")==call("/status?id_or_name=example2")
             args={"ids":[3,1,99]}

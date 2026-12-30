@@ -27,6 +27,9 @@ WINDOW_CAPTURE = "desktop.wbsm.screenshot"
 SSH_WINDOW_CAPTURE = "desktop.wbsm.ssh"
 WINDOW_ACTIONS = (WINDOW_CAPTURE, SSH_WINDOW_CAPTURE)
 WINDOW_TICKET = re.compile(r"wbsm-w1-([a-f0-9]{20})-([A-Za-z0-9_-]{43})")
+OWNER_CONSENT = re.compile(r"wbsm-o1-([a-f0-9]{20})-[A-Za-z0-9_-]{43}")
+OWNER_APPLY_PREFIX = b"wbsm-apply-consent-v1:"
+OWNER_APPLY = "desktop.apps.approve"
 WINDOW_ISSUE = b"wbsm-ssh-window-v1"
 WINDOW_CHECK = b"wbsm-ssh-window-check-v1"
 WINDOW_SWITCHES = {
@@ -305,6 +308,22 @@ def _window_image(key, ident, app=None):
     raise TimeoutError("Window response timed out.")
 
 
+def _apply_owner_consent(root, payload):
+    # Dedicated local EXE bridge. No generic management commands, grants,
+    # window handles or application names are accepted here.
+    key, ident = payload["key"], payload["id"]
+    consent = OWNER_CONSENT.fullmatch(key) if isinstance(key, str) else None
+    if (not consent or consent[1] != instance_id(root)
+            or set(payload) != {"key", "id", "action"} or payload["action"] != OWNER_APPLY
+            or not isinstance(ident, str) or not IDENT.fullmatch(ident)):
+        raise PermissionError("Invalid owner consent.")
+    record = OWNER_APPLY_PREFIX + ident.encode("ascii") + b":" + sign(key, b"consent:", {"id": ident})
+    reply = _window_exchange(consent[1], record, 15)
+    if reply == b"denied":
+        raise PermissionError("Invalid or expired owner consent.")
+    return verify(key, b"consent-result:", reply)
+
+
 def local_worker(root, stdin, stdout):
     """Consume credentials only through a private child stdin, never argv."""
     try:
@@ -313,6 +332,10 @@ def local_worker(root, stdin, stdout):
         ticket = WINDOW_TICKET.fullmatch(key) if isinstance(key, str) else None
         if ticket and payload.get("action") not in (WINDOW_CAPTURE, *WINDOW_CONTROLS, *APP_ACTIONS):
             raise PermissionError("Invalid window ticket scope.")
+        if payload.get("action") == OWNER_APPLY:
+            data = _apply_owner_consent(root, payload)
+            print(json.dumps(data, ensure_ascii=True), file=stdout, flush=True)
+            return 0
         if (ticket[1] if ticket else key_instance(key)) != instance_id(root):
             raise PermissionError("The management key belongs to another instance.")
         if payload["action"] in (WINDOW_CAPTURE, *WINDOW_CONTROLS):

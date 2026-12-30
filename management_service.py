@@ -162,6 +162,7 @@ def _account_peer(pipe, expected_sid, *, separate_session=False):
 _OWNER_RECORD = re.compile(
     rb"wbsm-owner-(?:(review|deny)-v1:([0-9a-f]{32})|approve-v1:([0-9a-f]{32}):([0-9a-f]{32})|revoke-v1:([0-9a-f]{16}))"
 )
+_OWNER_CONSENT = re.compile(rb"wbsm-owner-consent-v1:([0-9a-f]{32}):([0-9a-f]{32})")
 
 
 def _owner_peer(pipe, delegate_sid):
@@ -429,12 +430,28 @@ class Service:
         return key.encode("ascii")
 
     def handle(self, record, *, pipe=None):
+        if record.startswith(wire.OWNER_APPLY_PREFIX):
+            with self.lock:
+                return self._apply_consent(record[len(wire.OWNER_APPLY_PREFIX):], pipe)
         if record.startswith(b"wbsm-owner-"):
             match = _OWNER_RECORD.fullmatch(record)
-            if not match or not _owner_peer(pipe, self.sid):
+            consent = _OWNER_CONSENT.fullmatch(record)
+            if not (match or consent) or not _owner_peer(pipe, self.sid):
                 return b"denied"
             with self.lock:
-                result = self._owner_decision(match)
+                if consent:
+                    try:
+                        if self.stopped.is_set() or not self._save_apps:
+                            return b"denied"
+                        self.ops.check_identity()
+                        self.ops.validate(wire.APP_LIST, {})
+                        proof = self._app_requests.owner_consent(
+                            self.ops.policy, consent[1].decode(), consent[2].decode(), wire.key_instance(self.key))
+                        result = {"proof": proof}
+                    except (ValueError, RuntimeError, OSError, KeyError):
+                        return b"denied"
+                else:
+                    result = self._owner_decision(match)
             return json.dumps(result, ensure_ascii=True, separators=(",", ":")).encode("ascii")
         if record.startswith(wire.APP_REQUEST_PREFIX):
             name = record[len(wire.APP_REQUEST_PREFIX):].decode("ascii", errors="replace")
@@ -503,12 +520,28 @@ class Service:
             reply = wire.sign(key, b"response:", dict(error(413, "Use a smaller result page."), nonce=nonce))
         return reply
 
+    def _apply_consent(self, record, pipe):
+        """Only the same-instance EXE worker can deliver a reviewed owner decision."""
+        target, _, signed = record.partition(b":")
+        if not re.fullmatch(rb"[a-f0-9]{32}", target) or not _window_peer(pipe):
+            return b"denied"
+        ident = target.decode("ascii")
+
+        try:
+            proof, challenge = self._app_requests.take_consent(ident, signed)
+        except (OSError, ValueError, RuntimeError, RecursionError):
+            return b"denied"
+        result = self._record_owner_decision("approve", ident, challenge)
+        return wire.sign(proof, b"consent-result:", result)
+
     def _owner_decision(self, match):
-        """One OS-authenticated owner decision, never available to API or key RPCs."""
+        """Direct decisions require an independently authenticated owner login."""
         op, request_id, approve_id, challenge, revoke_id = (
             item.decode("ascii") if item else None for item in match.groups())
         op = op or ("revoke" if revoke_id else "approve")
-        target = request_id or approve_id or revoke_id
+        return self._record_owner_decision(op, request_id or approve_id or revoke_id, challenge)
+
+    def _record_owner_decision(self, op, target, challenge):
         if self.stopped.is_set() or not self._save_apps:
             return {"error": "owner-unavailable"}
         if (self.active or self._frame) and op not in ("deny", "revoke"):
@@ -519,7 +552,7 @@ class Service:
         try:
             self.ops.check_identity()
             with closing(sqlite3.connect(self.db, timeout=.5)) as db, db:
-                if request_id or approve_id:
+                if op != "revoke":
                     prior = self._find(db, target)
                     if not prior or prior[1:3] != (wire.APP_REQUEST, "succeeded"):
                         return {"error": "request-unavailable"}
@@ -537,6 +570,8 @@ class Service:
                         reason = "request-unavailable"
                     elif code in {"enrollment-changed", "already-granted", "grant-limit", "invalid-grant"}:
                         reason = "authorization-changed"
+                    elif code == "app-elevated" and op == "review":
+                        reason = "app-elevated"
                     elif code in {"app-unavailable", "window-unavailable", "window-changed",
                                   "ambiguous-or-restricted", "inventory-unavailable", "unsafe-title"}:
                         reason = "window-unavailable"

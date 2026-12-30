@@ -621,6 +621,7 @@ def _app_screenshot_grant(args, profile, selector):
     if state != "ready":
         hint = {
             "not-open": "The approved window is not open. Ask the desktop owner to open it.",
+            "elevated": "The app is running as administrator. Save work and reopen it in a standard Windows session. Elevating WBSM will not help.",
             "multiple-windows": "Multiple application windows match. Ask the desktop owner to check the approved window.",
             "desktop-locked": "Ask the desktop owner to unlock the desktop.",
             "hidden": "Ask the desktop owner to show the approved window.",

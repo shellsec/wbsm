@@ -118,6 +118,12 @@ class ListenerRecoveryTests(unittest.TestCase):
             self.assertEqual(kernel.CloseHandle.call_count, 3)
 
     def test_controller_approval_separates_owner_and_ssh_and_preserves_scope(self):
+        self._controller_approval(via_api=False)
+
+    def test_consent_api_requires_owner_and_applies_only_once(self):
+        self._controller_approval(via_api=True)
+
+    def _controller_approval(self, *, via_api):
         import management_client as wire
         import app_approvals
         manager = self.start()
@@ -155,7 +161,20 @@ class ListenerRecoveryTests(unittest.TestCase):
             approve = f"wbsm-owner-approve-v1:{ident}:{challenge}".encode()
             self.assertEqual(server.handle(approve, pipe=10), b"denied")
             self.assertNotIn("appSnapshots", self.store.read())
-            reply = json.loads(server.handle(approve, pipe=20))
+            if via_api:
+                consent = approve.replace(b"owner-approve", b"owner-consent")
+                for pipe in (10, 30):
+                    self.assertEqual(server.handle(consent, pipe=pipe), b"denied")
+                self.assertEqual(server.handle(consent[:-32] + b"0"*32, pipe=20), b"denied")
+                token = json.loads(server.handle(consent, pipe=20))["proof"]
+                self.assertRegex(token, wire.OWNER_CONSENT)
+                self.assertEqual(server.handle(consent, pipe=20), b"denied")
+                self.assertIn("error", json.loads(server.handle(approve, pipe=20)))
+                self.assertNotIn("appSnapshots", self.store.read())
+                reply = self._apply_through_api(server, token, ident)
+                self.assertNotIn(token.encode(), self.store.database.read_bytes())
+            else:
+                reply = json.loads(server.handle(approve, pipe=20))
             self.assertEqual(reply, dict(state="approved", requestId=ident, grant=row["id"]))
             self.assertIn("error", json.loads(server.handle(approve, pipe=20)))
             self.assertEqual(manager.settings, self.store.read())
@@ -178,6 +197,38 @@ class ListenerRecoveryTests(unittest.TestCase):
             self.assertIn("error", json.loads(server.handle(revoke, pipe=20)))
             self.assertNotIn(b"Fixture title",self.store.database.read_bytes())
             self.assertNotIn(challenge.encode(),self.store.database.read_bytes())
+
+    def _apply_through_api(self, server, token, ident):
+        import asyncio
+        import io
+        import subprocess
+        import management_client as wire
+        import WindowsBatchScriptManager_api_server as api
+        if __package__:
+            from .test_api_performance import request, KEY
+        else:
+            from test_api_performance import request, KEY
+        root = self.core.CONFIG_PATH.parent
+        def worker(cmd, *, input, **options):
+            out = io.StringIO()
+            wire.local_worker(root, io.StringIO(input.decode()), out)
+            return subprocess.CompletedProcess(cmd, 0, out.getvalue().encode())
+        with patch.multiple(api, ROOT=root, MAIN_SCRIPT=root/"main.py", MAIN_EXE=root/"wbsm.exe",
+                            API_KEY=KEY, DISABLE_AUTH=False), patch.object(api.subprocess, "run", side_effect=worker):
+            app = api.create_app()
+            def post(key, request_id=ident):
+                return asyncio.run(request(app, f"/remote-access/desktop/apps/requests/{request_id}/approve",
+                                           headers=[(b"x-wbsm-owner-consent", key.encode())], method="POST"))
+            self.assertEqual(post(token, "c"*32)[0], 403)
+            self.assertEqual(post(token[:-1]+("a" if token[-1]!="a" else "b"))[0], 403)
+            with patch.object(service, "_window_peer", return_value=False):
+                self.assertEqual(post(token)[0], 403)
+            self.assertNotIn("appSnapshots", self.store.read())
+            code, reply, _ = post(token)
+            self.assertEqual(code, 200, reply)
+            self.assertEqual(post(token)[0], 403)
+            api._timing_queue.join()
+            return reply
 
     def test_pausing_preserves_the_saved_grant_for_the_enrolled_account_only(self):
         manager = self.start()

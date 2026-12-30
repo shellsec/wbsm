@@ -102,6 +102,7 @@ def _state_label(state, tr):
         "ready": ("窗口就绪", "Window ready"),
         "keys-changed": ("公钥变更，需重新授权", "Keys changed · renew"),
         "app-changed": ("程序已更新，需重新授权", "App updated · renew"),
+        "elevated": ("应用以管理员身份运行", "App running as administrator"),
         "window-changed": ("标题或窗口已变化", "Window changed"),
         "not-open": ("应用未打开", "Not open"),
         "minimized": ("已最小化，请还原", "Minimized · restore"),
@@ -113,6 +114,29 @@ def _state_label(state, tr):
         "checking": ("正在检查…", "Checking…"),
     }
     return tr(*labels.get(state, ("请刷新状态", "Refresh status")))
+
+
+def _picker_summary(available, selected, blocked, tr):
+    reasons = {reason for _, reason in blocked}
+    if available:
+        text = tr(f"已选 {selected} / {available} 个可添加窗口，添加后请保存。",
+                  f"{selected} of {available} available windows selected. Save after adding.")
+    elif "elevated" in reasons:
+        text = tr("当前可添加 0 个。", "0 available.")
+    elif reasons == {"added"}:
+        return tr("已全部添加。公钥或程序更新后，请返回授权列表，选中原授权并点「重新授权」。",
+                  "Already added. If the keys or app changed, return to the grants list and choose Renew grant.")
+    elif "security-client" in reasons:
+        return tr("当前可添加 0 个。iOA 等安全客户端不支持远程截图，提升 WBSM 权限无效。其他应用请看上方的处理建议。",
+                  "0 available. Elevating WBSM cannot enable snapshots of security clients such as iOA. See each row for other apps.")
+    else:
+        return tr("当前可添加 0 个。请查看上方原因，在当前桌面打开普通权限应用后点「刷新」。",
+                  "0 available. Check the reasons above. Open a standard-user app on this desktop and select Refresh.")
+    if "elevated" in reasons:
+        text += "\n" + tr(
+            "以管理员身份运行的应用无法添加截图授权。请先保存工作，再从普通用户会话以非管理员身份重新打开该应用，然后点「刷新」。",
+            "Apps running as administrator can't receive snapshot grants. Save your work first. Reopen the app without admin rights from a standard user session, then select Refresh.")
+    return text
 
 
 class AppTab:
@@ -321,7 +345,7 @@ class AppTab:
             "untitled": tr("窗口没有标题", "No window title"),
             "protected": tr("受保护或不支持的应用", "Protected or unsupported"),
             "security-client": tr("安全客户端不支持远程截图", "Security client · no remote snapshots"),
-            "elevated": tr("已提权，请以普通权限打开该应用", "Reopen app as a standard user"),
+            "elevated": tr("正在以管理员身份运行", "Running as administrator"),
             "different-session": tr("账号或桌面会话不同", "Different user or desktop session"),
             "dialog": tr("请关闭弹窗，返回应用主窗口", "Close dialog and show main window"),
             "multiple-windows": tr("同名窗口无法区分，请保留一个", "Keep one window per title"),
@@ -362,18 +386,7 @@ class AppTab:
             if invalid:
                 tree.selection_remove(invalid)
             n = len(tree.selection())
-            if items:
-                text = tr(f"已选 {n} / {len(items)} 个可添加窗口，添加后请保存。",f"{n} of {len(items)} available windows selected. Save after adding.")
-            elif blocked and all(reason == "added" for _, reason in blocked):
-                text = tr("已全部添加。公钥或程序更新后，请返回授权列表，选中原授权并点「重新授权」。",
-                          "Already added. If the keys or app changed, return to the grants list and choose Renew grant.")
-            elif any(reason == "security-client" for _, reason in blocked):
-                text = tr("当前可添加 0 个。iOA 等安全客户端不支持远程截图，提升 WBSM 权限无效。其他应用请看上方的处理建议。",
-                          "0 available. Elevating WBSM cannot enable snapshots of security clients such as iOA. See each row for other apps.")
-            else:
-                text = tr("当前可添加 0 个。请查看上方原因，在当前桌面打开普通权限应用后点「刷新」。",
-                          "0 available. Check the reasons above. Open a standard-user app on this desktop and select Refresh.")
-            summary.configure(text=text)
+            summary.configure(text=_picker_summary(len(items), n, blocked, tr))
             clear.configure(state="normal" if n else "disabled")
             add.configure(state="normal" if n else "disabled")
         def accept(all_available=False):

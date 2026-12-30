@@ -1,6 +1,7 @@
 """Review a WBSM snapshot request as the Windows desktop owner on a trusted controller."""
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
@@ -11,11 +12,11 @@ import remote_cli as cli
 
 # The server checks the pipe writer's Windows SID. This bridge has no general
 # management operation, key enrollment, shell input, image or screenshot API.
-_BRIDGE = r"""
+_OWNER_PIPE = r"""
 $item=[Console]::ReadLine() | ConvertFrom-Json
 if ($env:COMPUTERNAME -ne $item.machine) { exit 44 }
-if ($item.instance -cnotmatch '^[0-9a-f]{20}$' -or
-    $item.record -cnotmatch '^wbsm-owner-(?:(?:review|deny)-v1:[0-9a-f]{32}|approve-v1:[0-9a-f]{32}:[0-9a-f]{32}|revoke-v1:[0-9a-f]{16})$') { exit 45 }
+if ($item.instance -cnotmatch '\A[0-9a-f]{20}\z' -or
+    $item.record -cnotmatch '\Awbsm-owner-@record@\z') { exit 45 }
 $pipe=[IO.Pipes.NamedPipeClientStream]::new('.',('wbsm-maintenance-'+$item.instance),3,0,[Security.Principal.TokenImpersonationLevel]::Identification)
 try {
     $pipe.Connect(4000)
@@ -25,12 +26,43 @@ try {
     $line=New-Object Text.StringBuilder
     while ($line.Length -lt 8192) {
         $ch=$pipe.ReadByte()
-        if ($ch -eq 10) { [Console]::WriteLine($line.ToString()); exit 0 }
+        if ($ch -eq 10) { break }
         if ($ch -lt 32 -or $ch -gt 126) { exit 46 }
         [void]$line.Append([char]$ch)
     }
-    exit 46
+    if ($ch -ne 10) { exit 46 }
 } catch { exit 47 } finally { $pipe.Dispose() }
+"""
+
+_BRIDGE = _OWNER_PIPE.replace(
+    "@record@", r"(?:(?:review|deny)-v1:[0-9a-f]{32}|approve-v1:[0-9a-f]{32}:[0-9a-f]{32}|revoke-v1:[0-9a-f]{16})"
+) + "[Console]::WriteLine($line.ToString())"
+
+# The proof stays in this SSH process. Only a validated receipt goes back to
+# the controller, even if the local API returns a diagnostic or a redirect.
+_CONSENT_BRIDGE = _OWNER_PIPE.replace("@record@", r"consent-v1:[0-9a-f]{32}:[0-9a-f]{32}") + r"""
+if ($line.ToString() -cmatch '\A\{\s*"error"\s*:\s*"app-elevated"\s*\}\z') { exit 50 }
+if ($line.ToString() -cnotmatch ('\A\{\s*"proof"\s*:\s*"(wbsm-o1-'+$item.instance+'-[A-Za-z0-9_-]{43})"\s*\}\z')) { exit 48 }
+$proof=$Matches[1]
+$id=$item.record.Split(':')[1]
+try {
+    $req=[Net.HttpWebRequest]::Create('http://127.0.0.1:'+[int]$item.port+'/remote-access/desktop/apps/requests/'+$id+'/approve')
+    $req.Method='POST'
+    $req.ContentLength=0
+    $req.AllowAutoRedirect=$false
+    $req.Proxy=$null
+    $req.Timeout=45000
+    $req.ReadWriteTimeout=45000
+    $req.Headers['X-WBSM-Owner-Consent']=$proof
+    $req.Headers['X-API-Key']=$item.primary
+    $res=$req.GetResponse()
+    if ([int]$res.StatusCode -ne 200 -or $res.ContentType -notlike 'application/json*' -or
+        $res.ContentLength -lt 1 -or $res.ContentLength -gt 512) { exit 46 }
+    $body=([IO.StreamReader]::new($res.GetResponseStream())).ReadToEnd()
+    $field='(?:"requestId"\s*:\s*"'+$id+'"|"state"\s*:\s*"approved"|"grant"\s*:\s*"[a-f0-9]{16}")'
+    if ($body -cnotmatch ('\A\{\s*'+$field+'(\s*,\s*'+$field+'){2}\s*\}\z')) { exit 46 }
+    [Console]::WriteLine($body)
+} catch { exit 49 } finally { if ($res) { $res.Close() } }
 """
 
 _ERRORS = {
@@ -38,6 +70,8 @@ _ERRORS = {
     "busy": "WBSM is busy. Check the request status before trying again.",
     "request-unavailable": "The request is missing, expired or already handled.",
     "window-unavailable": "No unique, eligible application window is available.",
+    "app-elevated": "The remote desktop owner must run the target application as a standard Windows user. "
+                    "Running WBSM as administrator will not help.",
     "authorization-changed": "The application or authorization changed. Review a fresh request.",
     "owner-unavailable": "The desktop owner could not be verified.",
     "approval-failed": "WBSM could not commit this change. Check the saved grants.",
@@ -79,10 +113,13 @@ def _profile(alias, instance):
     return profile
 
 
-def _exchange(alias, profile, record):
-    cmd = cli.command_arguments(alias, _BRIDGE, profile=profile, connect_timeout=30)
+def _exchange(alias, profile, record, *, api_port=None, primary=None):
+    script = _BRIDGE if api_port is None else _CONSENT_BRIDGE
+    cmd = cli.command_arguments(alias, script, profile=profile, connect_timeout=30)
     cmd[2:2] = ["-o", "ClearAllForwardings=yes", "-o", "ForwardAgent=no", "-o", "ForwardX11=no"]
     data = dict(machine=profile["machine"], instance=profile["instance"], record=record)
+    if api_port is not None:
+        data.update(port=api_port, primary=primary)
     proc = subprocess.run(cmd, input=json.dumps(data).encode("ascii") + b"\n", shell=False,
                           env=cli._client_env(), capture_output=True, timeout=90,
                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
@@ -90,6 +127,9 @@ def _exchange(alias, profile, record):
         raise ApprovalError({
             44: "Windows host name mismatch. Check the pinned alias.",
             47: "Check the desktop owner account, WBSM instance and management listener.",
+            48: "Owner consent was declined or unavailable. No API approval sent.",
+            49: "No verified API receipt. Check the current grants before retrying.",
+            50: _ERRORS["app-elevated"],
             255: "SSH failed. Verify the owner's SSH key and host pin.",
         }.get(proc.returncode, "No valid WBSM receipt. Check the grant before retrying."))
     line = proc.stdout.removesuffix(b"\n").removesuffix(b"\r")
@@ -105,9 +145,14 @@ def _exchange(alias, profile, record):
     return reply
 
 
-def _review(alias, profile, ident):
+def _review(alias, profile, ident, *, api_port=None):
     if not sys.stdin.isatty() or not sys.stderr.isatty():
         raise ApprovalError("Open a local interactive terminal to review and confirm this request.")
+    if api_port is not None:
+        suffix = re.sub("[^A-Z0-9]", "_", alias.upper())
+        primary = os.environ.get("WBSM_API_KEY_" + suffix) or os.environ.get("WBSM_API_KEY", "")
+        if primary == "change-me-in-production" or not _matches(r"[!-~]{16,}", primary):
+            raise ApprovalError("Set a custom WBSM_API_KEY or alias-specific primary API key for --via-api.")
     row = _exchange(alias, profile, "wbsm-owner-review-v1:" + ident)
     if (set(row) != {"requestId", "app", "state", "expiresAt", "account", "windowTitle", "sha256", "challenge"}
             or row["requestId"] != ident or row["state"] != "review"
@@ -136,6 +181,9 @@ def _review(alias, profile, ident):
           file=sys.stderr, flush=True)
     if sys.stdin.readline(64).rstrip("\r\n") != phrase or row["expiresAt"] <= time.time():
         raise ApprovalError("Cancelled or expired. No approval sent.")
+    if api_port is not None:
+        return _exchange(alias, profile, "wbsm-owner-consent-v1:" + ident + ":" + row["challenge"],
+                         api_port=api_port, primary=primary)
     return _exchange(alias, profile, "wbsm-owner-approve-v1:" + ident + ":" + row["challenge"])
 
 
@@ -144,11 +192,19 @@ def main(argv=None):
     parser.add_argument("owner", help="Enrolled SSH alias for the independent Windows desktop owner")
     parser.add_argument("request", nargs="?", help="32-digit hexadecimal application request ID")
     parser.add_argument("--instance", help="Verified WBSM instance ID if the alias has no management pin")
+    parser.add_argument("--via-api", action="store_true",
+                        help="After owner confirmation, approve through the target's loopback API using WBSM_API_KEY")
+    parser.add_argument("--api-port", help="Target loopback API port for --via-api (default 8765)")
     parser.add_argument("--deny", action="store_true", help="Deny this request without showing window details")
     parser.add_argument("--revoke", metavar="GRANT", help="Revoke an existing controller-approved grant")
     args, unknown = parser.parse_known_args(argv)
     if unknown:
         parser.error("Unexpected arguments. See --help for supported options.")
+    if args.via_api and (args.deny or args.revoke is not None):
+        parser.error("--via-api is only available for approval")
+    if args.api_port is not None and (not args.via_api or not _matches("[0-9]{1,5}", args.api_port)
+                                      or not 1 <= int(args.api_port) <= 65535):
+        parser.error("--api-port requires --via-api and a port from 1 to 65535")
     if args.revoke is not None:
         if args.deny or args.request is not None or not _matches("[a-f0-9]{16}", args.revoke):
             parser.error("--revoke accepts a single grant ID and no request ID")
@@ -163,7 +219,8 @@ def main(argv=None):
             result = _exchange(args.owner, profile, "wbsm-owner-deny-v1:" + args.request)
             expected = dict(state="denied", requestId=args.request)
         else:
-            result = _review(args.owner, profile, args.request)
+            port = int(args.api_port or 8765) if args.via_api else None
+            result = _review(args.owner, profile, args.request, api_port=port)
             if not _matches("[a-f0-9]{16}", result.get("grant")):
                 raise ApprovalError("Invalid grant receipt. Check the saved grants.")
             expected = dict(state="approved", requestId=args.request, grant=result["grant"])

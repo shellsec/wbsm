@@ -4,7 +4,7 @@ The management service authenticates the requester and owner separately and
 serializes policy changes. This queue is per enrollment and never persisted.
 Only the owner review response includes a title, never an application path.
 """
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import hashlib
 import json
 from pathlib import PureWindowsPath
@@ -13,7 +13,7 @@ import threading
 import time
 
 import app_snapshots as apps
-from management_client import APP_REQUEST, IDENT, valid_app_args
+from management_client import APP_REQUEST, IDENT, valid_app_args, verify
 
 
 _TTL = 600
@@ -28,8 +28,10 @@ class _Pending:
     revision: str
     deadline: float
     expires: int
-    challenge: str = ""
+    challenge: str = field(default="", repr=False)
     binding: bytes = b""
+    api_proof: str = field(default="", repr=False)
+    api_deadline: float = 0.
 
     def check_time(self):
         if time.monotonic() >= self.deadline or time.time() >= self.expires:
@@ -72,7 +74,10 @@ def _target(request):
                    if PureWindowsPath(e[2]).name.casefold() == name]
     except Exception:
         raise RuntimeError("inventory-unavailable") from None
-    if len(matches) > 1 or any(n.casefold() == name for n, _ in blocked):
+    restrictions = {reason for n, reason in blocked if n.casefold() == name}
+    if not matches and restrictions == {"elevated"}:
+        raise PermissionError("app-elevated")
+    if len(matches) > 1 or restrictions:
         raise PermissionError("ambiguous-or-restricted")
     if not matches:
         raise RuntimeError("app-unavailable")
@@ -143,6 +148,7 @@ class Queue:
         with self._lock:
             request = self._get(request_id)
             request.challenge, request.binding = "", b""
+            request.api_proof, request.api_deadline = "", 0.
             request.check_policy(policy)
             grant, title, binding = _target(request)
             request.check_policy(policy)
@@ -151,6 +157,33 @@ class Queue:
             return dict(requestId=request_id, app=request.app, state="review",
                         expiresAt=request.expires, account=request.account, windowTitle=title,
                         sha256=grant["sha256"], challenge=request.challenge)
+
+    def owner_consent(self, policy, request_id, challenge, instance):
+        """Only the independent desktop owner may commit a review to the local API."""
+        with self._lock:
+            request = self._get(request_id)
+            if (request.api_deadline or not request.challenge
+                    or not secrets.compare_digest(request.challenge, challenge)):
+                raise PermissionError("review-required")
+            request.check_policy(policy)
+            request.api_deadline = min(request.deadline, time.monotonic() + 30)
+            request.api_proof = f"wbsm-o1-{instance}-{secrets.token_urlsafe(32)}"
+            # Retire the SSH review challenge. Only this pending decision can
+            # use the replacement, which never leaves the desktop process.
+            request.challenge = secrets.token_hex(16)
+            return request.api_proof
+
+    def take_consent(self, request_id, signed):
+        """Consume before applying. Re-review, denial and expiry invalidate the proof."""
+        with self._lock:
+            request = self._get(request_id)
+            if not request.api_proof or time.monotonic() >= request.api_deadline:
+                raise PermissionError("review-required")
+            proof = request.api_proof
+            if verify(proof, b"consent:", signed) != {"id": request_id}:
+                raise PermissionError("Invalid consent.")
+            request.api_proof = ""
+            return proof, request.challenge
 
     def decide(self, policy, request_id, decision, challenge, save):
         if decision not in ("approve", "deny"):

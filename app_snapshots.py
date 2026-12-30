@@ -311,7 +311,7 @@ def summary(policy, paused, *, live=False):
     return rows
 
 
-STATES = {"saved", "ready", "paused", "local-pause", "keys-changed", "window-changed", "app-changed",
+STATES = {"saved", "ready", "paused", "local-pause", "keys-changed", "window-changed", "app-changed", "elevated",
           "desktop-locked", "minimized", "hidden", "untitled", "multiple-windows", "not-open",
           "restricted", "cua-not-installed", "cua-runtime-busy", "local-cancelled", "notice-unavailable"}
 

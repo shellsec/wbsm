@@ -513,7 +513,7 @@ def _connection_handoff(connection, detected_public_ip=None, *, tailscale=None, 
     if management and management.get("instance"):
         access_help += (
             "未授权的普通应用，仅在用户明确要求时才用 python remote_cli.py <alias> --request-app-snapshot <app.exe> 提交只读截图申请。"
-            "pending 只表示待审批。把申请编号交给独立的 Windows 桌面所有者在控制端核对，不代批、不索取凭据。审批后用 --app-snapshots 核对状态。")
+            "pending 只表示待审批。请将申请编号和实例号交给独立的 Windows 桌面所有者。所有者可在控制端运行 python approve_app.py <owner> <申请编号> --instance <实例号> --via-api 核对窗口并确认。不要代批或索取凭据。管理员窗口不适用，提升 WBSM 权限无效。审批后用 --app-snapshots 核对状态。")
     if management and management.get("appSnapshots"):
         access_help += (
             "普通应用截图请用已登记的 SSH 别名和本机 API 主密钥 WBSM_API_KEY。用户明确指定已授权的应用时，运行 python remote_cli.py <alias> --app-screenshot <app.exe> app.png，使用新文件名。"

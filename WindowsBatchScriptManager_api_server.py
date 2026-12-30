@@ -105,7 +105,7 @@ from pathlib import Path
 try:
     from version import __version__
 except ImportError:
-    __version__ = "1.3.107"
+    __version__ = "1.3.108"
 
 ROOT = Path(__file__).resolve().parent
 # 主程序：有 main.py 时用当前 Python 跑 CLI，避免拉起需 UAC 的 GUI exe（WinError 740）
@@ -978,15 +978,25 @@ def management_request(body, *, window=False, window_ticket=None):
             "status", "history", "operation", "desktop.info", "desktop.verify", "api.verify", "browser.info",
             "ssh.keys", "ssh.logs", "directories.list", "program.check"}:
         raise HTTPException(status_code=403, detail=APPROVAL_REQUIRED_MESSAGE)
-    payload = json.dumps(dict(body, key=window_ticket or _management_key.get()), ensure_ascii=True).encode()
+    return _management_worker(body, window_ticket or _management_key.get(), window=window)
+
+
+def _management_worker(body, credential, *, window=False):
+    action = body["action"]
+    payload = json.dumps(dict(body, key=credential), ensure_ascii=True).encode()
     if len(payload) > 32768:
         raise HTTPException(status_code=413, detail="Management request is too large.")
     if not _management_slots.acquire(blocking=False):
         raise HTTPException(status_code=503, detail="Management bridge busy. Retry later.")
     try:
+        child_env = {**os.environ, "PYINSTALLER_RESET_ENVIRONMENT":"1", "PYTHONIOENCODING":"utf-8"}
+        if action == "desktop.apps.approve":
+            # This worker only needs the one-use proof on stdin.
+            child_env = {k: v for k, v in child_env.items()
+                         if not re.fullmatch(r"(?:API_KEY|WBSM_(?:API|MANAGEMENT)_KEY)(?:_.*)?", k, re.I)}
         process = subprocess.run([*get_cli_cmd(), "--internal-management"], cwd=str(ROOT),
                                  input=payload, capture_output=True, timeout=115 if window else 20,
-                                 env={**os.environ, "PYINSTALLER_RESET_ENVIRONMENT":"1", "PYTHONIOENCODING":"utf-8"},
+                                 env=child_env,
                                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         result = json.loads(process.stdout)
         if process.returncode or not isinstance(result, dict):
@@ -1743,6 +1753,7 @@ DOCS_HTML = r"""<!DOCTYPE html>
   <tr><td>GET</td><td><code>/remote-access/desktop/readiness</code></td><td>本机鉴权查询桌面管理通道，不截图 · Local desktop diagnostics without capture</td></tr>
   <tr><td>POST</td><td><code>/remote-access/desktop/apps</code></td><td>已授权应用状态 · Approved applications only (SSH + local API)</td></tr>
   <tr><td>POST</td><td><code>/remote-access/desktop/apps/requests</code></td><td>提交只读截图申请 <code>{"app":"sublime_text.exe"}</code>，需 SSH 一次性凭证与本机 API 鉴权。202 表示等待独立审批 · Submit only. No approval or image in the response.</td></tr>
+  <tr><td>POST</td><td><code>/remote-access/desktop/apps/requests/&lt;id&gt;/approve</code></td><td>由桌面所有者在控制端确认后提交，限本机回环、自定义主密钥及一次性所有者凭证 · Apply independent owner consent from the controller.</td></tr>
   <tr><td>POST</td><td><code>/remote-access/desktop/apps/&lt;grant&gt;/screenshot | pause | resume</code></td><td>按本机授权编号截图、暂停或恢复 · Scoped SSH proof required</td></tr>
   <tr><td>POST</td><td><code>/remote-access/desktop/wbsm/screenshot</code></td><td>本实例主窗口 PNG，授权 SSH 账号 + API 主密钥，兼容原双密钥方式 · Main window only, approved SSH account and local API, no parameters</td></tr>
   <tr><td>POST</td><td><code>/remote-access/desktop/{install,verify,start,info,stop}</code></td><td>Cua 安装、验收、按本次授权启用、查询、停止</td></tr>
@@ -2275,6 +2286,37 @@ def create_app(*, allow_default_key=False):
                 or type(result["expiresAt"]) is not int or result["expiresAt"] <= 0):
             raise HTTPException(status_code=503, detail="Invalid application snapshot request receipt.")
         return JSONResponse(result, status_code=202, headers={"Cache-Control":"no-store"})
+
+    @app.post("/remote-access/desktop/apps/requests/{request_id}/approve",
+              summary="Apply one independently reviewed desktop owner's consent through the local API")
+    async def apply_app_consent(request_id: str, request: Request,
+                                x_api_key: str = Header(None, alias="X-API-Key")):
+        require_api_key(x_api_key)
+        proofs = request.headers.getlist("X-WBSM-Owner-Consent")
+        if (not _can_test_capture() or API_KEY == PUBLIC_DEFAULT_KEY
+                or not request.client or request.client.host not in ("127.0.0.1", "::1")
+                or len(request.headers.getlist("X-API-Key")) != 1
+                or any(h in request.headers for h in ("forwarded", "x-real-ip", "x-wbsm-management-key",
+                                                      "x-wbsm-ssh-window", "authorization"))
+                or any(h.startswith("x-forwarded-") for h in request.headers)
+                or len(proofs) != 1 or not re.fullmatch(r"wbsm-o1-[a-f0-9]{20}-[A-Za-z0-9_-]{43}", proofs[0])):
+            raise HTTPException(status_code=403, detail="Independent owner consent and local authentication required.")
+        if request.scope.get("query_string") or not re.fullmatch(r"[0-9a-f]{32}", request_id):
+            raise HTTPException(status_code=400, detail="Use the exact pending request ID without query parameters.")
+        async for chunk in request.stream():
+            if chunk:
+                raise HTTPException(status_code=400, detail="This operation takes no body.")
+        if await _offload(task_approval_required):
+            raise HTTPException(status_code=403, detail=APPROVAL_REQUIRED_MESSAGE)
+        result = await _offload(_management_worker, {"action": "desktop.apps.approve", "id": request_id}, proofs[0])
+        if result.get("error"):
+            raise HTTPException(status_code=503 if result.get("status") == 503 else 403,
+                                detail="Cannot confirm this request. Verify the owner and review the current window.")
+        if (set(result) != {"state", "requestId", "grant"} or result.get("state") != "approved"
+                or result.get("requestId") != request_id or not isinstance(result.get("grant"), str)
+                or not re.fullmatch(r"[0-9a-f]{16}", result["grant"])):
+            raise HTTPException(status_code=503, detail="Cannot verify the approval receipt.")
+        return JSONResponse(result, headers={"Cache-Control": "no-store"})
 
     @app.post("/remote-access/desktop/apps/{grant}/{operation}", summary="Read, pause or resume a local snapshot grant")
     def snapshot_app(request: Request, grant: str, operation: str, body: object = Body(None),
