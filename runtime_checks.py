@@ -9,6 +9,8 @@ import time
 
 # SHA-256 of LF-normalized, unmodified API scripts from project releases.
 RELEASES = {
+    "a246f88d2847e5fd7ea4962a834e6d96634420612caf4baef081c416af8a7d0f": "1.3.105",
+    "3cb4352656f5af284f476cb12f1f97173d557f594afb9786887b5e42acbca7e7": "1.3.104",
     "7e62738a27162696f15e22193bfe0506b4bf81df99d005019b388e4a271a6412": "1.3.103",
     "2bed0d5bd8e377abdb1a7dd9ad4cc3ae10efc011c1c6ab1d6eedb39c0fb88412": "1.3.102",
     "32e32b5d3ee40de46618bf1729958ee53b318a967c98b2916ff39c9851b774a5": "1.3.101",
@@ -245,6 +247,64 @@ def check_started(core, process, port):
             connection.close()
         time.sleep(.25)
     return False
+
+
+def restart_api_after_auth(core, owner, scope, auth):
+    """Restart only the API observed at save time, never an unrelated process or its jobs."""
+    import sqlite3
+    from contextlib import closing
+
+    pids = core.find_api_server_pids(owner)
+    if not pids:
+        return {"status": "stopped"}
+    if len(pids) != 1 or not core.HAS_PSUTIL:
+        return {"status": "ambiguous"}
+    target = core.get_api_server_script_path()
+    if not target or not core.default_python_executable():
+        return {"status": "settings"}
+    process = core.psutil.Process(pids[0])
+    cmd = process.cmdline()
+    # The running process still has the *old* authentication flags. Never
+    # silently discard an explicit --port, --api-key or other custom option.
+    if len(cmd) < 2:
+        return {"status": "custom"}
+    script = Path(cmd[1])
+    if not script.is_absolute():
+        script = Path(process.cwd()) / script
+    args = cmd[2:]
+    if script.resolve() != Path(target).resolve() or (args and not (
+            args[:2] == ["--docs", "--host"] and len(args) >= 3
+            and args[2] in core.API_BIND_HOSTS.values()
+            and args[3:] in ([], ["--no-auth"], ["--allow-default-key"]))):
+        return {"status": "custom"}
+
+    with closing(sqlite3.connect(Path(target).with_name("api-sync.sqlite3"), timeout=1)) as lock:
+        lock.execute("BEGIN IMMEDIATE")
+        settings = core.read_api_server_launch_settings(target)
+        if (settings["auth_enabled"] != auth["enabled"] or core.api_server_launch_args(scope, settings) is None
+                or core.load_api_config().get("auth") != auth):
+            return {"status": "settings"}
+        if core.find_api_server_pids(owner) != pids or not process.is_running():
+            return {"status": "changed"}
+        # The Windows venv launcher has a Python child with identical argv.
+        # Do not kill the whole tree: API-started user tasks can be descendants.
+        servers = [process]
+        for child in process.children():
+            try:
+                if child.cmdline()[1:] == cmd[1:]:
+                    servers.append(child)
+            except core.psutil.NoSuchProcess:
+                continue
+        for server in reversed(servers):
+            if server.is_running():
+                server.terminate()
+        if core.psutil.wait_procs(servers, timeout=5)[1] or core.find_api_server_pids(owner):
+            return {"status": "stop-failed"}
+        new = core.start_api_server(scope)
+        if not new:
+            return {"status": "start-failed"}
+        ready = check_started(core, new, settings["port"])
+        return {"status": "restarted" if ready else "unverified", "process": new}
 
 
 def update_api(core, owner, scope):

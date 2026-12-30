@@ -360,6 +360,8 @@ Copy AI Connection includes the task API process status, access scope, port, and
 2. **Access scope** defaults to **Local only** at `http://127.0.0.1:8765/mcp`. Use **Copy MCP URL** or **Open API Page**.
 3. For network access, enable authentication, save a key, change the scope and restart API/MCP. Send the key in `X-API-Key`. A unique, randomly generated key is recommended. The public default `change-me-in-production` requires explicit confirmation in Authentication settings. Anyone who can reach the service knows this key and may control tasks. Keep the API local when using it. Disk permissions are unchanged.
 
+**Saving API authentication settings** automatically restarts the running API / MCP for this WBSM installation. A stopped API stays stopped. The status bar confirms the restart after the health and port checks pass. Clients may briefly disconnect. Update any clients or HTTP tasks that still send the old key. Multiple matching processes or custom launch arguments require a manual restart.
+
 **Check a key locally.** In **Settings → API / MCP Authentication**, click **Show key** beside the primary key. In **Remote Access → Management**, use **View key** for the active management key. Use the same toggle on the API page’s host check and in a task’s HTTP headers containing `X-API-Key`. Viewing a value does not save it or copy it to the clipboard.
 
 Under **Remote Access → More**, you can view the SSH password only if it was set or generated in the current window. In **Manage Keys**, select an entry to view the public key. WBSM does not read your SSH private key.

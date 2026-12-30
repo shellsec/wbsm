@@ -43,6 +43,7 @@ class SecretUiTests(unittest.TestCase):
         with patch.object(main, "read_api_server_launch_settings",
                           return_value=dict(api_key="fixture-primary-key", auth_enabled=True)), \
              patch.object(main, "save_api_config", return_value=True) as save, \
+             patch.object(self.app, "_restart_running_api_after_auth") as restart, \
              patch.object(self.root, "clipboard_clear") as clear, \
              patch.object(self.root, "clipboard_append") as copy, \
              patch.object(main.messagebox, "showinfo"):
@@ -70,10 +71,34 @@ class SecretUiTests(unittest.TestCase):
             clear.assert_not_called()
             copy.assert_not_called()
             save.assert_not_called()
+            restart.assert_not_called()
             button(dialog, "复制").invoke()
             copy.assert_called_once_with(generated)
             button(dialog, "保存").invoke()
             self.assertEqual(save.call_args.args[0]["auth"]["key"], generated)
+            restart.assert_called_once_with(save.call_args.args[0]["auth"])
+
+    def test_invalid_failed_or_busy_save_leaves_api_alone(self):
+        with patch.object(main, "read_api_server_launch_settings",
+                          return_value=dict(api_key="fixture-primary-key", auth_enabled=True)), \
+             patch.object(main, "save_api_config", return_value=False) as save, \
+             patch.object(self.app, "_restart_running_api_after_auth") as restart, \
+             patch.object(main.messagebox, "showwarning"), patch.object(main.messagebox, "showerror"):
+            self.app._on_api_auth_settings()
+            dialog = self.root.grab_current()
+            entry = next(w for w in descendants(dialog) if isinstance(w, ttk.Entry))
+            self.app._sync_busy = True
+            button(dialog, "保存").invoke()
+            self.app._sync_busy = False
+            entry.delete(0, "end")
+            button(dialog, "保存").invoke()
+            save.assert_not_called()
+            entry.insert(0, "fixture-new-key-value")
+            button(dialog, "保存").invoke()
+            save.assert_called_once()
+            restart.assert_not_called()
+            self.assertTrue(dialog.winfo_exists())
+            self.assertNotIn("auth", self.app._api_config)
 
     def test_http_editor_masks_existing_and_refilled_credentials_only(self):
         with patch.object(main, "load_language", return_value="en-US"):

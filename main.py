@@ -2663,6 +2663,40 @@ def stop_api_server_processes(owned_popen=None) -> int:
     return stopped
 
 
+def _run_api_job(app, operation, done):
+    """Serialize API startup, script sync and credential restarts without blocking Tk."""
+    if getattr(app, "_sync_busy", False):
+        return
+    app._sync_busy = True
+    results = queue.Queue()
+    buttons = []
+    for name in ("btn_start_api", "btn_stop_api", "btn_restart_api", "btn_check_api_env", "api_scope_picker"):
+        button = getattr(app, name, None)
+        if button is not None:
+            button.state(["disabled"])
+            buttons.append(button)
+
+    def work():
+        try:
+            results.put(operation())
+        except Exception as exc:
+            results.put(exc)
+
+    def finish():
+        try:
+            result = results.get_nowait()
+        except queue.Empty:
+            app.root.after(120, finish)
+            return
+        app._sync_busy = False
+        for button in buttons:
+            button.state(["!disabled"])
+        done(result)
+
+    threading.Thread(target=work, daemon=True).start()
+    app.root.after(120, finish)
+
+
 def default_python_executable() -> Optional[str]:
     if not getattr(sys, "frozen", False):
         return sys.executable
@@ -6680,6 +6714,8 @@ class BatchManagerApp(TaskFeatureMixin):
     def _load_api_config(self):
         saved = load_api_config()
         if isinstance(saved, dict):
+            # Keep policy fields (e.g. require_task_approval) across GUI saves.
+            self._api_config.update({k: v for k, v in saved.items() if k not in self._api_config and k != "auth"})
             if "launch_on_app_start" in saved:
                 self._api_config["launch_on_app_start"] = bool(saved["launch_on_app_start"])
             if isinstance(saved.get("call"), dict):
@@ -8208,31 +8244,10 @@ class BatchManagerApp(TaskFeatureMixin):
 
     def _sync_api_component(self, then=None):
         from runtime_checks import update_api
-        if getattr(self, "_sync_busy", False):
-            return
-        self._sync_busy = True
         scope = self._api_config.get("access_scope", "local")
         owner = self._api_server_popen
-        results = queue.Queue()
-        buttons = (self.btn_start_api, self.btn_stop_api, self.btn_restart_api, self.btn_check_api_env)
-        for button in buttons:
-            button.state(["disabled"])
 
-        def work():
-            try:
-                results.put(update_api(sys.modules[__name__], owner, scope))
-            except Exception as exc:
-                results.put(exc)
-
-        def finish():
-            try:
-                result = results.get_nowait()
-            except queue.Empty:
-                self.root.after(120, finish)
-                return
-            self._sync_busy = False
-            for button in buttons:
-                button.state(["!disabled"])
+        def finish(result):
             if isinstance(result, Exception):
                 self._update_api_status_label(force_scan=True)
                 messagebox.showwarning("API / MCP", self._task_text("同步失败，请检查 API 状态。", "Sync failed. Check API status.") + "\n" + str(result), parent=self.root)
@@ -8260,8 +8275,7 @@ class BatchManagerApp(TaskFeatureMixin):
             if then:
                 then()
 
-        threading.Thread(target=work, daemon=True).start()
-        self.root.after(120, finish)
+        _run_api_job(self, lambda: update_api(sys.modules[__name__], owner, scope), finish)
 
     def _do_launch_api_on_start(self):
         self._sync_api_component(self._launch_api_after_sync)
@@ -8281,12 +8295,13 @@ class BatchManagerApp(TaskFeatureMixin):
 
         scope = self._api_config.get("access_scope", "local")
 
-        def run_in_thread():
-            p = start_api_server(scope)
-            if p and p.pid:
-                self.root.after(0, lambda: self._apply_api_start_result(p))
+        def finish(p):
+            if not isinstance(p, Exception) and p and p.pid:
+                self._apply_api_start_result(p)
+            else:
+                self.status_var.set(self._lang["msg_api_start_failed"])
 
-        threading.Thread(target=run_in_thread, daemon=True).start()
+        _run_api_job(self, lambda: start_api_server(scope), finish)
 
     def _on_check_api_environment(self):
         executable = default_python_executable()
@@ -8414,6 +8429,11 @@ class BatchManagerApp(TaskFeatureMixin):
                 self.root.clipboard_append(key.get())
 
         def save():
+            if getattr(self, "_sync_busy", False):
+                messagebox.showwarning(title, self._task_text(
+                    "API 正在启动或更新，请稍后再保存。",
+                    "API startup or update in progress. Save again when it finishes."), parent=dialog)
+                return
             value = key.get().strip()
             if enabled.get() and (len(value) < 16
                                   or any(char.isspace() for char in value)):
@@ -8434,22 +8454,65 @@ class BatchManagerApp(TaskFeatureMixin):
                     "This key is public. Network clients may control tasks. Confirm to allow capability checks and official updates via loopback or SSH. Remote management still needs a management key. Continue?"),
                     parent=dialog, default="no"):
                 return
-            config = {**self._api_config, "auth": {"enabled": enabled.get(), "key": value,
-                                                    "default_key_confirmed": confirmed}}
+            auth = {"enabled": enabled.get(), "key": value, "default_key_confirmed": confirmed}
+            config = {**self._api_config, "auth": auth}
+            if config.get("call"):
+                config["call"] = dict(config["call"], auth_enabled=auth["enabled"],
+                                      api_key=value if auth["enabled"] else "")
             if not save_api_config(config):
                 messagebox.showerror(title, self._task_text("保存鉴权设置失败。", "Could not save authentication settings."),
                                      parent=dialog)
                 return
-            self._api_config = config
+            self._api_config.update(config)  # Remote management shares this object.
             dialog.destroy()
-            messagebox.showinfo(title, self._task_text(
-                "设置已保存。下次启动 API / MCP 时生效，已运行的服务需要重启。",
-                "Settings saved. They apply on the next API / MCP start. Restart the running service to apply them."),
-                parent=self.root)
+            self._restart_running_api_after_auth(auth)
 
         ttk.Button(buttons, text=self._task_text("随机生成", "Generate"), command=generate_key).pack(side="left")
         ttk.Button(buttons, text=self._task_text("复制", "Copy"), command=copy_key).pack(side="left", padx=5)
         ttk.Button(buttons, text=self._task_text("保存", "Save"), command=save).pack(side="right")
+
+    def _restart_running_api_after_auth(self, auth):
+        from runtime_checks import restart_api_after_auth
+        scope = self._api_config.get("access_scope", "local")
+        owner = self._api_server_popen
+        tr = self._task_text
+        self.status_var.set(tr("鉴权已保存，正在检查 API / MCP…", "Authentication saved. Checking API / MCP…"))
+
+        def finish(result):
+            if isinstance(result, Exception):
+                result = {"status": "failed"}
+            state = result["status"]
+            self._api_status_cached_pids = []
+            if result.get("process"):
+                self._api_server_popen = result["process"]
+            elif state in ("stopped", "start-failed"):
+                self._api_server_popen = None
+            self._update_api_status_label(force_scan=True)
+            if state == "restarted":
+                self.status_var.set(tr("鉴权已保存，API / MCP 已自动重启。",
+                                       "Authentication saved. API / MCP restarted."))
+                return
+            if state == "stopped":
+                self.status_var.set(tr("鉴权已保存。API / MCP 未运行，下次启动时生效。",
+                                       "Authentication saved. API / MCP remains stopped until next start."))
+                return
+            reason = {
+                "custom": tr("当前 API 使用自定义参数，已保留原进程。请按原参数手动重启。",
+                             "Custom API arguments detected. The process was left running. Restart it with its original options."),
+                "ambiguous": tr("无法确认唯一的 API 进程，未自动重启。", "Could not identify a single API process. Restart skipped."),
+                "changed": tr("API 进程已变化，未自动重启。", "The API process changed. Restart skipped."),
+                "settings": tr("请检查 API 脚本、Python 和访问范围，当前服务未重启。",
+                               "Check the API script, Python and access scope. The API was not restarted."),
+                "stop-failed": tr("未能确认旧服务已停止，未启动新服务。", "Could not verify shutdown. No new service started."),
+                "start-failed": tr("旧服务已停止。请检查运行环境后启动 API。", "API stopped. Check the runtime and start the API."),
+                "unverified": tr("新服务未通过健康检查，请检查端口和运行环境。",
+                                 "The new service failed its health check. Check the port and runtime."),
+            }.get(state, tr("自动重启失败，请检查 API 状态。", "Automatic restart failed. Check API status."))
+            text = tr("鉴权已保存，尚未确认生效。", "Authentication saved but not verified. ") + reason
+            self.status_var.set(text)
+            messagebox.showwarning("API / MCP", text, parent=self.root)
+
+        _run_api_job(self, lambda: restart_api_after_auth(sys.modules[__name__], owner, scope, auth), finish)
 
     def _on_start_api(self):
         path = ensure_api_server_script_path()
@@ -11627,6 +11690,10 @@ class BatchManagerApp(TaskFeatureMixin):
 
     def _quit_app(self):
         """退出应用，不杀运行中的子进程（子进程独立运行）。"""
+        if getattr(self, "_sync_busy", False):
+            # Let an API restart finish even if the window closes just after Save.
+            self.root.after(200, self._quit_app)
+            return
         if getattr(self, "_disk_jobs", {}):
             for job in self._disk_jobs.values():
                 job.set()
