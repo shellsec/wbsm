@@ -39,6 +39,52 @@ class AuthRestartTests(unittest.TestCase):
     def restart(self, scope="local"):
         return runtime_checks.restart_api_after_auth(self.core, None, scope, self.auth)
 
+    def restore(self):
+        self.core.restore_bundled_api_server_script = main.restore_bundled_api_server_script
+        target = Path(self.script)
+        bundle = target.parent / "bundle"
+        bundle.mkdir(exist_ok=True)
+        (bundle / target.name).write_bytes(b"print('bundled')")
+        target.write_bytes(b"print('previous')")
+        with patch.object(main, "API_CONFIG_PATH", target.parent / "api_config.json"):
+            return runtime_checks.restore_api(self.core, None, "local", bundle, target)
+
+    def test_restore_never_restarts_ambiguous_or_replaced_servers(self):
+        for pids, status in (([[42, 43]], "ambiguous"), ([[42], [43]], "changed")):
+            self.core.find_api_server_pids.side_effect = pids
+            reply = self.restore()
+            self.assertEqual(reply["status"], status)
+            self.assertEqual(reply["backup"].read_bytes(), b"print('previous')")
+            self.assertEqual(Path(self.script).read_bytes(), b"print('bundled')")
+        self.server.terminate.assert_not_called()
+        self.core.start_api_server.assert_not_called()
+
+    def test_restore_preserves_custom_launch_and_changed_settings(self):
+        self.server.cmdline.return_value = [*self.cmd, "--port", "9130"]
+        self.assertEqual(self.restore()["status"], "custom")
+        self.server.cmdline.return_value = self.cmd
+        self.core.find_api_server_pids.side_effect = [[42]]
+        original = self.core.read_api_server_launch_settings(self.script)
+        self.core.read_api_server_launch_settings = Mock(side_effect=[original, dict(original, port=8765)])
+        self.assertEqual(self.restore()["status"], "settings")
+        self.server.terminate.assert_not_called()
+        self.core.start_api_server.assert_not_called()
+
+    def test_restore_keeps_backup_on_failed_health_check(self):
+        self.health.return_value = False
+        result = self.restore()
+        self.assertEqual(result["status"], "unverified")
+        self.assertEqual(result["backup"].read_bytes(), b"print('previous')")
+        self.core.start_api_server.assert_called_once_with("local")
+
+    def test_failed_restore_leaves_old_process_running(self):
+        with patch.object(main, "restore_bundled_api_server_script", side_effect=OSError):
+            with self.assertRaises(OSError):
+                self.restore()
+        self.server.terminate.assert_not_called()
+        self.core.start_api_server.assert_not_called()
+        self.assertEqual(Path(self.script).read_bytes(), b"print('previous')")
+
     def test_stopped_multiple_and_changed_processes_are_untouched(self):
         for pids, reason in (([[]], "stopped"), ([[42, 43]], "ambiguous"),
                              ([[42], []], "changed"), ([[42], [43]], "changed")):

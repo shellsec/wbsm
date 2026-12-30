@@ -252,7 +252,7 @@ python .\remote_cli.py office --manage status
 
 1. 在目标机安装 Cua，启用 SSH 和本机 API 鉴权。打开「远程运维 → 远程管理 → 应用截图 → 添加应用」。点「添加全部」一次加入列表里所有可用窗口，也可只选几个再点「添加选中」。核对名单并确认，点「保存范围」。首次配置时点「启用远程管理」。
 2. 关闭「远程管理」和「远程运维」后，保持 WBSM、API 和应用运行，桌面已登录、解锁，目标窗口可见且未最小化。授权在重启后保留。程序路径、文件内容、窗口类、标题和 SSH 公钥授权必须与保存时一致。新增授权可按不同标题区分同一应用的多个窗口，例如两个不同文件名的记事本窗口。标题相同、无法区分时不取图。已有的单窗口授权范围保持不变。
-3. 在控制端使用已登记的 SSH 别名和 `WBSM_API_KEY`，运行 `python remote_cli.py office --app-snapshots`。找到状态为 `ready` 的授权编号，再运行 `python remote_cli.py office --app-screenshot <授权编号> app.png`，使用新文件名。本机显示 4 秒取消提示，无需逐次点击确认。图片只写入控制端，操作记录不保存图片。
+3. 在控制端使用已登记的 SSH 别名和 `WBSM_API_KEY`，运行 `python remote_cli.py office --app-screenshot sublime_text.exe sublime.png`。把程序名换成目标应用的 EXE 文件名，每次使用新的 PNG 文件名。控制端自动检查是否只有一条匹配的授权且状态为 `ready`。若有多条同名授权，运行 `--app-snapshots` 核对后使用 `--app-screenshot <授权编号> app.png`。远端显示 4 秒取消提示，无需逐次点击确认。图片只写入控制端，审计记录不保存图片。
 4. 已授权列表也可全选，批量暂停、恢复或撤销后保存。远程可用 `--pause-app-screenshot <授权编号>` 和 `--resume-app-screenshot <授权编号>` 管理 API 暂停。本机暂停只能在本机恢复。撤销后需重新添加。
 
 桌面共享处于待接入或已连接状态时，已授权应用仍可单独截图。在「应用截图」点「刷新状态」可查看每条授权。若应用更新或 SSH 公钥变更，核对匹配窗口后点「重新授权」并保存范围，已暂停的授权不会自动恢复。遇到空白画面、驱动断开或窗口受限时，控制端会提示原因，不保存无效图片。
@@ -267,7 +267,7 @@ python .\remote_cli.py office --manage status
 
 1. 申请人在控制端运行 `python remote_cli.py office --request-app-snapshot sublime_text.exe`。客户端对本机回环接口 `POST /remote-access/desktop/apps/requests` 提交程序文件名和一次性 SSH 凭证。`202 pending` 表示已受理，尚无截图权限。申请不返回窗口标题或画面，10 分钟后或管理通道重启时过期。
 2. 桌面所有者在自己的控制端终端运行 `python approve_app.py owner <申请编号> --instance <已核验的实例号>`，核对主机、运维账号、唯一可见窗口的标题和程序 SHA-256，按提示确认。拒绝时加 `--deny`。窗口变化、同名窗口不唯一、应用受限或已有授权时不会新增权限。审批不使用 API 密钥或管理密钥，运维账号不能自行批准。
-3. 批准后运行 `python remote_cli.py office --app-snapshots`，确认授权编号及状态为 `ready`，再执行 `python remote_cli.py office --app-screenshot <授权编号> sublime.png`。授权保留到重启后，无需逐次审批。每次取图仍有本机取消提示。
+3. 批准后运行 `python remote_cli.py office --app-screenshot sublime_text.exe sublime.png`。同一授权重启后仍有效，无需逐次审批。每次取图仍有本机取消提示。
 4. 所有者可用 `python approve_app.py owner --revoke <授权编号> --instance <已核验的实例号>` 撤销控制端批准的授权。本机授权仍在原界面管理。操作记录不保存窗口标题、审批挑战值或图片。
 
 仅使用可信来源核对实例号。若旧别名未登记实例，申请时可显式传入 `--instance`，不会改写别名。日常截图请使用包含实例号的最新接入信息登记别名。
@@ -387,9 +387,9 @@ WBSM 在启动前核对组件和 Cua 文件，验证用户、会话和权限。�
 
 「一键加载 API 调用示例」会添加 API 健康检查，并在「系统操作」分组添加重启和关闭本机 Windows 的条目。加载只创建模板。系统操作须单独选中，确认目标后手动运行，批量启动、定时和任务串联会跳过这两条。
 
-启动本机 API 后，可点击「打开 API 页面」。桌面端「仅重启正在运行的任务」只确认一次，失败项显示在状态栏。HTTP 对应 `POST /restart-running`，MCP 对应 `restart_running`。已有旧版 API 脚本时，请在设置中恢复内置 MCP/API 脚本，再重启 API。
+启动本机 API 后，可点击「打开 API 页面」。桌面端「仅重启正在运行的任务」只确认一次，失败项显示在状态栏。HTTP 对应 `POST /restart-running`，MCP 对应 `restart_running`。
 
-在「设置 → 恢复内置 MCP/API 脚本」可以先备份现有脚本，再恢复内置版本。下次启动 API/MCP 时使用恢复后的脚本。
+点击「设置 → 恢复内置 MCP/API 脚本」并确认后，WBSM 先备份已有脚本，再恢复内置版本。当前实例的 API / MCP 若正在运行，会自动重启并检查健康状态和监听端口归属。连接会短暂中断，业务任务继续运行。已停止的服务保持停止。若启动参数、端口或鉴权设置不匹配，或无法确认进程归属，WBSM 会保留原进程并提示处理。
 
 安装依赖后，可在目标机主界面 **API / MCP** 区域点击 **启动 API / MCP**。运行状态会显示 MCP 地址，可点 **复制 MCP 地址**。找不到脚本或启动失败时，先检查文件位置和 **检测运行环境** 的结果。也可以从 PowerShell 手动启动。
 

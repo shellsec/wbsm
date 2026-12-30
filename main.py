@@ -8374,6 +8374,8 @@ class BatchManagerApp(TaskFeatureMixin):
         self.root.after(100, show_result)
 
     def _on_restore_bundled_api_script(self):
+        from runtime_checks import restore_api
+
         if getattr(self, "_sync_busy", False):
             messagebox.showinfo("API / MCP", self._task_text("正在同步，请稍后重试。", "Sync in progress. Try again later."), parent=self.root)
             return
@@ -8382,21 +8384,26 @@ class BatchManagerApp(TaskFeatureMixin):
         if not bundle:
             return
         target = Path(get_app_path()).resolve().parent / API_SERVER_SCRIPT_NAME
-        confirm = self._task_text(
-            "恢复内置脚本？现有脚本会先备份。下次启动 API/MCP 时使用恢复后的脚本。",
-            "Restore the bundled script? The current script will be backed up. The restored script will be used the next time API/MCP starts.",
+        tr = self._task_text
+        confirm = tr(
+            "备份现有脚本并恢复内置版本？本实例正在运行的 API / MCP 将自动重启，连接会短暂中断。已停止的服务保持停止。",
+            "Back up the current script and restore the bundled version? A running API / MCP for this instance will restart, briefly interrupting connections. A stopped API stays stopped.",
         )
         if not messagebox.askyesno(title, confirm, parent=self.root, default=messagebox.NO):
             return
-        try:
-            backup = restore_bundled_api_server_script(Path(bundle), target)
-        except OSError as exc:
-            messagebox.showerror(title, str(exc), parent=self.root)
-            return
-        message = self._task_text("已恢复内置脚本。", "Bundled script restored.")
-        if backup is not None:
-            message += "\n" + self._task_text("备份文件", "Backup file") + "\n" + str(backup)
-        messagebox.showinfo(title, message, parent=self.root)
+        scope = self._api_config.get("access_scope", "local")
+        owner = self._api_server_popen
+        self.status_var.set(tr("正在恢复内置脚本并检查 API / MCP…", "Restoring the bundled script and checking API / MCP…"))
+
+        def finish(result):
+            if isinstance(result, Exception):
+                text = tr("恢复内置脚本失败，请检查文件和目录权限。", "Could not restore the bundled script. Check the files and folder permissions.")
+                self.status_var.set(text)
+                messagebox.showerror(title, text + "\n" + str(result), parent=self.root)
+                return
+            self._finish_api_restart(result, restored=True, title=title)
+
+        _run_api_job(self, lambda: restore_api(sys.modules[__name__], owner, scope, Path(bundle), target), finish)
 
     def _on_api_auth_settings(self):
         from secrets import token_urlsafe
@@ -8478,24 +8485,28 @@ class BatchManagerApp(TaskFeatureMixin):
         tr = self._task_text
         self.status_var.set(tr("鉴权已保存，正在检查 API / MCP…", "Authentication saved. Checking API / MCP…"))
 
-        def finish(result):
-            if isinstance(result, Exception):
-                result = {"status": "failed"}
-            state = result["status"]
-            self._api_status_cached_pids = []
-            if result.get("process"):
-                self._api_server_popen = result["process"]
-            elif state in ("stopped", "start-failed"):
-                self._api_server_popen = None
-            self._update_api_status_label(force_scan=True)
-            if state == "restarted":
-                self.status_var.set(tr("鉴权已保存，API / MCP 已自动重启。",
-                                       "Authentication saved. API / MCP restarted."))
-                return
-            if state == "stopped":
-                self.status_var.set(tr("鉴权已保存。API / MCP 未运行，下次启动时生效。",
-                                       "Authentication saved. API / MCP remains stopped until next start."))
-                return
+        _run_api_job(self, lambda: restart_api_after_auth(sys.modules[__name__], owner, scope, auth),
+                     self._finish_api_restart)
+
+    def _finish_api_restart(self, result, *, restored=False, title="API / MCP"):
+        tr = self._task_text
+        if isinstance(result, Exception):
+            result = {"status": "failed"}
+        state = result["status"]
+        self._api_status_cached_pids = []
+        if result.get("process"):
+            self._api_server_popen = result["process"]
+        elif state in ("stopped", "start-failed"):
+            self._api_server_popen = None
+        self._update_api_status_label(force_scan=True)
+        text = (tr("已恢复内置脚本。", "Bundled script restored. ") if restored
+                else tr("鉴权已保存。", "Authentication saved. "))
+        success = state in ("restarted", "stopped")
+        if state == "restarted":
+            text += tr("API / MCP 已自动重启。", "API / MCP restarted.")
+        elif state == "stopped":
+            text += tr("API / MCP 未运行，下次启动时生效。", "API / MCP remains stopped until next start.")
+        else:
             reason = {
                 "custom": tr("当前 API 使用自定义参数，已保留原进程。请按原参数手动重启。",
                              "Custom API arguments detected. The process was left running. Restart it with its original options."),
@@ -8508,11 +8519,14 @@ class BatchManagerApp(TaskFeatureMixin):
                 "unverified": tr("新服务未通过健康检查，请检查端口和运行环境。",
                                  "The new service failed its health check. Check the port and runtime."),
             }.get(state, tr("自动重启失败，请检查 API 状态。", "Automatic restart failed. Check API status."))
-            text = tr("鉴权已保存，尚未确认生效。", "Authentication saved but not verified. ") + reason
-            self.status_var.set(text)
-            messagebox.showwarning("API / MCP", text, parent=self.root)
-
-        _run_api_job(self, lambda: restart_api_after_auth(sys.modules[__name__], owner, scope, auth), finish)
+            text += tr("尚未确认生效。", "Changes not verified. ") + reason
+        self.status_var.set(text)
+        if result.get("backup"):
+            text += "\n" + tr("备份文件", "Backup file") + "\n" + str(result["backup"])
+        if not success:
+            messagebox.showwarning(title, text, parent=self.root)
+        elif restored:
+            messagebox.showinfo(title, text, parent=self.root)
 
     def _on_start_api(self):
         path = ensure_api_server_script_path()

@@ -454,6 +454,8 @@ try {
 """
 
 
+_APP_FILENAME = re.compile(r"[\w .()+-]{1,72}\.exe", re.I)
+
 _CAPTURE_ERRORS = {
     "cua-runtime-busy": "Cua is busy with another capture or maintenance. Wait for it to finish.",
     "cua-not-installed": "Verify the installed Cua driver in the Windows desktop session.",
@@ -474,6 +476,11 @@ _CAPTURE_ERRORS = {
     "minimized": "Restore the approved application window first.",
     "app-changed": "Application binary changed. Review the saved grant before renewing.",
 }
+
+
+def _check_screenshot_path(out):
+    if out.suffix.casefold() != ".png" or out.exists() or not out.parent.is_dir():
+        raise ValueError("Choose a new local .png file in an existing folder.")
 
 
 def _window_api(args, profile, switch=None, app=None):
@@ -498,9 +505,7 @@ def _window_api(args, profile, switch=None, app=None):
     if owner and secrets.compare_digest(primary.encode(), owner.encode()):
         raise PermissionError("The management and primary API keys must be different.")
     if switch is None:
-        out = args.wbsm_screenshot
-        if out.suffix.casefold() != ".png" or out.exists() or not out.parent.is_dir():
-            raise ValueError("Choose a new local .png file in an existing folder.")
+        _check_screenshot_path(args.wbsm_screenshot)
         script = _WINDOW_HTTP
     elif switch == "request":
         script = _APP_REQUEST_HTTP
@@ -579,7 +584,7 @@ def _window_api(args, profile, switch=None, app=None):
                     not isinstance(row,dict) or set(row)!={"grant","app","state"}
                     or not all(isinstance(value,str) for value in row.values())
                     or not management.APP_ID.fullmatch(row["grant"]) or not re.fullmatch("[a-z-]{1,40}",row["state"])
-                    or not re.fullmatch(r"[\w .()+-]{1,72}\.exe",row["app"],re.I) for row in rows)):
+                    or not _APP_FILENAME.fullmatch(row["app"]) for row in rows)):
                 raise ValueError("Invalid application list.")
             return reply
         if (not isinstance(reply, dict) or set(reply) != {"operationId", "state", "changed"}
@@ -589,6 +594,40 @@ def _window_api(args, profile, switch=None, app=None):
             raise ValueError("Invalid SSH snapshot control reply.")
         return reply
     return raw
+
+
+def _app_screenshot_grant(args, profile, selector):
+    if management.APP_ID.fullmatch(selector):
+        return selector
+    if not _APP_FILENAME.fullmatch(selector):
+        raise ValueError("Use a grant ID or an exact application filename such as sublime_text.exe.")
+    _check_screenshot_path(args.wbsm_screenshot)
+    rows = _window_api(args, profile, "list", "-")["applications"]
+    # Check uniqueness before readiness. A paused grant can refer to a different window.
+    filename = selector.lower()
+    matches = [row for row in rows if row["app"].lower() == filename]
+    if not matches:
+        raise PermissionError("No approved grant for this filename. Check the filename and local approval in WBSM.")
+    if len(matches) != 1:
+        raise ValueError("Multiple grants match this filename. Check --app-snapshots and specify the intended grant ID.")
+    row = matches[0]
+    if sum(item["grant"] == row["grant"] for item in rows) != 1:
+        raise ValueError("Invalid application list. A grant ID is ambiguous.")
+    state = row["state"]
+    if state == "local-pause":
+        raise PermissionError("Application snapshots are paused locally. Ask the desktop owner to review the grant.")
+    if state == "paused":
+        raise PermissionError("Application snapshots are paused. Check the grant with --app-snapshots before resuming.")
+    if state != "ready":
+        hint = {
+            "not-open": "The approved window is not open. Ask the desktop owner to open it.",
+            "multiple-windows": "Multiple application windows match. Ask the desktop owner to check the approved window.",
+            "desktop-locked": "Ask the desktop owner to unlock the desktop.",
+            "hidden": "Ask the desktop owner to show the approved window.",
+            "keys-changed": "Ask the desktop owner to review the grant after the key change.",
+        }.get(state) or _CAPTURE_ERRORS.get(state, "Check --app-snapshots and the local grant in WBSM.")
+        raise ConnectionError("Application snapshot is not ready. " + hint)
+    return row["grant"]
 
 
 def _wbsm_screenshot(args, profile, app=None):
@@ -722,7 +761,9 @@ def main():
     mode.add_argument("--app-snapshots", action="store_true", help="Check locally approved applications only")
     mode.add_argument("--request-app-snapshot", metavar="EXE",
                       help="Request read-only app snapshots by lowercase filename. Requires separate owner approval.")
-    mode.add_argument("--app-screenshot", nargs=2, metavar=("GRANT", "FILE.png"), help="Request one visible read-only application snapshot")
+    mode.add_argument("--app-screenshot", nargs=2, metavar=("GRANT_OR_EXE", "FILE.png"),
+                      help="Take one visible read-only snapshot by grant ID or exact EXE filename. "
+                           "A filename must match exactly one grant and it must be ready.")
     mode.add_argument("--pause-app-screenshot", metavar="GRANT", help="Pause an existing application grant")
     mode.add_argument("--resume-app-screenshot", metavar="GRANT", help="Undo an API pause; cannot override a local pause")
     mode.add_argument("--wbsm-screenshot", type=Path, metavar="FILE.png", help="Read the opted-in WBSM main window via SSH and its local API")
@@ -780,9 +821,10 @@ def main():
             result["next"] = ("Pending independent owner approval. On the owner's controller, run "
                               f"python approve_app.py OWNER_ALIAS {result['requestId']} --instance {profile['instance']}")
         elif args.app_screenshot:
-            grant, output = args.app_screenshot
+            selector, output = args.app_screenshot
             args.wbsm_screenshot = Path(output)
-            result = _wbsm_screenshot(args,profile,grant)
+            grant = _app_screenshot_grant(args, profile, selector)
+            result = _wbsm_screenshot(args, profile, grant)
         elif args.pause_app_screenshot is not None or args.resume_app_screenshot is not None:
             pause = args.pause_app_screenshot is not None
             result = _window_api(args,profile,"pause" if pause else "resume",

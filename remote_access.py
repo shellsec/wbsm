@@ -516,8 +516,8 @@ def _connection_handoff(connection, detected_public_ip=None, *, tailscale=None, 
             "pending 只表示待审批。把申请编号交给独立的 Windows 桌面所有者在控制端核对，不代批、不索取凭据。审批后用 --app-snapshots 核对状态。")
     if management and management.get("appSnapshots"):
         access_help += (
-            "普通应用截图请用已登记的 SSH 别名和本机 API 主密钥 WBSM_API_KEY，运行 python remote_cli.py <alias> --app-snapshots。"
-            "只在用户明确要求且 grant 对应的应用唯一、状态为 ready 时，执行 python remote_cli.py <alias> --app-screenshot <grant> app.png。"
+            "普通应用截图请用已登记的 SSH 别名和本机 API 主密钥 WBSM_API_KEY。用户明确指定已授权的应用时，运行 python remote_cli.py <alias> --app-screenshot <app.exe> app.png，使用新文件名。"
+            "控制端自动核对唯一的 ready 授权，无需逐次审批。同名多条时用 --app-snapshots 核对，明确目标后再用 --app-screenshot <grant> app.png。"
             "本机有取消提示。不要截取登录、验证码或敏感内容。暂停或撤销后停止，不自行恢复或改截其他窗口。")
     if management and management.get("wbsmWindowGranted") is True:
         access_help += (

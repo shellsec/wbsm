@@ -446,8 +446,8 @@ def show(manager, parent, account, tr, changed):
             return
         if manager.active() and app_tab.rows:
             n = len(app_tab.rows)
-            note.set(tr(f"已保存 {n} 个应用的截图设置。可关闭远程运维，请保持 WBSM 和目标应用运行。",
-                        f"Saved snapshot settings for {n} apps. Close Remote Access and keep WBSM and the apps running."))
+            note.set(tr(f"已保存 {n} 个应用的截图设置。可关闭远程运维，已授权窗口就绪后无需逐次确认。",
+                        f"Saved snapshot settings for {n} apps. You can close Remote Access. Ready windows need no further confirmation."))
         elif manager.ssh_window_state(account) == "paused":
             note.set(tr("已保存授权。主窗口截图仍暂停，可远程恢复。", "Grant saved. SSH snapshots remain paused until resumed."))
         elif manager.ssh_window_granted(account):

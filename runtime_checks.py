@@ -1,14 +1,17 @@
 """Read-only execution inventory and managed API component upgrades."""
 import getpass
 import hashlib
+from contextlib import closing, contextmanager
 from pathlib import Path
 import shutil
 import socket
+import sqlite3
 import tempfile
 import time
 
 # SHA-256 of LF-normalized, unmodified API scripts from project releases.
 RELEASES = {
+    "f0eb4c0e11f7cedb6444e2a01af88f213412db88bf3002d4b05470a28f00e905": "1.3.106",
     "a246f88d2847e5fd7ea4962a834e6d96634420612caf4baef081c416af8a7d0f": "1.3.105",
     "3cb4352656f5af284f476cb12f1f97173d557f594afb9786887b5e42acbca7e7": "1.3.104",
     "7e62738a27162696f15e22193bfe0506b4bf81df99d005019b388e4a271a6412": "1.3.103",
@@ -249,12 +252,45 @@ def check_started(core, process, port):
     return False
 
 
-def restart_api_after_auth(core, owner, scope, auth):
-    """Restart only the API observed at save time, never an unrelated process or its jobs."""
-    import sqlite3
-    from contextlib import closing
+@contextmanager
+def _api_lock(target):
+    with closing(sqlite3.connect(Path(target).with_name("api-sync.sqlite3"), timeout=1)) as lock:
+        lock.execute("BEGIN IMMEDIATE")
+        yield
 
+
+def restore_api(core, owner, scope, bundle, target):
+    """Explicit restore also reloads a stale worker when the file is already current."""
+    content = (bundle / target.name).read_bytes()
+    compile(content, str(target), "exec")
+    with _api_lock(target):
+        pids = core.find_api_server_pids(owner)
+        previous = core.read_api_server_launch_settings(str(target)) if pids and target.is_file() else None
+        backup = core.restore_bundled_api_server_script(bundle, target)
+        if target.read_bytes() != content:
+            raise RuntimeError("API script changed during restore")
+        try:
+            result = _restart_managed_api(core, owner, scope, pids, previous=previous)
+        except Exception:
+            # The file has already been restored. Preserve its backup location
+            # even if Windows denies access to the running process.
+            result = {"status": "failed"}
+        return dict(result, backup=backup)
+
+
+def restart_api_after_auth(core, owner, scope, auth):
     pids = core.find_api_server_pids(owner)
+    if not pids:
+        return {"status": "stopped"}
+    target = core.get_api_server_script_path()
+    if not target:
+        return {"status": "settings"}
+    with _api_lock(target):
+        return _restart_managed_api(core, owner, scope, pids, auth=auth)
+
+
+def _restart_managed_api(core, owner, scope, pids, *, auth=None, previous=None):
+    """Caller holds the instance lock. Restart only the observed API, never its jobs."""
     if not pids:
         return {"status": "stopped"}
     if len(pids) != 1 or not core.HAS_PSUTIL:
@@ -278,45 +314,48 @@ def restart_api_after_auth(core, owner, scope, auth):
             and args[3:] in ([], ["--no-auth"], ["--allow-default-key"]))):
         return {"status": "custom"}
 
-    with closing(sqlite3.connect(Path(target).with_name("api-sync.sqlite3"), timeout=1)) as lock:
-        lock.execute("BEGIN IMMEDIATE")
-        settings = core.read_api_server_launch_settings(target)
-        if (settings["auth_enabled"] != auth["enabled"] or core.api_server_launch_args(scope, settings) is None
-                or core.load_api_config().get("auth") != auth):
+    settings = core.read_api_server_launch_settings(target)
+    expected = core.api_server_launch_args(scope, settings)
+    if expected is None or scope not in core.API_BIND_HOSTS:
+        return {"status": "settings"}
+    if auth is None:
+        # Restoring a custom script must not silently switch ports, keys or binding.
+        if previous is not None and previous != settings:
             return {"status": "settings"}
-        if core.find_api_server_pids(owner) != pids or not process.is_running():
-            return {"status": "changed"}
-        # The Windows venv launcher has a Python child with identical argv.
-        # Do not kill the whole tree: API-started user tasks can be descendants.
-        servers = [process]
-        for child in process.children():
-            try:
-                if child.cmdline()[1:] == cmd[1:]:
-                    servers.append(child)
-            except core.psutil.NoSuchProcess:
-                continue
-        for server in reversed(servers):
-            if server.is_running():
-                server.terminate()
-        if core.psutil.wait_procs(servers, timeout=5)[1] or core.find_api_server_pids(owner):
-            return {"status": "stop-failed"}
-        new = core.start_api_server(scope)
-        if not new:
-            return {"status": "start-failed"}
-        ready = check_started(core, new, settings["port"])
-        return {"status": "restarted" if ready else "unverified", "process": new}
+        if args != expected:
+            return {"status": "custom"}
+    elif settings["auth_enabled"] != auth["enabled"] or core.load_api_config().get("auth") != auth:
+        return {"status": "settings"}
+    if core.find_api_server_pids(owner) != pids or not process.is_running():
+        return {"status": "changed"}
+    # The Windows venv launcher has a Python child with identical argv.
+    # Do not kill the whole tree: API-started user tasks can be descendants.
+    servers = [process]
+    for child in process.children():
+        try:
+            if child.cmdline()[1:] == cmd[1:]:
+                servers.append(child)
+        except core.psutil.NoSuchProcess:
+            continue
+    for server in reversed(servers):
+        if server.is_running():
+            server.terminate()
+    if core.psutil.wait_procs(servers, timeout=5)[1] or core.find_api_server_pids(owner):
+        return {"status": "stop-failed"}
+    new = core.start_api_server(scope)
+    if not new:
+        return {"status": "start-failed"}
+    ready = check_started(core, new, settings["port"])
+    return {"status": "restarted" if ready else "unverified", "process": new}
 
 
 def update_api(core, owner, scope):
-    import sqlite3
-    from contextlib import closing
     root = core.CONFIG_PATH.parent
     target = root / core.API_SERVER_SCRIPT_NAME
     bundle = Path(getattr(core.sys, "_MEIPASS", root)) / target.name
     if component(target, bundle)["status"] != "upgrade":
         return component(target, bundle)
-    with closing(sqlite3.connect(root / "api-sync.sqlite3", timeout=1)) as lock:
-        lock.execute("BEGIN IMMEDIATE")
+    with _api_lock(target):
         pids = core.find_api_server_pids(owner)
         if not core.HAS_PSUTIL or len(pids) > 1:
             raise RuntimeError("Cannot identify a single API instance")
