@@ -436,9 +436,13 @@ For `elevated`, save work and reopen the app as a standard user. To keep it elev
 
 **Optional local approval for one administrator window**
 
-On the target, the desktop owner selects the administrator window's row in **Add apps**, clicks **Windows picker**, confirms, then chooses **the same window** in the Windows dialog and saves the scope. The window must belong to the same Windows user and desktop session as WBSM. Windows handles capture directly without elevating Cua or WBSM. Only one such grant can be active at a time. Confirming a new selection, closing the window or exiting WBSM ends it. A restart requires a fresh selection.
+On the target, the desktop owner selects the administrator window’s row in **Add apps** and clicks **Windows picker**. After confirming, click **Select in Windows** in the sharing dialog, choose **the same window** in the Windows dialog and click **Save scope**. This requires the packaged x64 edition, Windows support for verifying the exact window and the same Windows user and desktop session as WBSM.
 
-This option requires the packaged x64 edition and Windows support for verifying the exact window. Older systems may lack this feature. Capture requires a **custom primary API key** (`WBSM_API_KEY`) alongside the SSH proof. The public default key cannot capture a picker window. Ordinary app grants keep their existing key requirements.
+From v1.3.110, `WBSM.WindowShare.exe` runs separately and displays a sharing indicator for one selected window. It never installs a system service, selects windows automatically, grants input control or elevates WBSM or Cua.
+
+- **Restart or update.** Only a built-in WBSM restart or update allows the same instance’s GUI to reconnect within 120 seconds without a new selection. Keep the original window and indicator open. The Windows user and desktop session must match and the companion version must be compatible. After upgrading from v1.3.109, the owner must select and save again locally.
+- **End sharing.** Sharing ends if you shut down, exit WBSM normally, disable remote management, revoke the grant, click **Stop sharing**, select another window, close the target or indicator, lock the desktop or sign out.
+- **Request another image.** Wait for the GUI and authenticated local API to return. Use a **custom primary API key** (`WBSM_API_KEY`). Each capture still checks the enrolled SSH account, key revision and exact window. A four-second notice on the target lets the owner cancel. The public default key cannot capture a picker window. Ordinary app key requirements are unchanged.
 
 For `picker-ended`, the desktop owner must select the window again locally and save. `picker-unavailable` means the system picker is unavailable. `picker-no-frame` means Windows returned no usable image. A locked desktop, a protected window or local cancellation yields no image. Capture never switches to the entire desktop.
 

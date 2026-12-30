@@ -188,6 +188,7 @@ bool pick(HWND parent, HWND window, LPCWSTR title, unsigned long long ticket) {
         MSG message{};
         while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
             if (message.message == WM_QUIT) {
+                PostQuitMessage(static_cast<int>(message.wParam));
                 request.Cancel();
                 return false;
             }
@@ -365,6 +366,21 @@ EXPORT WbsmPick(HWND parent, HWND expected, LPCWSTR expectedTitle) noexcept try 
     auto ticket = revoke();
     return run(winrt::apartment_type::single_threaded,
                [=] { return pick(parent, expected, expectedTitle, ticket); });
+} catch (...) { return 0; }
+
+// The standalone companion owns its own STA and its own message pump.
+// Start the Windows dialog on the same thread as its visible owner.
+int PickOnOwnerThread(HWND parent, HWND expected, LPCWSTR title) noexcept try {
+    if (!parent || !expected || !title || !*title ||
+        GetWindowThreadProcessId(parent, nullptr) != GetCurrentThreadId()) return 0;
+    std::unique_lock guard(operation_mutex, std::try_to_lock);
+    if (!guard) return 0;
+    winrt::init_apartment(winrt::apartment_type::single_threaded);
+    bool ok = false;
+    try { ok = pick(parent, expected, title, revoke()); } catch (...) {}
+    winrt::clear_factory_cache();
+    winrt::uninit_apartment();
+    return ok ? 1 : 0;
 } catch (...) { return 0; }
 
 EXPORT WbsmActive(HWND expected) noexcept try {

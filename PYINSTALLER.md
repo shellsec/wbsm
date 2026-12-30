@@ -2,7 +2,9 @@
 
 ## 准备工作
 
-构建 x64 Windows 版需要 Visual Studio 2022 Build Tools 的 C++ 桌面工作负载、Windows SDK 10.0.26100.0 和 .NET Framework 4.x。打包时会从 `WbsmWindowPicker.cpp` 编译系统选窗组件，将它和校验值一并放入 EXE。使用成品无需安装编译工具。直接运行 Python 源码时不加载此 DLL。
+构建 x64 Windows 版需要 Visual Studio 2022 Build Tools 的 C++ 桌面工作负载、Windows SDK 10.0.26100.0 和 .NET Framework 4.x。使用成品无需安装编译工具。
+
+从 v1.3.110 起，`build_exe.spec` 使用同一套 Visual Studio 工具链编译并打包用于环境检查的 `WBSM.WindowPicker.dll` 和用于单窗口共享的 `WBSM.WindowShare.exe`。共享进程在桌面显示提示窗，不安装系统服务。直接运行 Python 源码或仅用下方的简化命令打包时，无法使用系统选窗。
 
 1. **安装 PyInstaller**：
    ```bash

@@ -44,6 +44,12 @@ class Management:
         try:
             self.settings = self.store.read()
             if self.settings:
+                if self.main_widget is not None:
+                    try:
+                        app_snapshots.selection.reconnect(self.store, self.settings)
+                    except (OSError, EOFError, ValueError, TypeError, KeyError, RuntimeError, ImportError):
+                        # A stale picker handoff must never prevent unrelated management operations.
+                        app_snapshots.selection.close()
                 self._start()
         except (OSError, ValueError, TypeError, KeyError, RuntimeError) as exc:
             self.fault = str(exc)
@@ -135,6 +141,7 @@ class Management:
         saved = self.store.save(settings, rotate=rotate, expected=... if self.fault else self.settings)
         self._stop_listener()
         self.settings, self.fault = saved, ""
+        app_snapshots.selection.commit(saved)
         self._closed = False
         try:
             self._start()
@@ -142,9 +149,17 @@ class Management:
             self.fault = str(exc)
             raise
 
-    def close(self):
-        app_snapshots.selection.close()
-        self._stop_listener()
+    def close(self, *, restart=False):
+        try:
+            if restart and self.main_widget is not None and self.active() and not self.service.active:
+                self._stop_listener()
+                try:
+                    app_snapshots.selection.detach(self.store, self.settings)
+                except (OSError, EOFError, ValueError, TypeError, KeyError, RuntimeError):
+                    pass  # End the selection normally when the transfer fails.
+        finally:
+            app_snapshots.selection.close()
+            self._stop_listener()
 
     def _stop_listener(self):
         self._closed = True

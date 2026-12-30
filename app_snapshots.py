@@ -251,7 +251,7 @@ def enroll(entry, revision):
     return saved
 
 
-def pick_system_window(parent, entry, revision):
+def pick_system_window(parent, entry, revision, *, account=None):
     """Only called from the local picker's own button. Never issued by a remote request."""
     proc, hwnd, path, cls, title = entry
     if (not cs.desktop_open() or not isinstance(revision, str) or revision != cs.grant_revision()
@@ -261,7 +261,7 @@ def pick_system_window(parent, entry, revision):
     row = dict(id=secrets.token_hex(8), name=Path(path).name, path=path, sha256=_digest(path),
                titleId=_title_id(title), windowClass=cls, revision=revision, paused=False,
                exactWindow=True, systemPicker=True)
-    selection.choose(parent, row, proc, hwnd, title)
+    selection.choose(parent, row, proc, hwnd, title, account=account)
     try:
         if (cs.grant_revision() != revision
                 or resolve(row, verify_binary=True)[:2] != (proc, hwnd)):

@@ -1,4 +1,4 @@
-"""Build the x64 in-process Windows window picker with VS 2022 and the 26100 SDK."""
+"""Build the x64 picker DLL and visible share companion with VS 2022 and SDK 26100."""
 
 import os
 from pathlib import Path
@@ -34,21 +34,35 @@ def _compiler_environment():
 def build(destination):
     dest = Path(destination).resolve()
     dest.mkdir(parents=True, exist_ok=True)
-    source = Path(__file__).resolve().with_name("WbsmWindowPicker.cpp")
+    root = Path(__file__).resolve().parent
     dll = dest / "WBSM.WindowPicker.dll"
+    host = dest / "WBSM.WindowShare.exe"
     env = _compiler_environment()
-    compiler = Path(env["VCTOOLSINSTALLDIR"]) / "bin/Hostx64/x64/cl.exe"
+    tools = Path(env["VCTOOLSINSTALLDIR"]) / "bin/Hostx64/x64"
     with tempfile.TemporaryDirectory(dir=dest) as scratch:
+        # Compile the picker once. The companion links it directly and never
+        # needs to load a DLL from a previous WBSM extraction directory.
         subprocess.run([
-            str(compiler), "/nologo", "/std:c++20", "/permissive-", "/utf-8", "/W4", "/WX",
-            "/EHsc", "/O2", "/MT", "/LD", "/DUNICODE", "/D_UNICODE", "/DNOMINMAX",
-            "/DWIN32_LEAN_AND_MEAN", str(source), "/link", "/MACHINE:X64", "/OUT:" + dll.name,
-            "windowsapp.lib", "user32.lib", "ole32.lib", "advapi32.lib", "dwmapi.lib",
-            "d3d11.lib", "windowscodecs.lib",
+            str(tools / "cl.exe"), "/nologo", "/c", "/std:c++20", "/permissive-", "/utf-8",
+            "/W4", "/WX", "/EHsc", "/O2", "/MT", "/DUNICODE", "/D_UNICODE", "/DNOMINMAX",
+            "/DWIN32_LEAN_AND_MEAN", str(root / "WbsmWindowPicker.cpp"),
+            str(root / "WindowShareHost.cpp"),
         ], cwd=scratch, env=env, check=True)
-        (Path(scratch) / dll.name).replace(dll)
-    return dll
+        link = [
+            str(tools / "link.exe"), "/NOLOGO", "/WX", "/MACHINE:X64", "/INCREMENTAL:NO",
+            "/Brepro", "WbsmWindowPicker.obj", "kernel32.lib", "windowsapp.lib", "user32.lib",
+            "ole32.lib", "advapi32.lib", "dwmapi.lib", "d3d11.lib", "windowscodecs.lib",
+        ]
+        subprocess.run([*link, "/DLL", "/OUT:" + dll.name], cwd=scratch, env=env, check=True)
+        subprocess.run([
+            *link, "/SUBSYSTEM:WINDOWS", "/MANIFEST:EMBED",
+            "/MANIFESTUAC:level='asInvoker' uiAccess='false'", "/OUT:" + host.name,
+            "WindowShareHost.obj", "wtsapi32.lib", "gdi32.lib",
+        ], cwd=scratch, env=env, check=True)
+        for output in (dll, host):
+            (Path(scratch) / output.name).replace(output)
+    return dll, host
 
 
 if __name__ == "__main__":
-    print(build(sys.argv[1]))
+    print(*build(sys.argv[1]), sep="\n")

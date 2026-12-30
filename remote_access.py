@@ -513,7 +513,10 @@ def _connection_handoff(connection, detected_public_ip=None, *, tailscale=None, 
     if management and management.get("instance"):
         access_help += (
             "未授权的普通应用，仅在用户明确要求时才用 python remote_cli.py <alias> --request-app-snapshot <app.exe> 提交只读截图申请。"
-            "pending 只表示待审批。请将申请编号和实例号交给独立的 Windows 桌面所有者。所有者可在控制端运行 python approve_app.py <owner> <申请编号> --instance <实例号> --via-api 核对窗口并确认。不要代批或索取凭据。管理员窗口仅使用桌面所有者经 Windows 系统选窗确认的当前授权，不能通过远程申请代选。遇到 picker-ended 应停止，提示该窗口需重新系统选窗。审批后用 --app-snapshots 核对状态。")
+            "pending 只表示待审批。请将申请编号和实例号交给独立的 Windows 桌面所有者。所有者可在控制端运行 python approve_app.py <owner> <申请编号> --instance <实例号> --via-api 核对窗口并确认。不要代批或索取凭据。"
+            "管理员窗口仅使用桌面所有者经 Windows 系统选窗确认的当前授权，不能通过远程申请代选。"
+            "仅当原窗口仍在共享时，WBSM 自行重启或升级才可在 120 秒内重连。关机、正常退出 WBSM、关闭目标窗口或共享提示窗、停止共享均不保留。"
+            "审批后或重连后，等图形界面和本机 API 恢复，用 --app-snapshots 核对原授权。遇到 picker-ended 应停止，提示桌面所有者在本机重新选窗并保存。")
     if management and management.get("appSnapshots"):
         access_help += (
             "已授权应用截图请用已登记的 SSH 别名和本机 API 主密钥 WBSM_API_KEY。用户明确指定已授权的应用时，运行 python remote_cli.py <alias> --app-screenshot <app.exe> app.png，使用新文件名。"

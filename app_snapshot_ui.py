@@ -155,8 +155,8 @@ class AppTab:
         self.replacements = {}
         top.bind("<Destroy>", self._discard_choice, add="+")
         ttk.Label(pane, text=tr(
-            f"允许 {account} 的已授权 SSH 公钥通过本机 API 只读截图。普通授权重启后保留。系统选窗仅在当前应用窗口和 WBSM 打开期间有效。每次截图前可在本机取消。",
-            f"Allow {account} and its SSH keys to request snapshots via the local API. Ordinary grants survive restarts. Windows selections last until WBSM or that window closes. Each read has a local cancel notice."),
+            f"允许 {account} 的已授权 SSH 公钥通过本机 API 只读截图。每次取图前可在本机取消。普通授权重启后保留。系统选窗仅在原窗口仍共享时，才可在 WBSM 自行重启或升级后 120 秒内重连。",
+            f"Allow {account} and its SSH keys to request snapshots via the local API. You can cancel each capture locally. Ordinary grants survive restarts. During a built-in restart or update, WBSM has 120 seconds to reconnect if the selected window is still shared."),
             wraplength=530, justify="left").pack(anchor="w")
         self.tree = _table(pane, [(tr("应用", "App"),195),(tr("授权编号", "Grant"),150),(tr("状态", "State"),150)])
         selection = ttk.Frame(pane)
@@ -348,7 +348,7 @@ class AppTab:
 
         def select():
             try:
-                row = apps.pick_system_window(parent, entry, revision)
+                row = apps.pick_system_window(parent, entry, revision, account=self.account)
             except Exception as exc:
                 result.put((None, str(exc)))
             else:
@@ -379,8 +379,8 @@ class AppTab:
                 self.rows.append(row)
             self.draw()
             self.tree.selection_set(row["id"])
-            self.hint.configure(text=tr("已选定当前窗口。请保存范围。退出 WBSM 或关闭该窗口后需重新选择。",
-                                        "Save the scope to apply. Reselect after WBSM or the window closes."))
+            self.hint.configure(text=tr("已选定当前窗口。请保存范围，并保持目标窗口和共享提示窗打开。点「停止共享」后须重新选窗。",
+                                        "Save the scope. Keep the selected window and sharing indicator open. After Stop sharing, select again."))
 
         child.bind("<Destroy>", lambda e: discard() if e.widget is child else None, add="+")
         # Prevent a second action in the same dialog while the picker owns the operation.
@@ -485,8 +485,8 @@ class AppTab:
             has_system = any(i in system_items for i in tree.selection())
             if system_items:
                 summary.configure(text=tr(
-                    f"普通窗口 {len(items)} 个。管理员窗口请单选后点「系统选窗」，再在 Windows 中选择同一窗口。仅限一个，重启后需重选。",
-                    f"{len(items)} ordinary windows. Select one admin window and choose it again in Windows picker. One at a time. Reselect after restart."))
+                    f"普通窗口 {len(items)} 个。管理员窗口一次仅限一个。选中后点「系统选窗」，在共享提示窗中再点「系统选窗」，然后在 Windows 中选择同一窗口。",
+                    f"{len(items)} ordinary windows. Select one admin window, click Windows picker, then Select in Windows in the sharing dialog. Choose the same window."))
             else:
                 summary.configure(text=_picker_summary(len(items), n, blocked, tr))
             clear.configure(state="normal" if n else "disabled")
@@ -508,8 +508,13 @@ class AppTab:
                 messagebox.showwarning("WBSM", tr("授权已满或已存在。请先核对保存的授权。", "Grant limit or duplicate. Review saved grants first."), parent=child)
                 return
             if not messagebox.askyesno(child.title(), tr(
-                    f"允许 {self.account} 的已授权 SSH 公钥通过 API 读取这个窗口的图像？\n\n{entry[2]}\n{entry[4]}\n\n请排除敏感内容。继续会结束上次系统选窗。只能选择此窗口，不能选择屏幕。保存后生效，关闭应用窗口或退出 WBSM 即失效。",
-                    f"Allow the SSH keys for {self.account} to read this window via the API?\n\n{entry[2]}\n{entry[4]}\n\nCheck for sensitive data. Continuing ends the previous selection. Choose this window only, never a screen. Save to apply. Closing the window or exiting WBSM ends access."),
+                    f"允许 {self.account} 的已授权 SSH 公钥通过 API 读取这个窗口的图像？\n\n{entry[2]}\n{entry[4]}\n\n"
+                    "请排除敏感内容。继续会结束上次系统选窗。只能选择此窗口，不能选择屏幕。保存范围后生效。\n\n"
+                    "仅当原窗口仍在共享时，WBSM 自行重启或升级才可在 120 秒内重连。关机、正常退出 WBSM、关闭目标窗口或共享提示窗、停止共享、锁屏或注销都会结束共享。",
+                    f"Allow the SSH keys for {self.account} to read this window via the API?\n\n{entry[2]}\n{entry[4]}\n\n"
+                    "Check for sensitive data. Continuing ends the previous selection. Choose this window only, never a screen. Save the scope to apply.\n\n"
+                    "Only a built-in restart or update lets WBSM reconnect within 120 seconds if the original window is still shared. "
+                    "Sharing ends if you shut down, exit WBSM normally, close the target or indicator, select Stop sharing, lock the desktop or sign out."),
                     parent=child, default="no"):
                 return
             self._pick_native(child, entry, previous, close)

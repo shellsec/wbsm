@@ -8,9 +8,11 @@ import threading
 
 
 class Selection:
-    """One native item, held only by this GUI process. No programmatic item creation."""
+    """One native item. A restart can reconnect to its visible owner, never recreate it."""
 
-    def __init__(self):
+    def __init__(self, *, independent=False):
+        self._independent = independent
+        self._peer = None
         self._dll = None
         self._lock = threading.RLock()
         self._choice = threading.Lock()
@@ -46,11 +48,14 @@ class Selection:
     def readiness(self):
         """Report platform support only. Never open the picker or choose a window."""
         try:
+            if self._independent:
+                from window_share import _host
+                _host()
             return "available" if self._load().WbsmSupported() == 1 else "graphics-unavailable"
-        except (RuntimeError, OSError):
+        except (RuntimeError, OSError, ImportError, AttributeError):
             return "component-unavailable"
 
-    def choose(self, parent, row, proc, hwnd, title):
+    def choose(self, parent, row, proc, hwnd, title, *, account=None):
         """Local UI only. Do not block authorization checks during the system dialog."""
         if not self._choice.acquire(blocking=False):
             raise RuntimeError("picker-busy")
@@ -61,11 +66,20 @@ class Selection:
                     raise RuntimeError("picker-unavailable")
                 self.close()
                 generation = self._generation
-            picked = dll.WbsmPick(parent, hwnd, title)
+            peer = None
+            if self._independent:
+                from window_share import WindowShare
+                peer = WindowShare.pick(row, proc, hwnd, title, account)
+                confirmed = peer.check()
+            else:
+                confirmed = dll.WbsmPick(parent, hwnd, title) == 1 and dll.WbsmActive(hwnd) == 1
             with self._lock:
-                if generation != self._generation or picked != 1 or dll.WbsmActive(hwnd) != 1:
+                if generation != self._generation or not confirmed:
+                    if peer:
+                        peer.close()
                     self.close()
                     raise RuntimeError("picker-unconfirmed")
+                self._peer = peer
                 self._binding = (self._identity(row), proc, hwnd)
         finally:
             self._choice.release()
@@ -74,14 +88,22 @@ class Selection:
         with self._lock:
             if (self._binding is None or row.get("systemPicker") is not True
                     or self._binding != (self._identity(row), proc, hwnd)
-                    or self._dll.WbsmActive(hwnd) != 1):
+                    or not (self._peer.check() if self._independent and self._peer else
+                            not self._independent and self._dll.WbsmActive(hwnd) == 1)):
                 raise PermissionError("picker-ended")
 
     def frame(self, row, proc, hwnd, title):
         with self._lock:
             self.verify(row, proc, hwnd)
-            dll, generation = self._dll, self._generation
+            dll, generation, peer = self._dll, self._generation, self._peer
         # Keep Close responsive even when a graphics driver stalls.
+        if peer:
+            data = peer.frame()
+            with self._lock:
+                if generation != self._generation:
+                    raise PermissionError("picker-ended")
+                self.verify(row, proc, hwnd)
+                return data
         pixels = c.create_string_buffer(3_750_000)  # 5 MB base64 transport
         count = w.UINT()
         received = dll.WbsmGrab(hwnd, title, pixels, len(pixels), c.byref(count))
@@ -99,8 +121,62 @@ class Selection:
                 return
             self._generation += 1
             self._binding = None
+            if self._peer:
+                self._peer.close()
+                self._peer = None
             if self._dll is not None:
                 self._dll.WbsmClose()
 
+    def _matches(self, policy):
+        if not self._peer or not self._binding or not policy:
+            return False
+        rows = [row for row in policy.get("appSnapshots", []) if row.get("systemPicker") is True]
+        return (len(rows) == 1 and rows[0].get("paused") is False
+                and self._peer.record["account"] == policy["account"]
+                and self._binding[0] == self._identity(rows[0]))
 
-selection = Selection()
+    def commit(self, policy):
+        with self._lock:
+            if self._peer and (not self._matches(policy) or not self._peer.check(commit=True)):
+                self.close()
+
+    def detach(self, store, policy):
+        with self._lock:
+            if (self._matches(policy) and policy == store.read()
+                    and self._peer.detach(store, policy)):
+                self._peer = self._binding = None
+                self._generation += 1
+                return True
+            return False
+
+    def reconnect(self, store, policy):
+        """Cold starts and previous-version grants never start a picker or a companion."""
+        import app_snapshots as apps
+        from window_share import WindowShare, _connect, take_ticket
+        with self._lock:
+            if not self._independent or self._binding:
+                return False
+            ticket = take_ticket(store, policy)
+            if not ticket or ticket["account"] != policy["account"] or not apps.cs.desktop_open():
+                return False
+            row = apps.authorized(policy, ticket["grant"])
+            if row.get("systemPicker") is not True or row.get("exactWindow") is not True:
+                return False
+            try:
+                process = apps.cs.psutil.Process(ticket["target"])
+            except apps.cs.psutil.Error:
+                return False
+            self._peer = WindowShare(ticket, _connect(ticket))
+            try:
+                self._binding = (self._identity(row), process, ticket["hwnd"])
+                if (self._matches(policy) and apps.resolve(row, verify_binary=True)[:2] == self._binding[1:]
+                        and policy == store.read() and self._peer.check(commit=True)):
+                    return True
+            except BaseException:
+                self.close()
+                raise
+            self.close()
+            return False
+
+
+selection = Selection(independent=True)

@@ -119,6 +119,8 @@ class SnapshotSetupTests(unittest.TestCase):
         self.show(english=True)
         self.button("Set up snapshots").invoke()
         self.assertEqual(self.selected_tab(), "App snapshots")
+        self.assertTrue(any("120 seconds" in w.cget("text") and "still shared" in w.cget("text")
+                            for w in widgets(self.root.grab_current()) if isinstance(w, ttk.Label)))
         self.assertEqual(self.manager.settings["appSnapshots"], [paused])
         self.install.assert_not_called()
         self.share.assert_not_called()
@@ -164,7 +166,7 @@ class SnapshotSetupTests(unittest.TestCase):
             return []
         with patch.object(cs, "account_sid", return_value="sid"), \
                 patch.object(ui.app_snapshots, "candidates", side_effect=inventory), \
-                patch.object(ra.messagebox, "askyesno", return_value=True), \
+                patch.object(ra.messagebox, "askyesno", return_value=True) as confirm, \
                 patch.object(ui.app_snapshots, "pick_system_window", side_effect=RuntimeError("picker-unconfirmed")) as choose:
             self.button("添加应用").invoke()
             child = self.root.grab_current()
@@ -178,8 +180,11 @@ class SnapshotSetupTests(unittest.TestCase):
             self.assertTrue(self.button("添加选中").instate(["disabled"]))
             self.button("系统选窗").invoke()
             self.until(lambda: self.root.grab_current() is original)
+            self.assertIn("120 秒", confirm.call_args.args[1])
+            self.assertIn("停止共享", confirm.call_args.args[1])
             choose.assert_called_once()
             self.assertEqual(choose.call_args.args[1:], (entry, "keys"))
+            self.assertEqual(choose.call_args.kwargs, {"account": "demo"})
             self.assertGreater(choose.call_args.args[0], 0)
 
     def test_install_error_missing_driver_and_locked_desktop_do_not_continue(self):

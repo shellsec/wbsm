@@ -21,10 +21,12 @@ from build_cua_host import build as build_cua_host
 CUA_HOST = build_cua_host(Path(workpath) / "cua-host")
 DATAS.append((str(CUA_HOST), "cua-host"))
 from build_window_picker import build as build_picker
-PICKER = build_picker(Path(workpath) / "window-picker")
+PICKER, SHARE_HOST = build_picker(Path(workpath) / "window-picker")
 (CUA_HOST.parent / "_wbsm_picker_hash.py").write_text(
-    "SHA256 = '" + hashlib.sha256(PICKER.read_bytes()).hexdigest() + "'\n", encoding="ascii")
+    f"SHA256 = '{hashlib.sha256(PICKER.read_bytes()).hexdigest()}'\n"
+    f"HOST_SHA256 = '{hashlib.sha256(SHARE_HOST.read_bytes()).hexdigest()}'\n", encoding="ascii")
 DATAS.append((str(PICKER), "window-picker"))
+DATAS.append((str(SHARE_HOST), "window-picker"))
 SSH_INSTALLER = os.environ.get("WBSM_OPENSSH_MSI")
 if SSH_INSTALLER:
     installer = Path(SSH_INSTALLER).resolve()

@@ -12249,6 +12249,7 @@ class BatchManagerApp(TaskFeatureMixin):
         self._quit_for_restart()
 
     def _quit_for_restart(self):
+        self._restart_window_share = True
         # 移除托盘图标并退出（不杀子进程，让运行中的脚本继续）
         if getattr(self, '_nid', None):
             try:
@@ -12320,7 +12321,7 @@ class BatchManagerApp(TaskFeatureMixin):
             self.root.mainloop()
         finally:
             if manager := getattr(self.root, "wbsm_management", None):
-                manager.close()
+                manager.close(restart=getattr(self, "_restart_window_share", False))
             if monitor := getattr(self, "_desktop_monitor", None):
                 monitor.close()
 
