@@ -511,13 +511,16 @@ def _connection_handoff(connection, detected_public_ip=None, *, tailscale=None, 
     elif management and management.get("sshWindowState") == "keys-changed":
         access_help += "SSH 公钥已变更或无法核实。需要在本机重新确认主窗口截图授权。"
     if management and management.get("instance"):
+        if management.get("computerUseEnabled") is False and management.get("appSnapshots"):
+            access_help += "Computer Use 已关闭，应用清单仍保留。请勿发起应用截图或自行重新开启。"
         access_help += (
+            "Computer Use 的只读截图和临时键鼠操作分别授权。只需截图时，先用 --app-snapshots 核对已保存权限，无需开启临时控制。"
             "未授权的普通应用，仅在用户明确要求时才用 python remote_cli.py <alias> --request-app-snapshot <app.exe> 提交只读截图申请。"
             "pending 只表示待审批。请将申请编号和实例号交给独立的 Windows 桌面所有者。所有者可在控制端运行 python approve_app.py <owner> <申请编号> --instance <实例号> --via-api 核对窗口并确认。不要代批或索取凭据。"
-            "管理员窗口仅使用桌面所有者经 Windows 系统选窗确认的当前授权，不能通过远程申请代选。"
+            "管理员窗口仅使用桌面所有者在「远程运维 → Computer Use → 权限设置」经 Windows 系统选窗确认的当前授权，不能通过远程申请代选。"
             "仅当原窗口仍在共享时，WBSM 自行重启或升级才可在 120 秒内重连。关机、正常退出 WBSM、关闭目标窗口或共享提示窗、停止共享均不保留。"
             "审批后或重连后，等图形界面和本机 API 恢复，用 --app-snapshots 核对原授权。遇到 picker-ended 应停止，提示桌面所有者在本机重新选窗并保存。")
-    if management and management.get("appSnapshots"):
+    if management and management.get("appSnapshots") and management.get("computerUseEnabled", True) is True:
         access_help += (
             "已授权应用截图请用已登记的 SSH 别名和本机 API 主密钥 WBSM_API_KEY。用户明确指定已授权的应用时，运行 python remote_cli.py <alias> --app-screenshot <app.exe> app.png，使用新文件名。"
             "控制端自动核对唯一的 ready 授权，无需逐次审批。系统选窗需要自定义主密钥。同名多条时用 --app-snapshots 核对，明确目标后再用 --app-screenshot <grant> app.png。"
@@ -2014,21 +2017,25 @@ def show_remote_access(parent, get_public_ip=lambda: None, *, get_task_api=None,
     def refresh_management():
         label = tr("远程管理", "Management")
         if manager.active():
-            label += {"saved": tr(" · 开 · SSH 截图已授权", " · On · SSH window granted"),
-                      "paused": tr(" · 开 · SSH 截图已暂停", " · On · SSH snapshots paused"),
+            label += {"saved": tr(" · 开 · 主窗口截图已授权", " · On · Main window granted"),
+                      "paused": tr(" · 开 · 主窗口截图已暂停", " · On · Main window paused"),
                       "keys-changed": tr(" · 开 · 公钥需复核", " · On · Recheck SSH keys")
                       }.get(manager.ssh_window_state(connection.get("account")),
-                            tr(" · 开 · SSH 截图未授权", " · On · No SSH window grant"))
+                            tr(" · 开 · 主窗口截图未授权", " · On · Main window not shared"))
         elif manager.settings or manager.fault:
             label += tr(" · 待检查", " · Check")
         else:
             label += tr(" · 关", " · Off")
         management_button.configure(text=label)
 
-    def open_management(*, snapshots=False):
+    def open_management(*, snapshots=False, enable=False):
         from management_ui import show
         if manager and connection:
-            show(manager, dialog, connection["account"], tr, access_overview, snapshots=snapshots)
+            def saved():
+                access_overview()
+                refresh_cua()
+                refresh_preview()
+            show(manager, dialog, connection["account"], tr, saved, snapshots=snapshots, enable_snapshots=enable)
 
     if manager:
         management_button = ttk.Button(copy_bar, command=open_management)
@@ -2093,7 +2100,7 @@ def show_remote_access(parent, get_public_ip=lambda: None, *, get_task_api=None,
         dialog, connection, lambda:current_service_status, can_share, copy_text,
         lambda:current_handoff(connection) if connection else None,
         refresh_preview, desktop_endpoints, extras=details, endpoint_row=endpoint_row, tr=tr, manager=manager,
-        open_snapshots=(lambda: open_management(snapshots=True)) if manager else None)
+        open_snapshots=(lambda enable=False: open_management(snapshots=True, enable=enable)) if manager else None)
     if manager:
         manager.share = get_share
         last_management = None

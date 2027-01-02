@@ -8,6 +8,7 @@ import time
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 
+import app_snapshots
 import cua_runtime as rt
 import cua_session as cs
 from managed_dialog import ManagedDialog
@@ -15,30 +16,36 @@ from managed_dialog import ManagedDialog
 
 def attach(dialog, connection, service, authorized, copy, handoff, display, endpoints,
            *, extras, endpoint_row, tr, manager=None, open_snapshots=None):
-    bar = ttk.Frame(dialog)
+    bar = ttk.LabelFrame(dialog, text=tr("Computer Use · AI 桌面操作", "Computer Use"), padding=(8, 5))
     bar.grid(row=8, column=0, sticky="ew", padx=12, pady=(0, 10))
-    setup = ttk.Frame(extras)
+    options = ttk.LabelFrame(extras, text=tr("Computer Use · 高级设置", "Computer Use · Advanced"), padding=(6, 3))
+    options.pack(fill="x", pady=3)
+    setup = ttk.Frame(options)
     setup.pack(anchor="w", pady=3)
+    drivers = ttk.Frame(options)
+    drivers.pack(anchor="w", pady=3)
     sharing = ttk.Frame(bar)
     sharing.pack(anchor="w", pady=(3, 0))
     status = dialog.variable()
     hint = dialog.variable()
     targets = dialog.variable()
+    configured_use = dialog.variable(tk.BooleanVar, False)
     view_only = dialog.variable(tk.BooleanVar, False)
     root = rt.home()
     share = None
     busy = False
-    title = tr("桌面控制", "Desktop control")
+    title = tr("Computer Use · AI 桌面操作", "Computer Use")
     choices = {}
     copied_until = 0
     auto_copied = False
     setup_failure = None
     setup_generation = 0
-    online_share = offline_share = install_for_snapshots = False
+    driver_ready_at_refresh = False
 
     def show_targets(apps, counts=None, *, active=False):
         # Only display executable names locally. Never send this inventory or
         # window titles to the clipboard, HTTP status, or the remote AI.
+        target_label.pack(anchor="w", before=hint_label, pady=(3, 0))
         if not apps:
             info = counts or {}
             targets.set(tr(f"可共享应用 0 个 · 已最小化 {info.get('minimized', 0)} · 权限受限或已退出 {info.get('restricted', 0)}",
@@ -134,7 +141,7 @@ def attach(dialog, connection, service, authorized, copy, handoff, display, endp
         picker.configure(state="readonly" if editable and len(choices)>1 else "disabled")
 
     def update():
-        nonlocal auto_copied, copied_until, online_share, offline_share, install_for_snapshots
+        nonlocal auto_copied, copied_until, driver_ready_at_refresh
         if busy:
             return
         diagnostic.pack_forget()
@@ -162,46 +169,26 @@ def attach(dialog, connection, service, authorized, copy, handoff, display, endp
         can_start = available and online and not active
         version_current = ready and version == rt.VERSION
         permission = tr("本次查看", "viewing") if view_only.get() else tr("本次控制", "control")
-        if not ready:
-            primary = tr(f"安装并允许{permission}", f"Install & allow {permission}")
-        else:
-            primary = tr("允许本次查看并复制 Codex 命令", "Allow viewing & copy Codex command") if view_only.get() else tr(
-                "允许本次控制并复制 Codex 命令", "Allow & copy Codex command")
-        direct.configure(text=primary)
-        # Bind the exact intent shown on the button. A service change must not
-        # silently turn a local-only install or a verification into a grant.
-        online_share, offline_share = can_start and not version_current, can_start
-        if online_share:
-            label = tr("在线更新" if ready else "在线安装", "Update" if ready else "Online install")
-            install.configure(text=tr(f"{label}并允许{permission}", f"{label} & allow {permission}"))
-        else:
-            label = (tr("检查 Cua", "Verify Cua") if version_current else
-                     tr("仅更新 Cua", "Update only") if ready else tr("仅安装 Cua", "Install only"))
-            install.configure(text=f"{label} {rt.VERSION}")
-        if can_start:
-            offline.configure(text=tr(f"离线 ZIP 并允许{permission}", f"ZIP & allow {permission}"))
-        else:
-            offline.configure(text=tr("仅安装离线 ZIP", "Install ZIP only"))
+        direct.configure(text=tr("临时查看", "Temporary view") if view_only.get()
+                         else tr("临时控制", "Temporary control"))
+        # Driver maintenance and screenshot permissions never start a control session.
+        label = (tr("检查 Cua", "Verify Cua") if version_current else
+                 tr("仅更新 Cua", "Update only") if ready else tr("仅安装 Cua", "Install only"))
+        install.configure(text=f"{label} {rt.VERSION}")
+        configured = bool(connection.get("enabled") and connection.get("account"))
         if open_snapshots:
-            install_for_snapshots = not ready
-            snapshots.configure(text=tr("安装 Cua 并设置截图", "Install Cua & set up snapshots") if install_for_snapshots
-                                else tr("设置应用截图", "Set up snapshots"))
-            configured = connection.get("enabled") and connection.get("account")
-            snapshots.state(["!disabled" if configured and available and not active else "disabled"])
-            if active:
-                snapshot_note.configure(text=tr("本次桌面共享结束后可设置。", "Available after desktop sharing ends."))
-            elif not configured:
-                snapshot_note.configure(text=tr("请先启用 SSH。", "Enable SSH first."))
-            else:
-                snapshot_note.configure(text=tr("选择窗口并保存后才授权只读截图。",
-                                                "Select windows and save to grant read-only snapshots."))
+            driver_ready_at_refresh = ready
+            enabled = configured and snapshots_enabled()
+            configured_use.set(enabled)
+            snapshots.state(["!disabled" if configured and not active and (enabled or can_start) else "disabled"])
+            permissions.state(["!disabled" if configured and not active else "disabled"])
         if manager and manager.active() and can_start:
             delegated.configure(text=tr(f"允许 API 启动{permission}", f"Allow API to start {permission}"))
-            delegated.pack(side="left", before=single_status, padx=(0,5))
+            delegated.pack(side="left", padx=(0,5))
             delegated.state(["!disabled"])
         else:
             delegated.pack_forget()
-        if active or (connection.get("enabled") and service()=="Running"):
+        if active or (configured and (service() == "Running" or open_snapshots)):
             bar.grid()
         else:
             bar.grid_remove()
@@ -211,7 +198,10 @@ def attach(dialog, connection, service, authorized, copy, handoff, display, endp
         else:
             codex.pack_forget()
             end.pack_forget()
-            direct.pack(side="left", padx=(0,5))
+            if configured and service() == "Running":
+                direct.pack(side="left", padx=(0,5))
+            else:
+                direct.pack_forget()
         sync_remote_buttons()
         for button, enabled in ((install, not active and supported), (offline, not active and supported),
                                 (remove, not active and os.path.lexists(rt.executable(root).parent)),
@@ -222,14 +212,14 @@ def attach(dialog, connection, service, authorized, copy, handoff, display, endp
         if active:
             return
         targets.set("")
-        if online and available and cs.psutil:
-            counts = {}
-            try:
-                show_targets(cs.session_apps(counts=counts), counts)
-            except (OSError, RuntimeError):
-                targets.set(tr("应用列表暂时不可用，请检查桌面后刷新。", "App list unavailable. Check the desktop and refresh."))
-        status.set(f"{tr('已就绪', 'Ready')} · {version}" if ready else
-                   tr("首次使用自动安装", "Installs on first use") if supported else tr("系统不支持", "Unsupported"))
+        target_label.pack_forget()
+        # Saved scope is distinct from a live session. Opening this dialog does
+        # not need to enumerate the desktop or take a frame.
+        scope = saved_scope()
+        status.set(tr("驱动已就绪", "Driver ready") if ready else
+                   tr("未安装驱动", "Driver not installed") if supported else tr("系统不支持", "Unsupported"))
+        if scope:
+            status.set(status.get() + " · " + scope)
         if not supported:
             hint.set(tr("需要 Windows 10 / Server 2016 或更高版本（x64 / ARM64）", "Requires Windows 10 / Server 2016 or later (x64 / ARM64)."))
         elif not available:
@@ -238,26 +228,90 @@ def attach(dialog, connection, service, authorized, copy, handoff, display, endp
             hint.set(tr("请检查 SSH 地址和端口。", "Check the SSH address and port."))
         elif details := failure_details():
             startup_notice(details)
+        elif open_snapshots:
+            if not scope:
+                hint.set(tr("勾选后按需安装组件，在权限设置中保存截图窗口。临时控制在「更多设置」。",
+                            "Check to set up snapshots and save windows in Permissions. Temporary control is under More."))
+            elif not configured_use.get():
+                hint.set(tr("应用截图已关闭，原授权清单已保留。管理员窗口需重新选窗。",
+                            "App snapshots off. Saved grants retained. Elevated windows need a new Windows selection."))
+            elif not ready:
+                hint.set(tr("截图配置已保存。普通应用需要在「更多设置」安装 Cua。",
+                            "Settings saved. Install Cua under More for standard apps."))
+            else:
+                hint.set(tr("已保存只读截图设置，可关闭此窗口。临时键鼠操作在「更多设置」。",
+                            "Read-only snapshot settings saved. You can close this window. Temporary input is under More."))
         elif view_only.get():
-            hint.set(tr("先打开要查看的普通应用窗口，再点允许。本次仅可查看和截图。",
-                        "Open the app window as a standard user before allowing access. View and capture only."))
+            hint.set(tr("临时查看仅共享一个普通应用，不允许点击或输入。", "Temporary view shares one app without input."))
         else:
-            hint.set(tr("先打开目标应用窗口，再点允许。AI 只能从当时可共享的应用中选一个。",
-                        "Open the app before granting. The AI may choose one eligible app open at that time."))
+            hint.set(tr("临时控制允许 AI 查看、点击和输入一个普通应用。",
+                        "Temporary control allows viewing, clicking and typing in one standard app."))
+
+    def snapshots_enabled():
+        policy = getattr(manager, "settings", None)
+        return (isinstance(policy, dict) and policy.get("account") == connection.get("account")
+                and app_snapshots.computer_use_enabled(policy))
+
+    def saved_scope():
+        policy = getattr(manager, "settings", None)
+        if not isinstance(policy, dict) or policy.get("account") != connection.get("account"):
+            return ""
+        rows = policy.get("appSnapshots", [])
+        if not rows:
+            return ""
+        paused = getattr(manager.service, "paused_apps", ())
+        n = sum(1 for row in rows if row.get("paused") or row["id"] in paused)
+        label = tr(f"已保存截图授权 {len(rows)} 项", f"{len(rows)} saved for snapshots")
+        if not manager.active():
+            return label + tr(" · 管理未就绪", " · Management offline")
+        return label + (tr(f" · 暂停 {n} 项", f" · {n} paused") if n else "")
+
+    def save_switch(enabled):
+        try:
+            if ((enabled and not saved_scope())
+                    or not manager.set_computer_use(connection["account"], enabled)):
+                open_snapshots(enable=enabled)
+            else:
+                display()
+        except (ValueError, RuntimeError, OSError) as exc:
+            messagebox.showerror(title, str(exc), parent=dialog)
+        finally:
+            update()
+
+    def toggle_computer_use():
+        # The switch reflects committed policy only. Cancelling first setup must leave it off.
+        requested = configured_use.get()
+        configured_use.set(snapshots_enabled())
+        if (requested == configured_use.get() or busy or (share and share.state != "ended")
+                or not connection.get("enabled") or not connection.get("account")
+                or dialog.grab_current() not in (None, dialog)):
+            return
+        if requested:
+            if (not cs.desktop_open() or service() != "Running" or not endpoint()
+                    or not rt.supported() or rt.installed(root) != driver_ready_at_refresh):
+                update()
+                return
+            if not driver_ready_at_refresh:
+                operate("snapshots")
+                return
+        save_switch(requested)
+
+    def permissions_page():
+        if (not busy and open_snapshots and not (share and share.state != "ended")
+                and connection.get("enabled") and connection.get("account")
+                and dialog.grab_current() in (None, dialog)):
+            open_snapshots()
 
     def operate(action, apps=None, revision=None):
         nonlocal busy
         account = connection.get("account")
         generation = setup_generation
+        policy = getattr(manager, 'settings', None)
         if action == "snapshots":
-            if (busy or (share and share.state != "ended") or not account
-                    or not connection.get("enabled") or not cs.desktop_open()):
-                return
-            if not install_for_snapshots:
-                if rt.installed(root):
-                    open_snapshots()
-                else:
-                    update()
+            if (busy or (share and share.state != "ended") or not account or driver_ready_at_refresh
+                    or not connection.get("enabled") or not cs.desktop_open() or not endpoint()
+                    or service() != "Running" or not rt.supported() or rt.installed(root)):
+                update()
                 return
         selected_endpoint = endpoint()
         selected_view = view_only.get()
@@ -304,8 +358,9 @@ def attach(dialog, connection, service, authorized, copy, handoff, display, endp
             if (start_after or action == "snapshots") and (
                     generation != setup_generation or not cs.desktop_open()
                     or account != connection.get("account") or not connection.get("enabled")
-                    or (start_after and (selected_endpoint != endpoint() or service() != "Running"
-                                        or selected_view != view_only.get()))):
+                    or selected_endpoint != endpoint() or service() != "Running"
+                    or (action == "snapshots" and policy is not getattr(manager, "settings", None))
+                    or (start_after and selected_view != view_only.get())):
                 cancelled = True
             while not reports.empty():
                 kind, value = reports.get_nowait()
@@ -336,10 +391,10 @@ def attach(dialog, connection, service, authorized, copy, handoff, display, endp
                     display()
                     if action == "snapshots":
                         if not cancelled and rt.installed(root) and dialog.grab_current() in (None, dialog):
-                            open_snapshots()
+                            save_switch(True)
                         else:
-                            snapshot_note.configure(text=tr("未打开授权页，请核对环境后重试。",
-                                                            "Setup changed. Review and retry snapshot setup."))
+                            hint.set(tr("未打开权限设置，请核对环境后重试。",
+                                                            "Setup changed. Review Permissions and try again."))
                 return
             dialog.after(120,poll)
         threading.Thread(target=run,daemon=True).start()
@@ -417,7 +472,7 @@ def attach(dialog, connection, service, authorized, copy, handoff, display, endp
                 hint.set(tr("请解锁当前桌面，用同一用户以普通权限打开 WBSM 和目标应用。无需关闭 UAC。",
                             "Unlock the desktop. Run WBSM and the app as the same standard user. Leave UAC enabled."))
                 return
-            status.set(tr("桌面操作已结束", "Session ended"))
+            status.set(tr("临时控制已结束", "Temporary session ended"))
             if current.error:
                 messagebox.showerror(title,current.error,parent=dialog)
             return
@@ -506,7 +561,7 @@ def attach(dialog, connection, service, authorized, copy, handoff, display, endp
                             "Checking the desktop and Cua driver. First launch may take longer. Stop at any time."))
         dialog.after(250,lambda:monitor(current,snapshot))
 
-    def enable(*, direct_control=False, apps=None, revision=None, setup_action=None, defer=False):
+    def enable(*, direct_control=False, apps=None, revision=None, defer=False):
         nonlocal share, auto_copied, copied_until, setup_failure
         if busy or (share and share.state != "ended"):
             return
@@ -526,16 +581,16 @@ def attach(dialog, connection, service, authorized, copy, handoff, display, endp
                 # applications that opened while the installer was running.
                 visible = cs.session_apps(counts=counts)
                 apps = {pid:p for pid,p in apps.items() if visible.get(pid) == p}
-            if not defer and (setup_action or not rt.installed(root)):
-                operate(setup_action or "share", apps, revision)
+            if not defer and not rt.installed(root):
+                operate("share", apps, revision)
                 return
             if not cs.psutil:
                 raise ValueError("缺少 psutil / Install psutil")
             if apps == {}:
                 status.set(tr("未共享 · 无可用窗口", "Not shared · No eligible window"))
                 show_targets(apps, counts)
-                hint.set(tr("请在当前桌面打开有标题的普通权限窗口并取消最小化，再点允许。仅有托盘图标时无法截图。",
-                            "Open a titled, standard-user window on this desktop and restore it before granting. Tray icons cannot be captured."))
+                hint.set(tr("临时控制需要可见的普通权限窗口。管理员窗口截图请在权限设置里使用系统选窗。",
+                            "Open a visible standard app for temporary access. For elevated snapshots use Permissions and Windows picker."))
                 return
             if apps:
                 show_targets(apps, active=True)
@@ -586,15 +641,19 @@ def attach(dialog, connection, service, authorized, copy, handoff, display, endp
         b=ttk.Button(row,text=text,command=command)
         b.pack(side="left",padx=(0,5))
         return b
-    ttk.Label(sharing,text=tr("Cua 桌面", "Cua desktop"),width=12).pack(side="left")
     read_only = ttk.Checkbutton(setup, text=tr("仅查看", "View only"), variable=view_only, command=update)
     read_only.pack(side="left", padx=(0,5))
     select = button(setup,tr("启用桌面操作（逐次确认）", "Ask per app"),enable)
-    install = button(setup,"",lambda:enable(direct_control=True, setup_action="install") if online_share else operate("install"))
-    offline = button(setup,"",lambda:enable(direct_control=True, setup_action="zip") if offline_share else operate("zip"))
-    local = button(setup,tr("本机配置", "Local MCP"),lambda:operate("copy"))
-    remove = button(setup,tr("卸载 Cua", "Remove Cua"),lambda:operate("remove"))
-    remote = button(setup,tr("复制远程 MCP", "Copy SSH MCP"),remote_config)
+    install = button(drivers,"",lambda:operate("install"))
+    offline = button(drivers,tr("仅安装离线 ZIP", "Install ZIP only"),lambda:operate("zip"))
+    local = button(drivers,tr("本机配置", "Local MCP"),lambda:operate("copy"))
+    remove = button(drivers,tr("卸载 Cua", "Remove Cua"),lambda:operate("remove"))
+    remote = button(drivers,tr("复制远程 MCP", "Copy SSH MCP"),remote_config)
+    if open_snapshots:
+        snapshots = ttk.Checkbutton(sharing, text=tr("启用 Computer Use", "Enable Computer Use"),
+                                    variable=configured_use, command=toggle_computer_use)
+        snapshots.pack(side="left", padx=(0,5))
+        permissions = button(sharing, tr("权限设置", "Permissions"), permissions_page)
     actions = ttk.Frame(sharing)
     actions.pack(side="left")
     single = ttk.Label(endpoint_row)
@@ -604,23 +663,19 @@ def attach(dialog, connection, service, authorized, copy, handoff, display, endp
         auto_copied, copied_until = False, 0
         display()
     picker.bind("<<ComboboxSelected>>", selected)
-    direct = button(actions,tr("允许本次控制并复制 Codex 命令", "Allow & copy Codex command"),lambda:enable(direct_control=True))
+    direct = button(setup, "", lambda:enable(direct_control=True))
     codex = button(actions,tr("复制 Codex 命令", "Copy Codex command"),lambda:remote_config(True))
     end = button(actions,tr("停止控制", "Stop control"),end_share)
     diagnostic = ttk.Button(actions, text=tr("复制诊断", "Copy diagnostics"), command=copy_diagnostic)
-    delegated = ttk.Button(sharing, command=lambda:enable(direct_control=True, defer=True))
+    delegated = ttk.Button(setup, command=lambda:enable(direct_control=True, defer=True))
     buttons = (install,offline,local,select,direct,remote,codex,end,remove,read_only,delegated)
     if open_snapshots:
-        snapshot_row = ttk.Frame(extras)
-        snapshot_row.pack(anchor="w", pady=3)
-        snapshots = button(snapshot_row, "", lambda: operate("snapshots"))
-        snapshot_note = ttk.Label(snapshot_row, wraplength=360)
-        snapshot_note.pack(side="left")
-        buttons += (snapshots,)
-    single_status = ttk.Label(sharing,textvariable=status)
-    single_status.pack(side="left")
-    ttk.Label(bar, textvariable=targets, wraplength=530).pack(anchor="w", pady=(3,0))
-    ttk.Label(bar,textvariable=hint,wraplength=530).pack(anchor="w", pady=(4,0))
+        buttons += (snapshots, permissions)
+    single_status = ttk.Label(sharing, textvariable=status, wraplength=250)
+    single_status.pack(side="left", padx=(4,0))
+    target_label = ttk.Label(bar, textvariable=targets, wraplength=535)
+    hint_label = ttk.Label(bar, textvariable=hint, wraplength=535)
+    hint_label.pack(anchor="w", pady=(4,0))
     dialog.bind("<Destroy>",lambda event:end_share() if event.widget==dialog else None,add="+")
     update()
     return update, end_share, lambda: share, endpoint

@@ -12,7 +12,7 @@ class RenewTests(unittest.TestCase):
     def setUp(self):
         self.tab = tab = ui.AppTab.__new__(ui.AppTab)
         tab.top, tab.tree, tab.hint, tab.draw = Mock(), Mock(), Mock(), Mock()
-        tab.manager = SimpleNamespace(service=SimpleNamespace(paused_apps=()))
+        tab.manager = SimpleNamespace(settings={}, service=SimpleNamespace(paused_apps=()))
         tab.tr = lambda zh, en: en
         tab.sid, tab.account, tab.revision = "sid", "demo", "new"
         self.entry = (Mock(), 11, "D:/Editor.exe", "Main", "File 1")
@@ -71,6 +71,18 @@ class RenewTests(unittest.TestCase):
         self.tab.manager.service.paused_apps = {"old-id"}
         with self.assertRaisesRegex(ValueError, "paused"):
             self.tab.policy("sid")
+
+    def test_global_off_overrides_ready_without_losing_local_or_api_pause(self):
+        self.tab.manager.settings = dict(computerUseEnabled=False)
+        self.old["revision"] = "new"
+        self.tab.states["old-id"] = "ready"
+        self.assertEqual("Local pause", self.tab._state(self.old))
+        self.old["paused"] = False
+        self.assertEqual("Snapshots off", self.tab._state(self.old))
+        self.tab.manager.service.paused_apps = {"old-id"}
+        self.assertEqual("API paused", self.tab._state(self.old))
+        self.tab.manager.settings["computerUseEnabled"] = True
+        self.assertEqual("API paused", self.tab._state(self.old))
 
     def test_status_distinguishes_key_change_binary_change_and_minimized(self):
         self.old["paused"] = False

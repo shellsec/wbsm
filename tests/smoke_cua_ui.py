@@ -63,9 +63,12 @@ def run(archive):
         for module, attr, value in [
             (ra, "_desktop_mcp_root", legacy), (ra, "_load_connection_info", info),
             (ra, "_service_status", "Running"), (ra, "_detect_tailscale", {"status": "missing"}),
+            (ra, "starts_with_wbsm", False), (ra, "_browser_root", tmp / "browser"),
+            (ra, "_browser_handoff", {"status": "not-ready"}), (cs, "grant_revision", "keys"),
             (ra, "_configure", {"keys": []}), (rt, "home", tmp / "Cua"),
             (cs, "desktop_open", True), (cs, "account_sid", "test"), (cs, "identity", ("test", False)),
-            (cs, "windows", [(proc, "test process")]), (cs, "Share", share),
+            (cs, "windows", [(proc, "test process")]), (cs.standard, "standard_target", True),
+            (cs, "Share", share),
             (ra.messagebox, "askyesno", True), (tk.Misc, "clipboard_clear", None),
         ]:
             stack.enter_context(patch.object(module, attr, return_value=value))
@@ -77,7 +80,13 @@ def run(archive):
         stack.callback(root.destroy)
         ra.show_remote_access(root)
         until(lambda: button("启用桌面操作").instate(["!disabled"]))
-        assert button("安装并允许本次控制").winfo_viewable()
+        panel, = (w for w in widgets(root) if isinstance(w, ttk.LabelFrame)
+                  and w.cget("text") == "Computer Use · AI 桌面操作")
+        assert panel.winfo_viewable() and not button("临时控制").winfo_viewable()
+        assert not button("权限设置")
+        assert not any(isinstance(w, ttk.Checkbutton) and w.cget("text") == "启用 Computer Use"
+                       for w in widgets(panel))
+        assert not button("仅安装离线 ZIP").winfo_viewable()
         assert not button("启用 SSH").winfo_viewable()
         assert not button("停止服务").winfo_viewable()
         assert not any(w.winfo_viewable() for w in widgets(root) if isinstance(w, tk.Text))
@@ -87,6 +96,7 @@ def run(archive):
         assert not button("启用桌面操作").winfo_viewable()
         button("更多设置").invoke()
         until(lambda: button("修改密码").winfo_viewable())
+        assert button("临时控制").winfo_viewable()
         assert button("停止服务").winfo_viewable()
         assert any(w.winfo_viewable() and "aiInstructions" in w.get("1.0","end")
                    for w in widgets(root) if isinstance(w, tk.Text))
@@ -94,10 +104,18 @@ def run(archive):
         button("卸载 Windows-MCP").invoke()
         until(lambda: not button("卸载 Windows-MCP"))
         assert not stub.exists()
-        with patch.object(cs, "session_apps", return_value={42:proc}), \
-                patch.object(ra.filedialog, "askopenfilename", return_value=""):
-            button("离线 ZIP 并允许本次控制").invoke()
-            assert not share.start.called and not download.called
+        with patch.object(ra.filedialog, "askopenfilename", return_value="") as choose, \
+                patch.object(rt, "install") as install:
+            button("仅安装离线 ZIP").invoke()
+            choose.assert_called_once()
+            install.assert_not_called()
+            online = button(f"仅安装 Cua {rt.VERSION}")
+            assert online.winfo_viewable()
+            online.invoke()
+            until(lambda: online.instate(["!disabled"]))
+            install.assert_called_once()
+            cs.Share.assert_not_called()
+            assert not download.called and not copies
         with patch.object(rt, "install", side_effect=rt.DriverStartupError(rt.DLL_INIT_FAILED)):
             button("启用桌面操作").invoke()
             until(lambda: button("复制诊断").winfo_viewable())
@@ -152,20 +170,22 @@ def run(archive):
         until(lambda: len(copies) == 5)
         assert json.loads(copies[-1])["desktopEnvironment"]["permission"] == "interact"
         button("停止控制").invoke()
-        until(lambda: share.stop.is_set() and button("启用桌面操作").instate(["!disabled"]))
-        button("收起设置").invoke()
-        until(lambda:not button("修改密码").winfo_viewable())
+        until(lambda: share.stop.is_set() and button("启用桌面操作").instate(["!disabled"])
+              and button("临时控制").winfo_viewable())
         def restart():
             share.process, share.control, share.state, share.preapproved = None, False, "waiting", True
             share.startup_status, share.error, share.has_connected = None, "", False
             share.stop.clear()
         share.start.side_effect = restart
         with patch.object(cs, "session_apps", return_value={42:proc}):
-            button("允许本次控制").invoke()
+            button("临时控制").invoke()
             until(lambda: len(copies) == 6)
         assert copies[-1].startswith('codex -c ') and "192.0.2.2" in copies[-1] and "'2222'" in copies[-1]
-        assert button("停止控制").winfo_viewable()
-        assert not button("允许本次控制").winfo_viewable()
+        button("收起设置").invoke()
+        until(lambda: not button("修改密码").winfo_viewable())
+        for action in ("停止控制", "复制 Codex"):
+            assert button(action).winfo_viewable() and button(action) in widgets(panel)
+        assert not button("临时控制").winfo_viewable()
         button("复制 AI 接入信息").invoke()
         until(lambda: len(copies) == 7)
         direct = json.loads(copies[-1])
@@ -182,7 +202,10 @@ def run(archive):
         button("复制 Codex").invoke()
         assert copies[-1] == direct["desktopEnvironment"]["codexCommand"]
         button("停止控制").invoke()
-        until(lambda: share.stop.is_set() and button("允许本次控制").winfo_viewable())
+        until(lambda: share.stop.is_set() and not button("停止控制").winfo_viewable())
+        assert not button("临时控制").winfo_viewable()
+        button("更多设置").invoke()
+        until(lambda: button("临时控制").winfo_viewable())
         count = len(copies)
 
         def failed_start():
@@ -197,9 +220,9 @@ def run(archive):
 
         with patch.object(cs, "session_apps", return_value={42:proc}):
             share.start.side_effect = failed_start
-            button("允许本次控制").invoke()
+            button("临时控制").invoke()
             until(startup_failed)
-            assert button("允许本次控制").instate(["!disabled"])
+            assert button("临时控制").instate(["!disabled"])
             assert not button("停止控制").winfo_viewable()
             assert len(copies) == count
             assert button("复制诊断").winfo_viewable()
@@ -222,7 +245,7 @@ def run(archive):
                 share.startup_diagnostics.update(stage="preflight", modes=["linked", "restricted", "safer"],
                     results={"linked":"no-split-token", "restricted":"0xC0000142", "safer":"0xC0000142"})
             share.start.side_effect = failed_no_split
-            button("允许本次控制").invoke()
+            button("临时控制").invoke()
             until(lambda: any(isinstance(w, ttk.Label) and w.winfo_viewable()
                               and "没有配对的普通权限令牌" in w.cget("text") for w in widgets(root)))
             button("复制诊断").invoke()
@@ -233,29 +256,28 @@ def run(archive):
                     {"linked": "non-primary-token", "desktop": "timeout"})
                 end()
             share.start.side_effect = failed_desktop
-            button("允许本次控制").invoke()
+            button("临时控制").invoke()
             until(lambda: any(isinstance(w, ttk.Label) and w.winfo_viewable()
                               and "普通桌面启动失败" in w.cget("text") for w in widgets(root)))
             button("复制诊断").invoke()
             assert json.loads(copies.pop())["results"]["desktop"] == "timeout"
             share.start.side_effect = restart
-            button("允许本次控制").invoke()
+            button("临时控制").invoke()
             until(lambda: button("停止控制").winfo_viewable() and not startup_failed())
             assert not button("复制诊断").winfo_viewable()
             assert copies[-1].startswith("codex -c ")
             button("停止控制").invoke()
-            until(lambda: share.stop.is_set() and button("允许本次控制").winfo_viewable())
+            until(lambda: share.stop.is_set() and button("临时控制").winfo_viewable())
         print("DLL initialization errors are inline, safe in the handoff and retryable")
-        button("更多设置").invoke()
         view_only = next(w for w in widgets(root) if isinstance(w, ttk.Checkbutton)
                          and w.cget("text").startswith("仅查看"))
         until(view_only.winfo_viewable)
         view_only.invoke()
-        assert button("允许本次查看").instate(["!disabled"])
+        assert button("临时查看").instate(["!disabled"])
         count = len(copies)
         share.view_only, share.can_control = True, False
         with patch.object(cs, "session_apps", return_value={42:proc}):
-            button("允许本次查看").invoke()
+            button("临时查看").invoke()
             until(lambda: len(copies) > count)
         assert cs.Share.call_args.kwargs["view_only"] and view_only.instate(["disabled"])
         button("复制 AI 接入信息").invoke()
@@ -265,34 +287,46 @@ def run(archive):
         assert "仅可查看" in readonly["aiInstructions"]
         button("停止控制").invoke()
         until(lambda: share.stop.is_set() and view_only.instate(["!disabled"]))
-        view_only.invoke()
-        assert button("允许本次控制").instate(["!disabled"])
         print("View-only grant, disabled toggle while active, handoff and stop OK")
         count = len(copies)
-        with patch.object(cs, "session_apps", return_value={42:proc}), \
-                patch.object(ra.filedialog, "askopenfilename", return_value=str(archive)):
-            button("离线 ZIP 并允许本次控制").invoke()
-            until(lambda: len(copies) > count)
-            assert copies[-1].startswith("codex -c ")
-            button("停止控制").invoke()
-            until(lambda: share.stop.is_set() and view_only.instate(["!disabled"]))
-        previous = share.start.call_count
-        button("检查 Cua").invoke()
-        until(lambda: button("检查 Cua").instate(["!disabled"]))
-        assert share.start.call_count == previous
-        print("Offline ZIP starts once, cancellation and verify-only do not grant access")
-        count = len(copies)
         previous = cs.Share.call_count
+        share.view_only, share.can_control = False, True
+        with patch.object(rt, "installed_version", return_value=rt.PREVIOUS_VERSION), \
+                patch.object(rt, "install") as install:
+            view_only.invoke()
+            assert button("临时控制").instate(["!disabled"])
+            update = button(f"仅更新 Cua {rt.VERSION}")
+            update.invoke()
+            until(lambda: update.instate(["!disabled"]))
+            install.assert_called_once()
+        with patch.object(ra.filedialog, "askopenfilename", return_value=str(archive)), \
+                patch.object(rt, "install", wraps=rt.install) as install:
+            offline = button("仅安装离线 ZIP")
+            offline.invoke()
+            until(lambda: offline.instate(["!disabled"]))
+            install.assert_called_once()
+            assert install.call_args.args[2] == archive
+            verify = button(f"检查 Cua {rt.VERSION}")
+            verify.invoke()
+            until(lambda: verify.instate(["!disabled"]))
+            assert install.call_count == 2 and install.call_args.args[2] is None
+        download.assert_called_once()
+        assert cs.Share.call_count == previous and len(copies) == count
+        print("Offline ZIP, cancellation, online install, update and verification do not grant access")
         with patch.object(cs, "session_apps", return_value={}):
-            button("允许本次控制").invoke()
+            button("临时控制").invoke()
             until(lambda: any(isinstance(w, ttk.Label) and "无可用窗口" in w.cget("text") for w in widgets(root)))
             assert not button("复制 Codex").winfo_viewable()
             assert cs.Share.call_count == previous and len(copies) == count
         share.start.side_effect = restart
         share.test_window, share.capture_diagnostics = False, None
+        button("卸载 Cua").invoke()
+        until(lambda: button(f"仅安装 Cua {rt.VERSION}") and button("临时控制").instate(["!disabled"]))
         with patch.object(cs, "session_apps", return_value={42:proc}):
-            button("允许本次控制").invoke()
+            button("临时控制").invoke()
             until(lambda: len(copies) > count)
+        assert download.call_count == 2 and cs.Share.call_count == previous + 1
+        assert copies[-1].startswith("codex -c ")
         assert cs.Share.call_args.kwargs["apps"] == {42:proc}
         assert any(isinstance(w, ttk.Label) and "report.exe" in w.cget("text") for w in widgets(root))
         button("复制 AI 接入信息").invoke()

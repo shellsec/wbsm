@@ -11,6 +11,8 @@ from unittest.mock import Mock, patch
 
 import cua_session
 import desktop_health
+import app_snapshots as apps
+import management_client as wire
 import management_service as service
 import management_ui as ui
 
@@ -59,6 +61,145 @@ class ListenerRecoveryTests(unittest.TestCase):
         self.mgr = ui.Management(self.core, lambda: False, data=self.core.CONFIG_PATH.parent)
         self.addCleanup(self.mgr.close)
         return self.mgr
+
+    def with_app_grants(self):
+        exe = self.core.CONFIG_PATH.parent / "editor.exe"
+        exe.write_bytes(b"fixture")
+        row = dict(id="a"*16, path=str(exe), name=exe.name, sha256=apps._digest(exe),
+                   titleId=apps._title_id("one"), windowClass="Editor", revision="revision-a",
+                   paused=False, exactWindow=True)
+        paused = dict(row, id="b"*16, titleId=apps._title_id("two"), paused=True)
+        self.saved = self.store.save(dict(self.policy, wbsmWindow=True, appSnapshots=[row, paused]))
+        manager = self.start()
+        self.assertTrue(manager.service.ready.wait(3))
+        manager.service.ops.main_widget = 42
+        return manager, row
+
+    def test_switch_preserves_grants_credentials_and_independent_pauses_across_restart(self):
+        manager, row = self.with_app_grants()
+        server = manager.service
+        self.assertTrue(manager.handoff("fixture")["computerUseEnabled"])
+        with patch.object(service, "_account_peer", return_value=True), \
+                patch.object(service, "_window_peer", return_value=True), \
+                patch.object(wire, "_window_exchange", side_effect=lambda _, data, t: server.handle(data)):
+            proof = server.handle(b"wbsm-app-v1:pause:" + row["id"].encode(), pipe=1).decode()
+            self.assertTrue(wire.call(proof, wire.APP_CONTROLS[0], {"grant":row["id"]})["changed"])
+            self.assertTrue(manager.set_computer_use("fixture", False))
+            self.assertIs(manager.service, server)
+            self.assertEqual(manager.settings, dict(self.saved, computerUseEnabled=False))
+            self.assertEqual(manager.settings, self.store.read())
+            for operation in (b"screenshot", b"resume"):
+                request = b"wbsm-app-v1:" + operation + b":" + row["id"].encode()
+                self.assertEqual(server.handle(request, pipe=1), b"scope-denied")
+        report = manager.handoff("fixture")
+        self.assertFalse(report["computerUseEnabled"])
+        self.assertTrue(report["wbsmWindowGranted"] and report["sshWindowGranted"])
+        self.assertEqual([r["state"] for r in report["appSnapshots"]], ["local-pause"]*2)
+        manager.close()
+        manager = self.start()
+        self.assertTrue(manager.service.ready.wait(3))
+        self.assertFalse(manager.handoff("fixture")["computerUseEnabled"])
+        self.assertTrue(manager.set_computer_use("fixture", True))
+        self.assertEqual(self.store.read(), dict(self.saved, computerUseEnabled=True))
+        self.assertEqual([r["state"] for r in manager.handoff("fixture")["appSnapshots"]],
+                         ["paused", "local-pause"])
+
+    def test_switch_drops_only_app_frames_and_inflight_proofs(self):
+        manager, row = self.with_app_grants()
+        server = manager.service
+        for action in (wire.SSH_WINDOW_CAPTURE, wire.APP_CAPTURE):
+            frame = ("operation", 0, "synthetic")
+            server._frame = frame
+            server._ticket = proof = ("proof", self.clock + 10, "operation", action)
+            server._ticket_app = row["id"] if action == wire.APP_CAPTURE else None
+            self.assertTrue(manager.set_computer_use("fixture", False))
+            if action == wire.APP_CAPTURE:
+                self.assertIsNone(server._ticket)
+                self.assertIsNone(server._frame)
+            else:
+                self.assertEqual(server._ticket, proof)
+                self.assertEqual(server._frame, frame)
+            self.assertTrue(manager.set_computer_use("fixture", True))
+
+    def test_switch_rejects_wrong_account_missing_or_outdated_grant_and_failed_save(self):
+        manager, row = self.with_app_grants()
+        self.assertFalse(manager.set_computer_use("other", False))
+        with self.assertRaises(ValueError):
+            manager.set_computer_use("fixture", 1)
+        with patch.object(manager.store, "save", side_effect=OSError("fixture")):
+            with self.assertRaises(OSError):
+                manager.set_computer_use("fixture", False)
+        self.assertEqual(self.store.read(), self.saved)
+        self.assertEqual(manager.settings, self.saved)
+        self.assertTrue(manager.set_computer_use("fixture", False))
+        with patch.object(cua_session, "grant_revision", return_value="new-keys"):
+            self.assertFalse(manager.set_computer_use("fixture", True))
+        with patch.object(cua_session, "account_sid", return_value="S-1-5-99"):
+            self.assertFalse(manager.set_computer_use("fixture", True))
+        Path(row["path"]).write_bytes(b"new-version")
+        self.assertFalse(manager.set_computer_use("fixture", True))
+        self.assertFalse(self.store.read()["computerUseEnabled"])
+        self.store.clear()
+        with self.assertRaises((PermissionError, ValueError)):
+            manager.set_computer_use("fixture", False)
+        self.assertIsNone(self.store.read())
+
+    def test_switch_can_stop_during_an_exchange_without_waiting_on_tk(self):
+        manager, row = self.with_app_grants()
+        original = manager.service
+        original._ticket_app = row["id"]
+        original._ticket = ("pending", self.clock + 30, "request", wire.APP_CAPTURE)
+        locked, release, stalled = threading.Event(), threading.Event(), threading.Event()
+
+        def pending():
+            with original.lock:
+                locked.set()
+                if not release.wait(3):
+                    stalled.set()
+
+        worker = threading.Thread(target=pending, daemon=True)
+        worker.start()
+        try:
+            self.assertTrue(locked.wait(2))
+            self.assertTrue(manager.set_computer_use("fixture", False))
+            self.assertTrue(original.stopped.is_set())
+            self.assertFalse(stalled.is_set())
+            self.assertFalse(self.store.read()["computerUseEnabled"])
+        finally:
+            release.set()
+            worker.join(2)
+            original.thread.join(2)
+        self.assertIsNone(original._ticket)
+        self.assertTrue(manager.service.ready.wait(3))
+        self.assertFalse(manager.handoff("fixture")["computerUseEnabled"])
+
+    def test_first_owner_approval_respects_legacy_default_and_explicit_off(self):
+        manager = self.start()
+        self.assertTrue(manager.service.ready.wait(3))
+        self.assertFalse(manager.set_computer_use("fixture", True))
+        row = dict(id="a"*16, name="editor.exe", path="editor.exe", viaController=True,
+                   revision="revision-a", paused=False)
+        manager._replace_apps(manager.service, manager.settings, [row])
+        self.assertEqual(apps.authorized(manager.settings, row["id"]), row)
+        self.assertTrue(manager.set_computer_use("fixture", False))
+        manager._replace_apps(manager.service, manager.settings, [])
+        manager._replace_apps(manager.service, manager.settings, [row])
+        manager.configure(dict(self.policy, appSnapshots=[row]))
+        self.assertTrue(manager.service.ready.wait(3))
+        self.assertFalse(self.store.read()["computerUseEnabled"])
+        with self.assertRaises(PermissionError):
+            apps.authorized(manager.settings, row["id"])
+
+    def test_invalid_switch_values_fail_closed_before_live_checks(self):
+        manager, row = self.with_app_grants()
+        with patch.object(apps, "resolve", side_effect=AssertionError):
+            for value in (False, None, 0, 1, "true", [], {}):
+                policy = dict(manager.settings, computerUseEnabled=value)
+                self.assertFalse(apps.computer_use_enabled(policy))
+                with self.assertRaises(PermissionError):
+                    apps.authorized(policy, row["id"])
+                states = [r["state"] for r in apps.summary(policy, set(), live=True)]
+                self.assertEqual(states, ["local-pause", "local-pause"])
 
     def failed(self, cause):
         actor = self.mgr.service

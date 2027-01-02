@@ -12064,7 +12064,8 @@ class BatchManagerApp(TaskFeatureMixin):
 
     def _install_program_update(self, executable, staged):
         remote_id = getattr(self, "_api_update_id", None)
-        if self._restart_waits_for_tasks():
+        manager = getattr(self, "_management", None)
+        if self._restart_waits_for_tasks() or (manager and not manager.reserve_restart()):
             self._update_busy = True
             waiting_message = self._task_text(
                 "新版已下载，等待任务队列、串联和 API 同步完成后安装。",
@@ -12088,6 +12089,8 @@ class BatchManagerApp(TaskFeatureMixin):
             program_update.launch_installer(launch_child_process, executable, staged,
                                             maintenance=self._maintenance_active, operation_id=remote_id)
         except Exception as exc:
+            if manager:
+                manager.cancel_restart()
             if isinstance(exc, FileNotFoundError) and "base_library.zip" in str(exc).lower():
                 try:
                     program_update.require_update_runtime(self._current_language)
@@ -12102,10 +12105,12 @@ class BatchManagerApp(TaskFeatureMixin):
             if not remote_id:
                 messagebox.showerror(self._lang["menu_check_update"], str(exc), parent=self.root)
             return
-        self._quit_for_restart()
+        self._quit_for_restart(program_update.task_snapshot_path(staged))
 
     def _restore_restarted_tasks(self):
-        records = program_update.read_running_tasks(Path(get_app_path()))
+        # A missing or unreadable snapshot still suppresses duplicate task
+        # launches, but only a validated file qualifies for a window handoff.
+        records, self._restart_snapshot_name = program_update.read_restart_snapshot(Path(get_app_path()))
         restarted = records is not None
         if not restarted:
             try:
@@ -12186,7 +12191,8 @@ class BatchManagerApp(TaskFeatureMixin):
                 self._restart_pending = False
                 self._restart_schedules = None
                 return
-        if self._restart_waits_for_tasks():
+        manager = getattr(self, "_management", None)
+        if self._restart_waits_for_tasks() or (manager and not manager.reserve_restart()):
             self.status_var.set(self._task_text(
                 "等待任务队列、串联和 API 同步完成后重启工具。",
                 "Waiting for queued tasks, workflows and API sync before restarting.",
@@ -12222,6 +12228,8 @@ class BatchManagerApp(TaskFeatureMixin):
                 args.append("-m")
             launch_child_process(args, env=env)
         except Exception as e:
+            if manager:
+                manager.cancel_restart()
             self._restart_pending = False
             self._restart_schedules = None
             for record in restart_runs:
@@ -12246,10 +12254,10 @@ class BatchManagerApp(TaskFeatureMixin):
             else:
                 messagebox.showerror(self._lang["btn_restart_self"], str(e), parent=self.root)
             return
-        self._quit_for_restart()
+        self._quit_for_restart(snapshot)
 
-    def _quit_for_restart(self):
-        self._restart_window_share = True
+    def _quit_for_restart(self, snapshot):
+        self._restart_window_share = snapshot.name
         # 移除托盘图标并退出（不杀子进程，让运行中的脚本继续）
         if getattr(self, '_nid', None):
             try:
@@ -12279,6 +12287,7 @@ class BatchManagerApp(TaskFeatureMixin):
         if self._maintenance_state == "pending":
             if _atomic_write_json(self._maintenance_path, {"state": "active"}):
                 self._maintenance_state = "active"
+        restarted = self._restore_restarted_tasks()
         if sys.platform == "win32":
             from management_ui import Management
             from desktop_health import Monitor
@@ -12286,12 +12295,12 @@ class BatchManagerApp(TaskFeatureMixin):
                 sys.modules[__name__], lambda: self._maintenance_active or getattr(self, "_restart_pending", False)
                 or getattr(self, "_update_busy", False) or getattr(self, "_sync_busy", False),
                 api_settings=self._api_config if hasattr(self, "_api_config") else None,
-                main_widget=self.root.winfo_id())
+                main_widget=self.root.winfo_id(),
+                restart_snapshot=getattr(self, "_restart_snapshot_name", None))
             self._desktop_monitor = Monitor(self._management)
             self._management.notices.poll(self.root)
             self.root.after(100, self._desktop_monitor.tick, self.root)
             self._refresh_remote_access_title(start_if_configured=not self._maintenance_active)
-        restarted = self._restore_restarted_tasks()
         if self._should_start_minimized():
             self.root.after(400, self._minimize_main_window)
         self.root.after(0, self._start_ip_load_threads)  # 主循环启动后立即调度，再启动 IP 加载线程

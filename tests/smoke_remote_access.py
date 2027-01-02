@@ -37,6 +37,9 @@ def check(snapshot=lambda name, window: None):
     def button(text):
         return next(w for w in widgets(root) if isinstance(w, ttk.Button) and w.cget("text").startswith(text))
 
+    def checkbox(text):
+        return next(w for w in widgets(root) if isinstance(w, ttk.Checkbutton) and w.cget("text") == text)
+
     def visible(text):
         return button(text).winfo_viewable()
 
@@ -61,14 +64,19 @@ def check(snapshot=lambda name, window: None):
         stack.callback(root.wbsm_management.close)
         for module, key, value in [
             (ra, "starts_with_wbsm", False), (ra, "_browser_root", folder / "browser"),
+            (ra, "_desktop_mcp_root", folder / "legacy"),
             (ra, "_detect_tailscale", {"status":"missing"}), (ra.cua_ui.rt, "home", folder / "cua"),
             (ra.cua_session, "desktop_open", True), (ra.cua_ui.rt, "supported", True),
+            (ra.cua_session, "session_apps", {}), (ra.cua_session, "identity", ("test", False)),
+            (ra.cua_session, "account_sid", "test"), (ra.cua_session, "grant_revision", "keys"),
             (tk.Misc, "clipboard_clear", None),
         ]:
             stack.enter_context(patch.object(module, key, return_value=value))
         for method in ("showwarning","showerror","showinfo"):
             stack.enter_context(patch.object(ra.messagebox,method,side_effect=lambda *a,**kw:errors.append(a)))
         stack.enter_context(patch.object(tk.Misc, "clipboard_append", side_effect=copies.append))
+        install = stack.enter_context(patch.object(ra.cua_ui.rt, "install"))
+        share = stack.enter_context(patch.object(ra.cua_session, "Share"))
         load = stack.enter_context(patch.object(ra, "_load_connection_info", return_value={}))
         status = stack.enter_context(patch.object(ra, "_service_status", return_value="Missing"))
         setup = stack.enter_context(patch.object(ra, "_configure"))
@@ -78,7 +86,7 @@ def check(snapshot=lambda name, window: None):
         window = root._wbsm_remote_window
         ra.show_remote_access(root)
         assert root._wbsm_remote_window is window
-        assert not visible("复制 AI") and not visible("安装并允许本次") and not visible("启动服务")
+        assert not visible("复制 AI") and not visible("临时控制") and not visible("启动服务")
         capture("first")
         status.return_value = "Running"
         load.return_value = info
@@ -86,7 +94,14 @@ def check(snapshot=lambda name, window: None):
         button("启用 SSH").invoke()
         until(lambda: visible("复制 AI"))
         assert setup.call_args.args[0]["action"] == "enable"
-        assert not visible("启用 SSH") and visible("安装并允许本次")
+        assert not visible("启用 SSH") and not visible("临时控制")
+        panel, = (w for w in widgets(window) if isinstance(w, ttk.LabelFrame)
+                  and w.cget("text") == "Computer Use · AI 桌面操作")
+        enabled = checkbox("启用 Computer Use")
+        assert enabled.instate(["!disabled", "!selected"])
+        for action in (enabled, button("权限设置")):
+            assert action.winfo_viewable() and action in widgets(panel)
+        assert not visible("仅安装离线 ZIP") and not visible("启用桌面操作")
         assert visible("启用浏览器") and not visible("修复或更新")
         setup.return_value = {"keys":[]}
         reads = []
@@ -101,18 +116,26 @@ def check(snapshot=lambda name, window: None):
         status.return_value = "Stopped"
         button("刷新").invoke()
         until(lambda: visible("启动服务"))
-        assert not visible("启用 SSH") and not visible("安装并允许本次")
+        assert not visible("启用 SSH") and not visible("临时控制")
+        assert panel.winfo_viewable() and visible("权限设置") and button("权限设置").instate(["!disabled"])
+        assert enabled.winfo_viewable() and enabled.instate(["disabled", "!selected"])
         capture("stopped")
         status.return_value = "Running"
         setup.return_value = dict(serviceStatus="Running")
         browser.return_value = dict(status="ready", browserSource="system", playwrightVersion="1.65.2")
         button("启动服务").invoke()
-        until(lambda: visible("安装并允许本次") and not visible("启用浏览器"))
+        until(lambda: enabled.instate(["!disabled"]) and not visible("启用浏览器"))
         assert setup.call_args.args[0]["action"] == "service-start"
-        assert not visible("停止新截图") and not visible("停止服务")
+        assert not visible("临时控制") and not visible("停止新截图") and not visible("停止服务")
         capture("running")
         button("更多设置").invoke()
         until(lambda: visible("修复或更新") and visible("停止服务") and visible("停止新截图"))
+        advanced, = (w for w in widgets(window) if isinstance(w, ttk.LabelFrame)
+                     and w.cget("text") == "Computer Use · 高级设置")
+        for action in ("临时控制", "仅安装离线 ZIP", "启用桌面操作"):
+            assert visible(action) and button(action) in widgets(advanced)
+        assert not any(isinstance(w, ttk.Button) and w.winfo_viewable() and w.cget("text").startswith("允许 API")
+                       for w in widgets(window))
         button("查看密码").invoke()
         until(lambda: visible("隐藏密码"))
         view = root.grab_current()
@@ -156,15 +179,42 @@ def check(snapshot=lambda name, window: None):
         until(lambda: has_label("读取接入信息失败"))
         assert not copies and button("刷新").instate(["!disabled"])
         load.side_effect = None
-        button("刷新").invoke()
-        until(lambda: visible("安装并允许本次") and button("刷新").instate(["!disabled"]))
-        root._wbsm_remote_window.destroy()
-        load.return_value = info
-        ra.show_remote_access(root, tr=lambda zh,en:en)
-        until(lambda: visible("Copy AI"))
-        assert visible("Install & allow") and not visible("Enable SSH")
-        capture("english")
-        print("First use, service recovery, credential refresh, browser actions, English UI OK")
+        saved = dict(id="demo-grant", name="report.exe", paused=False, revision="keys")
+        paused = dict(id="other-grant", name="editor.exe", paused=True, revision="keys")
+        settings = dict(account=load.return_value["account"], appSnapshots=[saved, paused])
+        with patch.object(root.wbsm_management, "active", return_value=True), \
+                patch.object(root.wbsm_management, "settings", settings):
+            button("刷新").invoke()
+            until(lambda: enabled.instate(["selected"]) and button("刷新").instate(["!disabled"]))
+            assert has_label("已保存截图授权 2 项") and has_label("暂停 1 项")
+            assert not visible("临时控制") and not visible("允许 API 启动本次控制")
+            button("更多设置").invoke()
+            until(lambda: visible("允许 API 启动本次控制"))
+            checkbox("仅查看").invoke()
+            assert visible("临时查看") and visible("允许 API 启动本次查看")
+            button("收起设置").invoke()
+            until(lambda: not visible("允许 API 启动本次查看"))
+            assert not visible("临时查看") and enabled.instate(["selected"]) and not copies
+
+            # Reopening with saved grants must not require another click or a temporary session.
+            window.destroy()
+            ra.show_remote_access(root, tr=lambda zh,en:en)
+            until(lambda: visible("Copy AI"))
+            enabled = checkbox("Enable Computer Use")
+            assert enabled.winfo_viewable() and enabled.instate(["selected"]) and visible("Permissions")
+            assert not visible("Temporary control") and not visible("Enable SSH")
+            capture("english")
+            button("More").invoke()
+            until(lambda: visible("Temporary control"))
+            button("Less").invoke()
+            settings["computerUseEnabled"] = False
+            button("Refresh").invoke()
+            until(lambda: enabled.instate(["!selected"]) and button("Refresh").instate(["!disabled"]))
+            assert not visible("Temporary control") and not copies
+        ra.cua_session.session_apps.assert_not_called()
+        install.assert_not_called()
+        share.assert_not_called()
+        print("First use, service recovery, credential refresh, browser actions, Computer Use and English UI OK")
 
 
 if __name__ == "__main__":

@@ -198,6 +198,8 @@ class AppTab:
             return tr("API 已暂停", "API paused")
         if row["paused"]:
             return tr("本机暂停", "Local pause")
+        if (self.manager.settings or {}).get("computerUseEnabled", True) is not True:
+            return tr("总开关已关闭", "Snapshots off")
         if row["revision"] != self.revision:
             return _state_label("keys-changed", tr)
         return _state_label(self.states.get(row["id"]), tr)

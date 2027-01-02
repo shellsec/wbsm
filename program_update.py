@@ -314,21 +314,29 @@ def create_restart_snapshot(executable, running):
 
 
 def read_running_tasks(executable):
+    return read_restart_snapshot(executable)[0]
+
+
+def read_restart_snapshot(executable):
+    """Return task records and the filename of a valid one-use restart snapshot."""
     global rollback_backup
     value = os.environ.pop("WBSM_UPDATE_TASKS", "")
     if not value:
-        return None
+        return None, None
     snapshot = Path(value)
     if snapshot.parent != executable.resolve().parent or not re.fullmatch(r"\.wbsm-update-[a-z0-9_]+\.tasks\.json", snapshot.name):
-        return None
+        return None, None
     try:
         records = json.loads(snapshot.read_text(encoding="utf-8"))
         backup = snapshot.with_name(snapshot.name.removesuffix(".tasks.json") + ".exe.bak")
         if BACKUP_NAME.fullmatch(backup.name):
             rollback_backup = backup
-        return [item for item in records if isinstance(item, dict)] if isinstance(records, list) else []
+        if not isinstance(records, list):
+            return [], None
+        valid = [item for item in records if isinstance(item, dict)]
+        return valid, snapshot.name if len(valid) == len(records) else None
     except (OSError, ValueError):
-        return []
+        return [], None
     finally:
         try:
             snapshot.unlink(missing_ok=True)

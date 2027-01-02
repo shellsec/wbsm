@@ -177,7 +177,8 @@ def _owner_peer(pipe, delegate_sid):
 class Service:
     """One short authenticated exchange per connection. Slow work runs separately."""
 
-    def __init__(self, settings, database, operations=None, *, operations_factory=None, save_apps=None):
+    def __init__(self, settings, database, operations=None, *, operations_factory=None, save_apps=None,
+                 before_ready=None):
         self.key = settings["key"]
         self.name = wire.PIPE_PREFIX + wire.key_instance(self.key)
         self.sid = settings["sid"]
@@ -185,6 +186,7 @@ class Service:
         self.ops = operations
         self._operations_factory = operations_factory
         self._save_apps = save_apps
+        self._before_ready = before_ready
         self._app_requests = app_approvals.Queue()
         self._cleanup_lock = threading.Lock()
         self._operations_closed = False
@@ -336,6 +338,10 @@ class Service:
             stage = "audit-unavailable"
             self._prepare()
             stage = "listener-exited"
+            if self._before_ready and not self.stopped.is_set():
+                # The GUI may resume its own Windows selection only after
+                # identity, exclusive pipe ownership and saved pauses are known.
+                self._before_ready(self)
             self.ready_at = time.monotonic()
             self.ready.set()
             while not self.stopped.wait(.05):

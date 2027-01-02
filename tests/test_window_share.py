@@ -1,13 +1,19 @@
 """Warm transfer invariants. No real windows, enrollment store, or images."""
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
+import os
 from pathlib import Path
+import sqlite3
 from tempfile import TemporaryDirectory
+import threading
 from types import SimpleNamespace
 import time
 import unittest
 from unittest.mock import Mock, patch
 
 import app_snapshots as apps
+import main
+from management_actions import Operations
+from management_service import Enrollment
 from management_ui import Management
 import window_share as ws
 from window_picker import Selection
@@ -49,11 +55,185 @@ class ShareTests(unittest.TestCase):
         self.stack.callback(obj.close)
         return obj
 
-    def transfer(self):
+    def transfer(self, snapshot=None):
         self.old.commit(self.policy)
-        self.assertTrue(self.old.detach(self.store, self.policy))
+        self.assertTrue(self.old.detach(self.store, self.policy, snapshot=snapshot))
         self.assertIsNone(self.old._binding)
         self.assertNotIn(self.record["proof"].encode(), (self.store.folder / "window-share.dpapi").read_bytes())
+
+    def gui_store(self):
+        # Real per-test DPAPI and pause DB. The listener has no actual pipe,
+        # remote account, system picker or graphics API.
+        self.root = self.store.folder
+        self.store = Enrollment(self.root, self.root)
+        self.policy = self.store.save(self.policy)
+        self.stack.enter_context(patch.object(Operations, "check_identity", return_value={}))
+        self.stack.enter_context(patch.object(apps.cs, "create_pipe", return_value=101))
+        self.stack.enter_context(patch.object(apps.cs, "identity", return_value=("owner", False)))
+        self.stack.enter_context(patch.object(apps.cs, "kernel", Mock()))
+
+    def manager(self, snapshot=None, *, widget=1):
+        core = SimpleNamespace(CONFIG_PATH=self.root / "tasks.json")
+        manager = Management(core, lambda: False, data=self.root, main_widget=widget,
+                             restart_snapshot=snapshot)
+        self.stack.callback(manager.close)
+        self.assertTrue(manager.service.ready.wait(3))
+        self.assertTrue(manager.active(), manager.service.fault)
+        return manager
+
+    def test_v110_ticket_survives_update_through_real_gui_startup(self):
+        self.gui_store()
+        self.transfer()  # v1.3.110 ticket had no snapshot field
+        exe = self.root / "wbsm.exe"
+        snapshot = self.root / ".wbsm-update-abcdefgh.tasks.json"
+        snapshot.write_text("[]", encoding="utf-8")
+        app = main.BatchManagerApp.__new__(main.BatchManagerApp)
+        app.items = []
+        app.root = Mock()
+        app.root.winfo_id.return_value = 42
+        app._init_task_features = app._refresh_remote_access_title = Mock()
+        app._should_start_minimized = app._update_executable = Mock(return_value=None)
+        app._maintenance_state, app._maintenance_active = None, False
+
+        def mainloop():
+            service = app._management.service
+            self.assertTrue(service.ready.wait(3))
+            self.assertTrue(app._management.active(), service.fault)
+            self.new.verify(self.row, self.proc, 42)
+            self.assertTrue(self.new._peer.saved)
+            self.assertFalse(snapshot.exists())
+
+        app.root.mainloop.side_effect = mainloop
+        with patch.dict(os.environ, LOCALAPPDATA=str(self.root), WBSM_UPDATE_TASKS=str(snapshot)), \
+                patch.object(main, "CONFIG_PATH", self.root / "tasks.json"), \
+                patch.object(main, "get_app_path", return_value=str(exe)), \
+                patch.object(ws.WindowShare, "pick", side_effect=AssertionError):
+            app.run()
+        self.connect.assert_called_once()
+        self.assertIsNone(self.new._peer)  # ordinary GUI exit
+
+    def test_cold_gui_discards_stale_ticket_but_non_gui_never_touches_it(self):
+        self.gui_store()
+        self.transfer()
+        path = self.store.folder / "window-share.dpapi"
+        self.manager("unused", widget=None).close()
+        self.assertTrue(path.exists())
+        self.manager()
+        self.assertFalse(path.exists())
+        self.connect.assert_not_called()
+
+    def test_missing_or_invalid_snapshot_never_qualifies_as_gui_handoff(self):
+        app = main.BatchManagerApp.__new__(main.BatchManagerApp)
+        app.items = []
+        exe = self.store.folder / "wbsm.exe"
+        snapshot = self.store.folder / ".wbsm-update-abcdefgh.tasks.json"
+        for content in (None, "{", "{}"):
+            if content is not None:
+                snapshot.write_text(content, encoding="utf-8")
+            with patch.dict(os.environ, WBSM_UPDATE_TASKS=str(snapshot)), \
+                    patch.object(main, "get_app_path", return_value=str(exe)):
+                self.assertTrue(app._restore_restarted_tasks())  # still suppress duplicate task launches
+            self.assertIsNone(getattr(app, "_restart_snapshot_name", None))
+
+    def test_new_ticket_is_bound_to_exact_restart_and_consumed_on_mismatch(self):
+        self.transfer("first")
+        self.assertFalse(self.new.reconnect(self.store, self.policy, snapshot="second"))
+        self.assertFalse(self.new.reconnect(self.store, self.policy, snapshot="first"))
+        self.connect.assert_not_called()
+
+    def test_api_pause_loaded_before_v110_ticket_can_connect(self):
+        self.gui_store()
+        self.transfer()
+        with closing(sqlite3.connect(self.store.database)) as db, db:
+            db.execute("CREATE TABLE app_pauses (grant_id TEXT PRIMARY KEY)")
+            db.execute("INSERT INTO app_pauses VALUES(?)", (self.row["id"],))
+        manager = self.manager("upgrade")
+        self.assertEqual(manager.service.paused_apps, {self.row["id"]})
+        self.connect.assert_not_called()
+        self.assertFalse((self.store.folder / "window-share.dpapi").exists())
+
+    def test_computer_use_off_ends_picker_and_never_recreates_it(self):
+        self.gui_store()
+        manager = self.manager()
+        with patch.object(apps, "selection", self.old), patch.object(ws.WindowShare, "pick", side_effect=AssertionError):
+            self.old.commit(self.policy)
+            stream = self.old._peer.stream
+            self.assertTrue(manager.set_computer_use("demo", False))
+            self.assertIsNone(self.old._binding)
+            stream.close.assert_called_once()
+            self.assertEqual(self.store.read()["appSnapshots"], [self.row])
+            self.assertFalse(manager.set_computer_use("demo", True))
+            self.assertFalse(self.store.read()["computerUseEnabled"])
+            manager.close(restart="replacement")
+        self.assertFalse((self.store.folder / "window-share.dpapi").exists())
+        with patch.object(ws.WindowShare, "pick", side_effect=AssertionError):
+            replacement = self.manager("replacement")
+            self.assertFalse(replacement.settings["computerUseEnabled"])
+            self.assertEqual(replacement.handoff("demo")["appSnapshots"][0]["state"], "local-pause")
+            self.assertFalse(replacement.set_computer_use("demo", True))
+            self.connect.assert_not_called()
+
+    def test_even_a_matching_ticket_cannot_attach_while_switch_is_off(self):
+        self.gui_store()
+        self.old.commit(self.policy)
+        disabled = self.store.save(dict(self.policy, computerUseEnabled=False), expected=self.policy)
+        # Simulate a leftover, unexpired DPAPI ticket matching every field,
+        # bypassing the normal Selection.detach precondition only in this fixture.
+        self.assertTrue(self.old._peer.detach(self.store, disabled, snapshot="replacement"))
+        with patch.object(ws.WindowShare, "pick", side_effect=AssertionError):
+            replacement = self.manager("replacement")
+            self.assertFalse(replacement.handoff("demo")["computerUseEnabled"])
+            self.assertIsNone(self.new._binding)
+            self.assertFalse((self.store.folder / "window-share.dpapi").exists())
+            self.connect.assert_not_called()
+            self.find.assert_not_called()
+
+    def test_live_picker_still_needs_custom_api_and_exact_target(self):
+        self.gui_store()
+        manager = self.manager()
+        manager.core.read_api_server_launch_settings = Mock(return_value={"auth_enabled": True, "api_key": ""})
+        with patch.object(apps, "selection", self.old):
+            self.old.commit(self.policy)
+            self.assertFalse(manager.set_computer_use("demo", True))
+            self.find.assert_not_called()
+            manager.core.read_api_server_launch_settings.return_value["api_key"] = "fixture"*5
+            self.find.side_effect = PermissionError("picker-ended")
+            self.assertFalse(manager.set_computer_use("demo", True))
+            self.find.assert_called_once_with(self.row, verify_binary=True)
+            self.assertEqual(self.store.read(), self.policy)
+
+    def test_disabled_policy_blocks_picker_commit_detach_and_reconnect(self):
+        self.old.commit(self.policy)
+        for flag in (False, 1, "true"):
+            disabled = dict(self.policy, computerUseEnabled=flag)
+            self.assertFalse(self.old.transferable(disabled, ()))
+            self.assertFalse(self.old.detach(self.store, disabled))
+            with patch.object(ws, "take_ticket", return_value=self.record):
+                self.assertFalse(self.new.reconnect(self.store, disabled))
+        self.old.commit(disabled)
+        self.assertIsNone(self.old._binding)
+        self.connect.assert_not_called()
+
+    def test_unreadable_ticket_does_not_break_management(self):
+        self.gui_store()
+        path = self.store.folder / "window-share.dpapi"
+        path.write_bytes(b"not-a-dpapi-blob")
+        self.manager("upgrade")
+        self.assertFalse(path.exists())
+        self.connect.assert_not_called()
+
+    def test_lock_during_reconnect_prevents_commit(self):
+        self.transfer()
+        self.online.side_effect = [True, False]
+        self.assertFalse(self.new.reconnect(self.store, self.policy))
+        self.connect.return_value.send_bytes.assert_not_called()
+        self.connect.return_value.close.assert_called_once()
+
+    def test_revoked_policy_does_not_even_open_the_channel(self):
+        self.transfer()
+        self.store.read.return_value = None
+        self.assertFalse(self.new.reconnect(self.store, self.policy))
+        self.connect.assert_not_called()
 
     def test_only_committed_share_resumes_once_without_selecting_again(self):
         self.transfer()
@@ -122,14 +302,91 @@ class ShareTests(unittest.TestCase):
             self.assertFalse(self.new.reconnect(self.store, self.policy))
 
     def test_manager_quit_and_active_requests_do_not_transfer(self):
-        for restart, active, expected in ((False,False,0), (True,True,0), (True,False,1)):
-            manager = Mock(main_widget=1, settings=self.policy, store=self.store)
+        self.gui_store()
+        for restart, active, expected in ((False, False, 0), ("snapshot", True, 0), ("snapshot", False, 1)):
+            manager = self.manager()
             manager.service.active = active
-            manager.active.return_value = True
             with patch.object(apps, "selection") as item:
-                Management.close(manager, restart=restart)
+                manager.close(restart=restart)
                 self.assertEqual(item.detach.call_count, expected)
                 item.close.assert_called_once()
+
+    def test_restart_serializes_with_exchanges_and_publishes_ticket_before_shutdown(self):
+        self.gui_store()
+        manager = self.manager()
+        service = manager.service
+        with patch.object(apps, "selection", self.old):
+            self.old.commit(self.policy)
+            service.active = "inflight"
+            self.assertFalse(manager.reserve_restart())
+            service.active = None
+            service._frame = ("pending", 1, "fixture")
+            service._frame_deadline = time.monotonic() + 60
+            self.assertFalse(manager.reserve_restart())
+            service._frame_deadline = time.monotonic() - 1
+            with patch.object(service, "lock", threading.Lock()):
+                with service.lock:
+                    self.assertFalse(manager.reserve_restart())  # synchronous request
+                self.assertTrue(manager.reserve_restart())
+                self.assertTrue(service.lock.locked())
+                manager.cancel_restart()
+                self.assertFalse(service.lock.locked())
+            self.assertTrue(manager.reserve_restart())
+
+            service_close = service.close
+
+            def assert_published_before_stop():
+                self.assertTrue((self.store.folder / "window-share.dpapi").is_file())
+                service_close()
+
+            with patch.object(service, "close", side_effect=assert_published_before_stop):
+                manager.close(restart="replacement")
+            self.assertFalse(service.thread.is_alive())
+            self.assertIsNone(manager._restart_lock)
+        self.assertTrue(self.new.reconnect(self.store, self.policy, snapshot="replacement"))
+
+    def test_no_transfer_or_wait_on_paused_grant_or_dead_listener(self):
+        self.gui_store()
+        manager = self.manager()
+        service = manager.service
+        with patch.object(apps, "selection", self.old):
+            self.old.commit(self.policy)
+            service._frame = ("pending", 1, "fixture")
+            service._frame_deadline = time.monotonic() + 60
+            service.paused_apps = frozenset([self.row["id"]])
+            self.assertTrue(manager.reserve_restart())
+            self.assertIsNone(manager._restart_lock)
+            self.assertFalse(self.old.detach(self.store, self.policy, paused=service.paused_apps))
+            service.stopped.set()
+            service.paused_apps = frozenset()
+            self.assertTrue(manager.reserve_restart())
+            manager.close(restart="replacement")
+        self.assertFalse((self.store.folder / "window-share.dpapi").exists())
+
+    def test_failed_launch_releases_reservation_and_preserves_original_selection(self):
+        self.gui_store()
+        manager = self.manager()
+        app = main.BatchManagerApp.__new__(main.BatchManagerApp)
+        app._management, app._maintenance_active, app._restart_pending = manager, False, True
+        app._save_config_before_restart = Mock()
+        app._running_tasks_for_restart = Mock(return_value=[])
+        app._show_update_progress = Mock()
+        app._lang, app._current_language, app.root = main.LANGUAGES["en-US"], "en-US", Mock()
+        exe = self.root / "wbsm.exe"
+        staged = self.root / ".wbsm-update-abcdefgh.exe"
+        with patch.object(apps, "selection", self.old), patch.object(main, "get_app_path", return_value=str(exe)), \
+                patch.object(main, "launch_child_process", side_effect=OSError("fixture")) as launch, \
+                patch.object(main.messagebox, "showerror"):
+            self.old.commit(self.policy)
+            app._restart_self_when_ready()
+            self.assertIsNone(manager._restart_lock)
+            staged.touch()
+            app._install_program_update(exe, staged)
+            self.assertEqual(launch.call_count, 2)
+            self.assertIsNone(manager._restart_lock)
+            self.assertTrue(self.old._peer.saved)
+        app.root.quit.assert_not_called()
+        self.assertFalse((self.store.folder / "window-share.dpapi").exists())
 
     def test_no_private_fields_in_api(self):
         self.transfer()

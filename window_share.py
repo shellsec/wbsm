@@ -185,7 +185,7 @@ class WindowShare:
     def close(self):
         self.stream.close()
 
-    def detach(self, store, policy):
+    def detach(self, store, policy, *, snapshot=None):
         """Only called for a controlled GUI restart. No screenshot or target title on disk."""
         from management_service import protect
         if not self.saved or not self.lock.acquire(blocking=False):
@@ -194,6 +194,10 @@ class WindowShare:
         temp = store.folder / (secrets.token_hex(16) + ".tmp")
         try:
             payload = dict(self.record, expires=time.time() + 120, scope=_scope(store, policy))
+            if snapshot:
+                # Bind the one-use ticket to this restart only. Never write a
+                # credential, target, or Windows handle into the task snapshot.
+                payload.update(version=2, snapshot=snapshot)
             with temp.open("xb") as out:
                 out.write(protect(json.dumps(payload).encode()))
             self._ack(b"H", b"H")
@@ -211,7 +215,14 @@ def _scope(store, policy):
     return hashlib.sha256(json.dumps([store.instance, policy], sort_keys=True).encode()).hexdigest()
 
 
-def take_ticket(store, policy):
+def discard_ticket(store):
+    try:
+        (store.folder / "window-share.dpapi").unlink(missing_ok=True)
+    except OSError:
+        pass  # The native owner still expires it. Never disturb a new selection.
+
+
+def take_ticket(store, policy, *, snapshot=None):
     """Consume at most once. The original owner process enforces its own monotonic deadline."""
     from management_service import protect
     path = store.folder / "window-share.dpapi"
@@ -226,9 +237,24 @@ def take_ticket(store, policy):
         if len(data) > 8192:
             return None
         ticket = json.loads(protect(data, decrypt=True))
-        if (isinstance(ticket, dict) and ticket.get("version") == 1
-                and ticket.get("scope") == _scope(store, policy)
-                and 0 < ticket["expires"] - time.time() <= 120):
-            return ticket
+        if not isinstance(ticket, dict) or ticket.get("scope") != _scope(store, policy):
+            return None
+        # v1.3.110 issued v1 tickets without a snapshot name. The GUI still
+        # requires a successfully consumed restart snapshot for that upgrade.
+        version = ticket.get("version")
+        if type(version) is not int or not (
+                (version == 1 and "snapshot" not in ticket)
+                or (version == 2 and snapshot and ticket.get("snapshot") == snapshot)):
+            return None
+        now = time.time()
+        if (type(ticket.get("expires")) not in (int, float)
+                or not now < ticket["expires"] <= now + 120
+                or any(type(ticket.get(k)) is not int or not 0 < ticket[k] <= maximum
+                       for k, maximum in (("pid", 0xffffffff), ("target", 0xffffffff),
+                                          ("hwnd", 0xffffffffffffffff)))
+                or any(not isinstance(ticket.get(k), str) or not ticket[k]
+                       for k in ("account", "grant", "pipe", "proof"))):
+            return None
+        return ticket
     finally:
         consumed.unlink(missing_ok=True)

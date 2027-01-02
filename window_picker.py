@@ -127,37 +127,53 @@ class Selection:
             if self._dll is not None:
                 self._dll.WbsmClose()
 
-    def _matches(self, policy):
-        if not self._peer or not self._binding or not policy:
+    def _matches(self, policy, paused=()):
+        if (not self._peer or not self._binding or not policy
+                or policy.get("computerUseEnabled", True) is not True):
             return False
         rows = [row for row in policy.get("appSnapshots", []) if row.get("systemPicker") is True]
+        record = self._peer.record
         return (len(rows) == 1 and rows[0].get("paused") is False
-                and self._peer.record["account"] == policy["account"]
+                and rows[0].get("exactWindow") is True and rows[0]["id"] not in paused
+                and record["account"] == policy["account"] and record["grant"] == rows[0]["id"]
+                and (record["target"], record["hwnd"]) == (self._binding[1].pid, self._binding[2])
                 and self._binding[0] == self._identity(rows[0]))
 
     def commit(self, policy):
         with self._lock:
-            if self._peer and (not self._matches(policy) or not self._peer.check(commit=True)):
+            if not policy or policy.get("computerUseEnabled", True) is not True:
+                self.close()  # Also invalidate a selection still in the system dialog.
+            elif self._peer and (not self._matches(policy) or not self._peer.check(commit=True)):
                 self.close()
 
-    def detach(self, store, policy):
+    def transferable(self, policy, paused):
+        """Fast idle check. Detach rechecks the desktop, key and stored policy."""
         with self._lock:
-            if (self._matches(policy) and policy == store.read()
-                    and self._peer.detach(store, policy)):
+            return bool(self._peer and self._peer.saved and self._matches(policy, paused))
+
+    def detach(self, store, policy, *, snapshot=None, paused=()):
+        import app_snapshots as apps
+        with self._lock:
+            if not self.transferable(policy, paused) or not apps.cs.desktop_open():
+                return False
+            apps.authorized(policy, self._peer.record["grant"])
+            if policy == store.read() and self._peer.detach(store, policy, snapshot=snapshot):
                 self._peer = self._binding = None
                 self._generation += 1
                 return True
             return False
 
-    def reconnect(self, store, policy):
+    def reconnect(self, store, policy, *, snapshot=None, paused=()):
         """Cold starts and previous-version grants never start a picker or a companion."""
         import app_snapshots as apps
         from window_share import WindowShare, _connect, take_ticket
         with self._lock:
             if not self._independent or self._binding:
                 return False
-            ticket = take_ticket(store, policy)
-            if not ticket or ticket["account"] != policy["account"] or not apps.cs.desktop_open():
+            ticket = take_ticket(store, policy, snapshot=snapshot)
+            if (not ticket or not apps.computer_use_enabled(policy)
+                    or ticket["account"] != policy["account"] or ticket["grant"] in paused
+                    or not apps.cs.desktop_open() or policy != store.read()):
                 return False
             row = apps.authorized(policy, ticket["grant"])
             if row.get("systemPicker") is not True or row.get("exactWindow") is not True:
@@ -169,8 +185,9 @@ class Selection:
             self._peer = WindowShare(ticket, _connect(ticket))
             try:
                 self._binding = (self._identity(row), process, ticket["hwnd"])
-                if (self._matches(policy) and apps.resolve(row, verify_binary=True)[:2] == self._binding[1:]
-                        and policy == store.read() and self._peer.check(commit=True)):
+                if (self._matches(policy, paused) and apps.resolve(row, verify_binary=True)[:2] == self._binding[1:]
+                        and policy == store.read() and apps.cs.desktop_open()
+                        and apps.authorized(policy, ticket["grant"]) == row and self._peer.check(commit=True)):
                     return True
             except BaseException:
                 self.close()

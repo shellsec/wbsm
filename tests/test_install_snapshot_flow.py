@@ -86,20 +86,70 @@ class SnapshotSetupTests(unittest.TestCase):
         self.fail("Timed out waiting for local setup")
 
     def button(self, prefix):
-        return next(w for w in widgets(self.root) if isinstance(w, ttk.Button) and w.cget("text").startswith(prefix))
+        return next(w for w in widgets(self.root) if isinstance(w, (ttk.Button, ttk.Checkbutton)) and w.cget("text").startswith(prefix))
 
     def show(self, english=False):
         ra.show_remote_access(self.root, tr=lambda zh, en: en if english else zh)
         self.until(lambda: self.button("Refresh" if english else "刷新").instate(["!disabled"]))
-        self.button("More" if english else "更多设置").invoke()
+        self.root.update_idletasks()
 
     def selected_tab(self):
         book = next(w for w in widgets(self.root.grab_current()) if isinstance(w, ttk.Notebook))
         return book.tab("current", "text")
 
+    @staticmethod
+    def displayed(widget):
+        # This test deliberately withdraws the owner window. Check the layout
+        # chain independently of OS visibility and transient window mapping.
+        while not isinstance(widget, tk.Toplevel):
+            if not widget.winfo_manager():
+                return False
+            widget = widget.master
+        return True
+
+    def test_default_panel_shows_setup_permissions_and_no_duplicate_handoff(self):
+        self.show()
+        self.assertTrue(any(isinstance(w, ttk.LabelFrame) and self.displayed(w) and
+                            w.cget("text").startswith("Computer Use") for w in widgets(self.root)))
+        self.assertFalse(self.displayed(self.button("临时控制")))
+        for prefix in ("启用 Computer Use", "权限设置"):
+            self.assertTrue(self.displayed(self.button(prefix)))
+        self.assertFalse(self.displayed(self.button("仅安装 Cua")))
+        self.assertEqual(sum(isinstance(w, ttk.Button) and self.displayed(w) and
+                             w.cget("text").startswith("复制 AI 接入信息") for w in widgets(self.root)), 1)
+        self.button("权限设置").invoke()
+        self.assertEqual(self.selected_tab(), "应用截图")
+        self.install.assert_not_called()
+        self.share.assert_not_called()
+
+    def test_local_driver_only_install_does_not_authorize_or_copy(self):
+        self.show()
+        self.button("更多设置").invoke()
+        button = self.button("仅安装 Cua")
+        button.invoke()
+        self.installed.return_value = True
+        self.until(lambda: button.instate(["!disabled"]))
+        self.assertTrue(self.displayed(self.button("启用 Computer Use")))
+        self.assertTrue(self.button("启用 Computer Use").instate(["!selected"]))
+        self.assertTrue(self.displayed(self.button("权限设置")))
+        self.assertIsNone(self.root.grab_current())
+        self.install.assert_called_once()
+        self.share.assert_not_called()
+
+    def test_permissions_available_during_ssh_outage_without_control(self):
+        with patch.object(ra, "_service_status", return_value="Stopped"):
+            self.show()
+            self.assertTrue(self.displayed(self.button("权限设置")))
+            self.assertFalse(self.displayed(self.button("临时控制")))
+            self.assertTrue(self.button("启用 Computer Use").instate(["disabled"]))
+            self.button("权限设置").invoke()
+            self.assertEqual(self.selected_tab(), "应用截图")
+            self.install.assert_not_called()
+            self.share.assert_not_called()
+
     def test_install_opens_only_snapshot_tab_after_success(self):
         self.show()
-        setup = self.button("安装 Cua 并设置截图")
+        setup = self.button("启用 Computer Use")
         setup.invoke()
         self.assertTrue(setup.instate(["disabled"]))
         self.assertIsNone(self.root.grab_current())
@@ -108,16 +158,68 @@ class SnapshotSetupTests(unittest.TestCase):
         self.assertEqual(self.selected_tab(), "应用截图")
         self.install.assert_called_once()
         self.share.assert_not_called()
+        self.assertTrue(self.button("启用应用截图").instate(["selected"]))
         self.root.grab_current().destroy()
+        self.assertTrue(setup.instate(["!selected"]))
         self.button("远程管理").invoke()
         self.assertEqual(self.selected_tab(), "管理范围")
+
+    def test_saved_switch_toggles_without_new_selection_or_temp_control(self):
+        self.installed.return_value = True
+        row = dict(id="saved-id", name="demo.exe", paused=True, revision="keys")
+        self.manager.settings = policy = dict(account="demo", appSnapshots=[row])
+        def save(account, enabled):
+            self.assertEqual(account, "demo")
+            policy["computerUseEnabled"] = enabled
+            return True
+        self.manager.set_computer_use.side_effect = save
+        self.show()
+        toggle = self.button("启用 Computer Use")
+        self.assertTrue(toggle.instate(["selected"]))
+        toggle.invoke()
+        self.assertTrue(toggle.instate(["!selected"]))
+        self.assertFalse(policy["computerUseEnabled"])
+        toggle.invoke()
+        self.assertTrue(toggle.instate(["selected"]))
+        self.assertTrue(policy["computerUseEnabled"])
+        self.assertTrue(row["paused"])
+        self.assertIsNone(self.root.grab_current())
+        self.install.assert_not_called()
+        self.share.assert_not_called()
+
+    def test_aborted_grant_editor_keeps_unavailable_selection_disabled(self):
+        self.installed.return_value = True
+        self.manager.settings = dict(account="demo", computerUseEnabled=False,
+            appSnapshots=[dict(id="old", name="old.exe", paused=True, revision="keys", systemPicker=True)])
+        self.manager.set_computer_use.return_value = False
+        self.show()
+        toggle = self.button("启用 Computer Use")
+        toggle.invoke()
+        self.assertEqual(self.selected_tab(), "应用截图")
+        self.assertTrue(self.button("启用应用截图").instate(["selected"]))
+        self.root.grab_current().destroy()
+        self.assertTrue(toggle.instate(["!selected"]))
+        self.assertFalse(self.manager.settings["computerUseEnabled"])
+        self.install.assert_not_called()
+        self.share.assert_not_called()
+
+    def test_switch_failure_resets_to_saved_state(self):
+        self.installed.return_value = True
+        self.manager.settings = dict(account="demo", appSnapshots=[dict(id="saved-id", paused=False)])
+        self.manager.set_computer_use.side_effect = OSError("write failed")
+        self.show()
+        toggle = self.button("启用 Computer Use")
+        toggle.invoke()
+        self.error.assert_called_once()
+        self.assertTrue(toggle.instate(["selected"]))
+        self.share.assert_not_called()
 
     def test_existing_install_does_not_reinstall_or_change_paused_grants(self):
         self.installed.return_value = True
         paused = dict(id="demo-grant", name="demo.exe", paused=True, revision="keys")
         self.manager.settings = dict(account="demo", appSnapshots=[dict(paused)])
         self.show(english=True)
-        self.button("Set up snapshots").invoke()
+        self.button("Permissions").invoke()
         self.assertEqual(self.selected_tab(), "App snapshots")
         self.assertTrue(any("120 seconds" in w.cget("text") and "still shared" in w.cget("text")
                             for w in widgets(self.root.grab_current()) if isinstance(w, ttk.Label)))
@@ -128,28 +230,28 @@ class SnapshotSetupTests(unittest.TestCase):
     def test_disabled_account_and_stale_setup_label_do_not_trigger_install(self):
         self.connection.return_value["enabled"] = False
         self.show()
-        setup = self.button("安装 Cua 并设置截图")
+        setup = self.button("启用 Computer Use")
         self.assertTrue(setup.instate(["disabled"]))
         setup.invoke()
         self.connection.return_value["enabled"] = True
         self.installed.return_value = True
         self.button("刷新").invoke()
-        self.until(lambda: setup.cget("text") == "设置应用截图" and setup.instate(["!disabled"]))
+        self.until(lambda: setup.instate(["!disabled"]) and self.button("权限设置").instate(["!disabled"]))
         self.installed.return_value = False
         setup.invoke()
-        self.assertEqual(setup.cget("text"), "安装 Cua 并设置截图")
+        self.assertTrue(setup.winfo_manager())
         self.assertIsNone(self.root.grab_current())
         self.install.assert_not_called()
         self.share.assert_not_called()
 
     def test_install_does_not_replace_an_open_management_dialog(self):
         self.show()
-        setup = self.button("安装 Cua 并设置截图")
+        setup = self.button("启用 Computer Use")
         setup.invoke()
         self.button("远程管理").invoke()
         original = self.root.grab_current()
         self.installed.return_value = True
-        self.until(lambda: setup.cget("text") == "设置应用截图")
+        self.until(lambda: self.button("权限设置").instate(["!disabled"]))
         self.assertIs(self.root.grab_current(), original)
         self.assertEqual(self.selected_tab(), "管理范围")
         self.share.assert_not_called()
@@ -157,7 +259,7 @@ class SnapshotSetupTests(unittest.TestCase):
     def test_system_choice_is_separate_from_add_all_and_cancel_stores_nothing(self):
         self.installed.return_value = True
         self.show()
-        self.button("设置应用截图").invoke()
+        self.button("权限设置").invoke()
         self.until(lambda: self.selected_tab() == "应用截图")
         original = self.root.grab_current()
         entry = (Mock(), 77, "C:/Editor.exe", "Editor", "Example")
@@ -189,7 +291,7 @@ class SnapshotSetupTests(unittest.TestCase):
 
     def test_install_error_missing_driver_and_locked_desktop_do_not_continue(self):
         self.show()
-        setup = self.button("安装 Cua 并设置截图")
+        setup = self.button("启用 Computer Use")
         self.install.side_effect = RuntimeError("installation failed")
         setup.invoke()
         self.until(lambda: self.error.called)
@@ -201,13 +303,14 @@ class SnapshotSetupTests(unittest.TestCase):
         setup.invoke()
         self.installed.return_value = True
         self.desktop.return_value = False
-        self.until(lambda: setup.cget("text") == "设置应用截图")
+        self.until(lambda: self.button("权限设置").instate(["!disabled"]))
         self.assertIsNone(self.root.grab_current())
         self.share.assert_not_called()
 
     def test_verify_only_and_existing_share_do_not_open_settings(self):
         self.installed.return_value = True
         self.show()
+        self.button("更多设置").invoke()
         verify = self.button("检查 Cua")
         verify.invoke()
         self.until(lambda: verify.instate(["!disabled"]))
@@ -216,7 +319,7 @@ class SnapshotSetupTests(unittest.TestCase):
         self.share.return_value = active = Mock(state="starting", request=None, process=None, account="demo")
         self.button("启用桌面操作").invoke()
         active.start.assert_called_once()
-        setup = self.button("设置应用截图")
+        setup = self.button("权限设置")
         self.assertTrue(setup.instate(["disabled"]))
         setup.invoke()
         self.assertIsNone(self.root.grab_current())

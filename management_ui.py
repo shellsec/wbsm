@@ -26,13 +26,16 @@ class Management:
     _RETRY_DELAYS = (1, 2, 4, 8, 16, 30)
     _STABLE_SECONDS = 60
 
-    def __init__(self, core, maintenance, *, data=None, api_settings=None, main_widget=None):
+    def __init__(self, core, maintenance, *, data=None, api_settings=None, main_widget=None,
+                 restart_snapshot=None):
         self.core = core
         self.main_widget = main_widget
         self.maintenance = maintenance
         self.api_settings = api_settings
         self.store = Enrollment(core.CONFIG_PATH.parent, data)
         self._policy_lock = threading.RLock()
+        self._restart_snapshot = restart_snapshot if main_widget else None
+        self._restart_lock = None
         self.share = lambda: None
         self.notices = Notices()
         self.settings = None
@@ -44,12 +47,6 @@ class Management:
         try:
             self.settings = self.store.read()
             if self.settings:
-                if self.main_widget is not None:
-                    try:
-                        app_snapshots.selection.reconnect(self.store, self.settings)
-                    except (OSError, EOFError, ValueError, TypeError, KeyError, RuntimeError, ImportError):
-                        # A stale picker handoff must never prevent unrelated management operations.
-                        app_snapshots.selection.close()
                 self._start()
         except (OSError, ValueError, TypeError, KeyError, RuntimeError) as exc:
             self.fault = str(exc)
@@ -64,8 +61,30 @@ class Management:
             ops.app_notice = lambda name: self.notices.request(name, settings["account"])
             return ops
         self.service = Service(settings, self.store.database, operations_factory=operations,
-                               save_apps=self._replace_apps)
+                               save_apps=self._replace_apps,
+                               before_ready=self._resume_selection if self.main_widget else None)
         self.service.start()
+
+    def _resume_selection(self, service):
+        # Run on the listener thread before accepting requests. A failed
+        # listener startup may retry, but a consumed ticket never does.
+        with self._policy_lock:
+            if self._closed or service is not self.service or service.stopped.is_set():
+                return
+            snapshot, self._restart_snapshot = self._restart_snapshot, None
+            if not snapshot:
+                # Only the GUI owning the instance pipe may clear abandoned
+                # tickets. A second GUI must not consume the first one's handoff.
+                from window_share import discard_ticket
+                discard_ticket(self.store)
+                return
+            try:
+                app_snapshots.selection.reconnect(self.store, self.settings, snapshot=snapshot,
+                                                   paused=service.paused_apps)
+            except (OSError, EOFError, ValueError, TypeError, KeyError, RuntimeError, ImportError,
+                    AttributeError, OverflowError):
+                # A stale picker handoff must never prevent unrelated management operations.
+                app_snapshots.selection.close()
 
     def _replace_apps(self, service, policy, rows):
         # The listener holds its operation lock. Do not call Tk or restart the
@@ -132,7 +151,63 @@ class Management:
         with self._policy_lock:
             if expected_apps is not None and (self.settings or {}).get("appSnapshots", []) != expected_apps:
                 raise ValueError("应用授权已变化，请重新打开远程管理。 / App grants changed. Reopen management.")
+            previous = self.settings or {}
+            if ("computerUseEnabled" in previous and "computerUseEnabled" not in settings
+                    and previous.get("account") == settings.get("account")
+                    and previous.get("sid") == settings.get("sid")):
+                settings = dict(settings, computerUseEnabled=previous["computerUseEnabled"] is True)
             self._configure(settings, rotate)
+
+    def set_computer_use(self, account, enabled):
+        """Local GUI switch. False asks the GUI to open the grant editor."""
+        if type(enabled) is not bool:
+            raise ValueError("请选择开启或关闭。 / Choose on or off.")
+        with self._policy_lock:
+            policy, service = self.settings, self.service
+            if (not account or not policy or self.fault or account != policy.get("account")
+                    or not policy.get("sid") or not policy.get("key") or not policy.get("appSnapshots")):
+                return False
+            if enabled:
+                if not self.active():
+                    return False
+                try:
+                    service.ops.check_identity()
+                except PermissionError:
+                    return False
+                if not app_snapshots.has_saved_application(policy):
+                    # Re-enabling cannot revive a Windows selection closed by disabling.
+                    if (not app_snapshots.selection.transferable(policy, ())
+                            or not custom_api(self.core.read_api_server_launch_settings())):
+                        return False
+                    picker = next(row for row in policy["appSnapshots"] if row.get("systemPicker") is True)
+                    try:
+                        app_snapshots.authorized(policy, picker["id"])
+                        app_snapshots.resolve(picker, verify_binary=True)
+                    except (OSError, RuntimeError, ValueError):
+                        return False
+            updated = dict(policy, computerUseEnabled=enabled)
+            if service and not service.lock.acquire(blocking=False):
+                # A readiness request may be waiting for Tk. The normal scope
+                # save stops the old listener without blocking behind its lock.
+                self._configure(updated, False)
+                return True
+            try:
+                saved = self.store.save(updated, expected=policy)
+                # Keep the live Operations policy and the saved enrollment identical.
+                # No new key, no listener restart and no changes to per-app pauses.
+                policy["computerUseEnabled"] = saved["computerUseEnabled"]
+                if not enabled:
+                    self._restart_snapshot = None
+                    if service and service._ticket and service._ticket_app:
+                        ticket = service._ticket
+                        service._ticket = service._ticket_app = None
+                        if ticket[3] == APP_CAPTURE and service._frame and service._frame[0] == ticket[2]:
+                            service._clear_frame()
+                    app_snapshots.selection.close()
+                return True
+            finally:
+                if service:
+                    service.lock.release()
 
     def _configure(self, settings, rotate):
         if (self.service and self.service.active and
@@ -149,23 +224,53 @@ class Management:
             self.fault = str(exc)
             raise
 
+    def reserve_restart(self):
+        """Keep new requests out between the last idle check and GUI shutdown."""
+        service = self.service
+        if not self.main_widget or not self.active():
+            return True
+        if service.active:
+            return False
+        if not app_snapshots.selection.transferable(self.settings, service.paused_apps):
+            return True
+        if self._restart_lock or not service.lock.acquire(blocking=False):
+            return False
+        if service.active or (service._frame and time.monotonic() < service._frame_deadline):
+            service.lock.release()
+            return False
+        self._restart_lock = service.lock
+        return True
+
+    def cancel_restart(self):
+        if self._restart_lock:
+            self._restart_lock.release()
+            self._restart_lock = None
+
     def close(self, *, restart=False):
         try:
-            if restart and self.main_widget is not None and self.active() and not self.service.active:
-                self._stop_listener()
-                try:
-                    app_snapshots.selection.detach(self.store, self.settings)
-                except (OSError, EOFError, ValueError, TypeError, KeyError, RuntimeError):
-                    pass  # End the selection normally when the transfer fails.
+            if restart and not self._restart_lock:
+                self.reserve_restart()
+            if restart and self._restart_lock and self.main_widget and self.active() and not self.service.active:
+                # Publish the ticket while still owning the instance pipe.
+                # A fast replacement must not arrive before it is ready.
+                app_snapshots.selection.detach(self.store, self.settings, snapshot=restart,
+                                              paused=self.service.paused_apps)
+        except (OSError, EOFError, ValueError, TypeError, KeyError, RuntimeError):
+            pass  # End the selection normally when the transfer fails.
         finally:
-            app_snapshots.selection.close()
-            self._stop_listener()
+            try:
+                self._stop_listener()
+            finally:
+                app_snapshots.selection.close()
 
     def _stop_listener(self):
         self._closed = True
+        self._restart_snapshot = None
         self._retry_at = None
         self._retries = 0
         if self.service:
+            self.service.stopped.set()
+            self.cancel_restart()
             self.service.close()
             self.service = None
 
@@ -198,6 +303,7 @@ class Management:
         applications = app_snapshots.summary(self.settings, getattr(self.service,"paused_apps", ()))
         return {"instance": self.store.instance, "transport": "SSH", "keyEnvironment": "WBSM_MANAGEMENT_KEY",
                 "wbsmWindowGranted": self.settings.get("wbsmWindow") is True,
+                "computerUseEnabled": app_snapshots.computer_use_enabled(self.settings),
                 "sshWindowGranted": window in ("saved", "paused"),
                 "sshWindowState": window,
                 **({"appSnapshots": applications} if applications else {}),
@@ -234,7 +340,7 @@ class Management:
         self.api_settings["auth"] = auth
 
 
-def show(manager, parent, account, tr, changed, *, snapshots=False):
+def show(manager, parent, account, tr, changed, *, snapshots=False, enable_snapshots=False):
     saved = manager.settings or {}
     if saved.get("account") != account:
         saved = {}
@@ -301,6 +407,11 @@ def show(manager, parent, account, tr, changed, *, snapshots=False):
         revision = cua_session.grant_revision()
     except OSError:
         revision = None
+    use = top.variable(tk.BooleanVar, enable_snapshots or saved.get("computerUseEnabled", True) is True)
+    ttk.Checkbutton(applications, text=tr("启用应用截图", "Enable app snapshots"),
+                    variable=use).pack(anchor="w", pady=(0, 4))
+    label(applications, "关闭后保留应用名单和暂停状态，Windows 系统选窗共享会结束。",
+          "Turning off retains grants and pauses, and ends active Windows picker sharing.")
     app_tab = AppTab(top, applications, saved, manager, account, revision, tr)
     if snapshots:
         tabs.select(applications)
@@ -465,7 +576,16 @@ def show(manager, parent, account, tr, changed, *, snapshots=False):
         if manager.service and not manager.service.ready.is_set():
             top.after(80, finish)
             return
-        if manager.active() and app_tab.rows:
+        if manager.active() and app_tab.rows and not app_snapshots.computer_use_enabled(manager.settings):
+            note.set(tr("应用截图已关闭，原授权名单和暂停状态已保存。",
+                        "App snapshots off. Saved the application list and individual pauses."))
+        elif manager.active() and not app_tab.rows and snapshots:
+            note.set(tr("尚未添加应用，Computer Use 未启用。", "No applications saved. Computer Use is off."))
+        elif manager.active() and any(r.get("systemPicker") for r in app_tab.rows) and not (
+                app_snapshots.selection.transferable(manager.settings, getattr(manager.service, "paused_apps", ()))):
+            note.set(tr("配置已保存。管理员窗口未在共享，需截图时请选中该行，点「重新授权」并完成系统选窗。",
+                        "Settings saved. Elevated window not shared. To take snapshots, select its row, renew and pick it in Windows."))
+        elif manager.active() and app_tab.rows:
             n = len(app_tab.rows)
             note.set(tr(f"已保存 {n} 个应用的截图设置。可关闭远程运维，已授权窗口就绪后无需逐次确认。",
                         f"Saved snapshot settings for {n} apps. You can close Remote Access. Ready windows need no further confirmation."))
@@ -498,7 +618,10 @@ def show(manager, parent, account, tr, changed, *, snapshots=False):
             if ssh_view.get() and (not isinstance(revision, str) or revision != cua_session.grant_revision()):
                 raise ValueError(tr("公钥授权已变化或无法核对，请重新打开远程管理。", "SSH enrollment changed or unavailable. Reopen Remote management."))
             sid = cua_session.account_sid(account)
-            manager.configure(dict(account=account, sid=sid, keys=keys.get(), appSnapshots=app_tab.policy(sid),
+            scope = {}
+            if app_tab.rows or not use.get() or "computerUseEnabled" in saved:
+                scope["computerUseEnabled"] = use.get()
+            manager.configure(dict(account=account, sid=sid, keys=keys.get(), appSnapshots=app_tab.policy(sid), **scope,
                                    updates=updates.get(), forwarding=values, ports=sorted(set(map(int, ports_text))),
                                    directories=grants, wbsmWindow=main_view.get(),
                                    sshWindowRevision=revision if ssh_view.get() else None),

@@ -272,14 +272,42 @@ def pick_system_window(parent, entry, revision, *, account=None):
         raise
 
 
-def authorized(policy, grant):
+def computer_use_enabled(policy):
+    """Pre-switch enrollments keep their individually approved applications."""
+    return bool(policy and policy.get("appSnapshots") and policy.get("computerUseEnabled", True) is True)
+
+
+def _saved_grant(policy, grant):
     entries = [x for x in policy.get("appSnapshots", []) if x.get("id") == grant]
     if len(entries) != 1 or not isinstance(grant,str) or not APP_ID.fullmatch(grant):
         raise PermissionError("No such approved application.")
     entry = entries[0]
     if (not safe_name(entry.get("name")) or Path(entry["path"]).name != entry["name"]
-            or entry.get("paused") is not False or not isinstance(entry.get("revision"),str)
+            or type(entry.get("paused")) is not bool or not isinstance(entry.get("revision"), str)
             or entry.get("revision") != cs.grant_revision()):
+        raise PermissionError("Application paused or authorization changed.")
+    return entry
+
+
+def has_saved_application(policy):
+    """A global switch may reuse an existing ordinary grant, never create or renew it."""
+    for row in policy.get("appSnapshots", ()):
+        if row.get("systemPicker") is True:
+            continue  # A closed Windows selection requires a new local picker.
+        try:
+            entry = _saved_grant(policy, row["id"])
+            if entry["titleId"] and entry["windowClass"] and _digest(entry["path"]) == entry["sha256"]:
+                return True
+        except (OSError, ValueError, TypeError, KeyError):
+            continue
+    return False
+
+
+def authorized(policy, grant):
+    if not computer_use_enabled(policy):
+        raise PermissionError("local-pause")
+    entry = _saved_grant(policy, grant)
+    if entry["paused"]:
         raise PermissionError("Application paused or authorization changed.")
     return entry
 
@@ -333,17 +361,20 @@ def summary(policy, paused, *, live=False):
     rows = []
     if not policy.get("appSnapshots"):
         return rows
+    enabled = computer_use_enabled(policy)
     try:
-        revision = cs.grant_revision()
+        revision = cs.grant_revision() if enabled else None
     except OSError:
         revision = None
-    installed = live and rt.installed(rt.home())
+    installed = enabled and live and rt.installed(rt.home())
     for item in policy.get("appSnapshots", []):
         if not safe_name(item.get("name")):
             continue
         state = "saved"
         try:
-            if not isinstance(revision, str) or item.get("revision") != revision:
+            if not enabled:
+                state = "local-pause"
+            elif not isinstance(revision, str) or item.get("revision") != revision:
                 state = "keys-changed"
             elif item.get("paused"):
                 state = "local-pause"

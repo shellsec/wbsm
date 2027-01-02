@@ -421,11 +421,22 @@ Check `status.actions` first. Use only operations requested by the user.
 
 For keys, folders and logs, pass the returned `nextOffset` as `{"offset":32}` to read the next page. Pass `--no-wait` to get an immediate operation ID. If disconnected, look up the receipt before retrying. Repeating the same ID and parameters returns its receipt. New operations prune receipts completed more than 90 days ago, with 50 recent entries in the UI and `history`. The last 64 detailed results live only in the current process. Verify the actual state if a receipt says `interrupted`.
 
-### Inspect or control one app with Cua
+### Computer Use
+
+In v1.3.111, use **Remote Access → Computer Use → Enable Computer Use** to turn read-only app snapshots on or off. WBSM remembers this setting and keeps existing grants for ordinary apps. Once you save the scope, you can close the settings windows. Even after restarting WBSM, you can request new snapshots without checking the box again or starting **Temporary control**.
+
+| Goal | Steps |
+| --- | --- |
+| First setup | Enable SSH and authenticated local API access, then check **Enable Computer Use**. If no grants are saved, WBSM installs and verifies the Cua driver as needed and opens **Remote management → App snapshots**. |
+| Select windows | Check **Enable app snapshots**, add at least one window and save. The switch takes effect only with a saved grant. Cancel to discard the changes. Use **Permissions** to edit the scope later. |
+| Request a snapshot | Click **Copy AI Connection** in the main **Remote Access** window. Share the details only with a trusted controller. Driver installation and permissions are shown separately. Use `--app-snapshots` on the controller to check that the target window is `ready`. |
+| Turn snapshots off or back on | Clear **Enable Computer Use** to stop app snapshots. WBSM keeps the list and each app’s pause state. Turning it back on reuses ordinary app grants. Elevated sharing ends and requires a fresh local window selection. |
+
+The switch leaves SSH and the separate WBSM main-window grant unchanged. It grants no mouse or keyboard access. For clicks and typing, open **More → Computer Use · Advanced** and click **Temporary control**. This section also contains **View only**, **Ask per app** and driver maintenance.
 
 **Approve ordinary apps once and request individual screenshots**
 
-1. Enable SSH and authenticated local API access on the target. Open **Remote Access → More settings** and choose **Install Cua & set up snapshots** or **Set up snapshots** if Cua is installed. In **Add apps**, select ordinary apps and click **Add selected**. **Add all** includes all currently eligible standard-user windows. Review the list, then click **Save scope** or **Enable management** on first use.
+1. On the target, check **Enable Computer Use**. First setup opens **App snapshots**. Use **Permissions** to return to this page later. Make sure **Enable app snapshots** is checked. In **Add apps**, select ordinary apps and click **Add selected**. **Add all** includes all currently eligible standard-user windows. Review the list, then click **Save scope** or **Enable management** on first use.
 2. Close both dialogs. Keep WBSM, the API and the application running on a signed-in, unlocked desktop with the target visible and restored. Grants survive restarts. The executable path and contents, window class and title, and SSH key enrollment must still match. New grants distinguish windows of the same app by title, such as two Notepad windows with different filenames. Duplicate titles block capture of those windows. Older grants still require a single window.
 3. Use the enrolled alias and `WBSM_API_KEY` on the controller. Run `python remote_cli.py office --app-snapshots`, identify the requested app with state `ready`, then run `python remote_cli.py office --app-screenshot <grant> app.png` with a new filename. A four-second notice on the target lets the operator cancel. No per-request click is needed. Only the controller saves the image. Audit receipts omit images.
 4. The saved list also supports **Select all**. Save after pausing, resuming or revoking grants. Use `--pause-app-screenshot <grant>` and `--resume-app-screenshot <grant>` for API pauses. Only the local operator can lift a local pause. A revoked app requires fresh approval.
@@ -438,10 +449,10 @@ For `elevated`, save work and reopen the app as a standard user. To keep it elev
 
 On the target, the desktop owner selects the administrator window’s row in **Add apps** and clicks **Windows picker**. After confirming, click **Select in Windows** in the sharing dialog, choose **the same window** in the Windows dialog and click **Save scope**. This requires the packaged x64 edition, Windows support for verifying the exact window and the same Windows user and desktop session as WBSM.
 
-From v1.3.110, `WBSM.WindowShare.exe` runs separately and displays a sharing indicator for one selected window. It never installs a system service, selects windows automatically, grants input control or elevates WBSM or Cua.
+Since v1.3.110, a separate `WBSM.WindowShare.exe` process has displayed a sharing indicator for one selected window. Capture works only while the original window and indicator remain open on the same unlocked desktop. A saved grant cannot enable unattended capture of an elevated window. The companion never installs a service, selects windows automatically, captures the entire screen, grants input control or elevates WBSM or Cua.
 
-- **Restart or update.** Only a built-in WBSM restart or update allows the same instance’s GUI to reconnect within 120 seconds without a new selection. Keep the original window and indicator open. The Windows user and desktop session must match and the companion version must be compatible. After upgrading from v1.3.109, the owner must select and save again locally.
-- **End sharing.** Sharing ends if you shut down, exit WBSM normally, disable remote management, revoke the grant, click **Stop sharing**, select another window, close the target or indicator, lock the desktop or sign out.
+- **Restart or update.** Only a built-in WBSM restart or update allows the same instance’s GUI to reconnect within 120 seconds without a new selection. Keep the original window and indicator open. The Windows user, desktop session, saved permissions and sharing component must match. The grant must be active and unpaused. After a timeout or an upgrade from v1.3.109, the owner must select and save again locally.
+- **End sharing.** Sharing ends if you turn off app snapshots, shut down, exit WBSM normally, disable remote management, revoke the grant, click **Stop sharing**, select another window, close the target or indicator, lock the desktop or sign out. Turning snapshots back on cannot restore elevated sharing.
 - **Request another image.** Wait for the GUI and authenticated local API to return. Use a **custom primary API key** (`WBSM_API_KEY`). Each capture still checks the enrolled SSH account, key revision and exact window. A four-second notice on the target lets the owner cancel. The public default key cannot capture a picker window. Ordinary app key requirements are unchanged.
 
 For `picker-ended`, the desktop owner must select the window again locally and save. `picker-unavailable` means the system picker is unavailable. `picker-no-frame` means Windows returned no usable image. A locked desktop, a protected window or local cancellation yields no image. Capture never switches to the entire desktop.
@@ -452,9 +463,9 @@ Both options use the same CLI commands and enrolled SSH account. The CLI obtains
 
 **If no app is selectable**, check **Status / Next step**. You can add minimized windows and restore them before capture. **Add all** skips gray rows. A window closing during review does not cancel the other valid grants. Security clients such as iOA and sign-in windows remain unavailable even when WBSM runs as administrator. Gray rows stay local. Use **Scope** for WBSM itself.
 
-**Temporary app sharing.** Open a titled, standard-user window on the target desktop and restore it if minimized. For screenshots, choose **More → View only**. Check the eligible apps shown in WBSM, then choose **Allow viewing & copy Codex command**. The agent searches within this grant with `find_app`, requests `view` through `request_app` and captures the selected app with `computer({})`. You can reconnect to the same app while the grant is active.
+**View one app temporarily.** Open a titled, standard-user window on the target desktop and restore it if minimized. Close sensitive windows. In **More → Computer Use · Advanced**, choose **View only**, then click **Temporary view**. The agent searches within this grant with `find_app`, requests `view` through `request_app` and captures the selected app with `computer({})`. You can reconnect to the same app while the grant is active.
 
-**Not shared · No eligible window** means WBSM created no connection and opened no test window. Check for a tray-only, hidden or elevated app. With management access, `desktop.info` reports counts in `applicationCounts`. Executable names in the preview stay on the target and the handoff omits window titles.
+**Not shared · No eligible window** means WBSM created no connection and opened no test window. Check for a tray-only, hidden or elevated app. With management access, `desktop.info` reports counts in `applicationCounts`. Temporary session candidates stay local. The connection details for saved snapshots include executable names and grant IDs, but omit window titles.
 
 **Capture WBSM's main window.** On the target, open **Remote Access → Remote management → Scope**, select **Allow SSH account + local API to view this WBSM window**, then click **Enable management** or **Save scope**. Save once to allow all logins to that SSH account to view only this instance's main window. Uncheck and save to revoke. After revocation or a public key change, the owner must grant access again on the target. Neither an update nor a remote resume can grant access.
 
@@ -494,12 +505,14 @@ The client obtains a single-use credential over SSH and calls `POST /remote-acce
 **Screenshot API and troubleshooting.** For all three SSH operations, the client sends `X-API-Key` and a fresh `X-WBSM-SSH-Window` proof within 30 seconds. For screenshots only, a separate management-key grant allows `X-API-Key` and `X-WBSM-Management-Key`. The two grants correspond to `desktop.sshWindowGranted` and `desktop.wbsmWindowGranted`. Success headers include `X-WBSM-Capture-Target: wbsm-main-window` and `X-WBSM-Operation-Id`. This endpoint accepts no PID, application name or window handle. For 403 check credentials, consent, approval policy and instance. For 409 check the desktop, minimization, open dialogs and Cua availability. Management history records operation metadata only. `desktop.info` can report `eligible`, `minimized`, `untitled`, `hidden`, `excluded`, `restricted` and `availableInGrant`. Counts may represent windows or processes, so do not sum them. For diagnostics only, use `POST /remote-access/desktop/test`. Its temporary window closes after capture.
 
 
-1. Open a standard-user app on the unlocked target desktop. For inspection, select **Remote Access → More → View only**, then **Allow viewing & copy Codex command**. For clicks or typing, use the default **Allow & copy Codex command**.
+**Connect to a temporary session from the controller**
+
+1. Open a standard-user app on the unlocked target desktop. In **Remote Access**, select the SSH address and port. Open **More → Computer Use · Advanced**. For clicks or typing, click **Temporary control**. For inspection, choose **View only** and click **Temporary view**. To review each application request, use **Ask per app** instead. Keep **Remote Access** open.
 2. Run the copied command on the controller or check the enrolled alias with `python remote_cli.py office --manage desktop.info`. Use `--desktop` only when `remote=waiting`. For `connected`, use the existing client.
 3. With `permission=discover`, search by name with `find_app` and bind one app with `request_app`. Ask for `view` to inspect it. Request `interact` only for authorized changes when `controlAllowed=true`. Respect the returned permission. Only `computer` remains after binding.
 4. Start with `computer({})`. After a timeout, dialog or reconnect, inspect the window again and verify the result before continuing. Never replay clicks or typing automatically. For `permission-denied`, run WBSM and the target app as the same standard user. For `keys-changed`, review the SSH keys and start a new share.
 
-Use `python remote_cli.py office --manage desktop.stop` to end the grant. The app and SSH remain running. Stop sharing before updating the driver with `desktop.install` and checking it with `desktop.verify`.
+Click **Stop control** on the target or use `python remote_cli.py office --manage desktop.stop` on the controller to end the temporary grant. Closing **Remote Access**, locking the desktop or quitting the bound app also ends the grant. Stopping control leaves ordinary app grants and SSH in place. Stop sharing before updating the driver with `desktop.install` and checking it with `desktop.verify`.
 
 ### HTTP and MCP access
 
@@ -528,7 +541,7 @@ $state = Invoke-RestMethod "$base/remote-access/status" -Headers $headers
 $state | Select-Object instance,host,account,desktop,sshService,ports,postPaths
 ```
 
-With the target unlocked and the app open, choose **Allow API to start control**. For screenshots only select **More → View only** first. When `desktop.state` is `armed`, use the example below. WBSM installs and verifies missing components. Connecting through an enrolled `python remote_cli.py office --desktop` client can also activate this grant.
+With the target unlocked and the app open, choose **More → Computer Use · Advanced → Allow API to start control**. For a temporary view, select **View only** first. When `desktop.state` is `armed`, use the example below. WBSM installs and verifies missing components. Connecting through an enrolled `python remote_cli.py office --desktop` client can also activate this grant.
 
 ```powershell
 $action = 'desktop.start'

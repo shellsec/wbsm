@@ -212,6 +212,28 @@ def check(snapshot=lambda name, dialog: None):
             assert not top.winfo_exists() and manager.store.file.read_bytes() == original
             assert manager.ssh_window_granted(info["account"])
             confirm.assert_called_once()
+        switch = next(w for w in widgets(root) if isinstance(w, ttk.Checkbutton)
+                      and w.cget("text") == "启用 Computer Use")
+        until(lambda: switch.instate(["selected", "!disabled"]))
+        remembered = manager.store.read()["appSnapshots"]
+        switch.invoke()
+        until(lambda: switch.instate(["!selected"]))
+        disabled = manager.store.read()
+        assert disabled["computerUseEnabled"] is False and disabled["key"] == key
+        assert disabled["appSnapshots"] == remembered and manager.ssh_window_granted(info["account"])
+        click("权限设置")
+        assert next(w for w in widgets(root.grab_current()) if isinstance(w, ttk.Checkbutton)
+                    and w.cget("text") == "启用应用截图").instate(["!selected"])
+        click("关闭窗口")
+        with patch.object(ra.cua_ui.rt, "installed", return_value=True), patch.object(
+                app_snapshots, "has_saved_application", return_value=True):
+            click("刷新")
+            until(lambda: switch.instate(["!disabled"]) and button("刷新").instate(["!disabled"]))
+            switch.invoke()
+            until(lambda: switch.instate(["selected"]))
+        restored = manager.store.read()
+        assert restored["computerUseEnabled"] is True and restored["key"] == key
+        assert restored["appSnapshots"] == remembered and manager.ssh_window_granted(info["account"])
         click("复制 AI 接入信息")
         until(lambda: len(copies) == 1)
         payload = copies.pop()
@@ -220,6 +242,8 @@ def check(snapshot=lambda name, dialog: None):
         assert len(json.loads(payload)["remoteManagement"]["appSnapshots"])==2
         app = SimpleNamespace(pid=235, name=lambda:"fixture.exe", is_running=lambda:True)
         with patch.object(ra.cua_session,"session_apps",return_value={app.pid:app}):
+            assert "Computer Use" in payload and "权限设置" in payload
+            click("更多设置")
             click("允许 API 启动本次控制")
             until(lambda: manager.share() and manager.share().state == "armed")
             session = manager.share()

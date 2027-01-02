@@ -310,7 +310,7 @@ def instructions(desktop):
     elif desktop.get("status") == "unsupported":
         return "此系统不支持内置桌面工具。网页巡检优先使用可用的 Playwright。"
     else:
-        return ("需要操作桌面时请先打开目标应用，在「远程运维」允许本次控制，或在「更多设置」启用逐次确认。"
+        return ("需要操作桌面时请先打开目标应用，在「远程运维 → 更多设置 → Computer Use · 高级设置」点「临时控制」或「临时查看」，也可启用逐次确认。"
                 "使用本次 Codex 命令或重新复制 AI 接入信息。不要把本机 MCP 当成远程共享。")
     use += "本次桌面授权不设时长上限。锁屏、停止控制或退出已绑定应用后需重新授权。"
     if desktop.get("needsObservation"):
