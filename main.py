@@ -12330,7 +12330,8 @@ class BatchManagerApp(TaskFeatureMixin):
             self.root.mainloop()
         finally:
             if manager := getattr(self.root, "wbsm_management", None):
-                manager.close(restart=getattr(self, "_restart_window_share", False))
+                manager.close(restart=getattr(self, "_restart_window_share", False),
+                              exiting_gui=sys.exc_info()[0] is None)
             if monitor := getattr(self, "_desktop_monitor", None):
                 monitor.close()
 

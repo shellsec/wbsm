@@ -43,7 +43,8 @@ class Selection:
 
     @staticmethod
     def _identity(row):
-        return tuple(row[k] for k in ("id", "name", "path", "sha256", "titleId", "windowClass", "revision"))
+        return (row["id"], row["name"], row["path"], row["sha256"], row["titleId"],
+                row["windowClass"], row["revision"], row.get("keepSharing") is True)
 
     def readiness(self):
         """Report platform support only. Never open the picker or choose a window."""
@@ -135,6 +136,7 @@ class Selection:
         record = self._peer.record
         return (len(rows) == 1 and rows[0].get("paused") is False
                 and rows[0].get("exactWindow") is True and rows[0]["id"] not in paused
+                and (record.get("keepSharing") is True) == (rows[0].get("keepSharing") is True)
                 and record["account"] == policy["account"] and record["grant"] == rows[0]["id"]
                 and (record["target"], record["hwnd"]) == (self._binding[1].pid, self._binding[2])
                 and self._binding[0] == self._identity(rows[0]))
@@ -151,32 +153,36 @@ class Selection:
         with self._lock:
             return bool(self._peer and self._peer.saved and self._matches(policy, paused))
 
-    def detach(self, store, policy, *, snapshot=None, paused=()):
+    def detach(self, store, policy, *, snapshot=None, paused=(), keep=False):
         import app_snapshots as apps
         with self._lock:
             if not self.transferable(policy, paused) or not apps.cs.desktop_open():
                 return False
-            apps.authorized(policy, self._peer.record["grant"])
-            if policy == store.read() and self._peer.detach(store, policy, snapshot=snapshot):
+            row = apps.authorized(policy, self._peer.record["grant"])
+            if (row.get("keepSharing") is True) != keep:
+                return False
+            if policy == store.read() and self._peer.detach(store, policy, snapshot=snapshot, keep=keep):
                 self._peer = self._binding = None
                 self._generation += 1
                 return True
             return False
 
-    def reconnect(self, store, policy, *, snapshot=None, paused=()):
+    def reconnect(self, store, policy, *, snapshot=None, paused=(), keep=False):
         """Cold starts and previous-version grants never start a picker or a companion."""
         import app_snapshots as apps
         from window_share import WindowShare, _connect, take_ticket
         with self._lock:
             if not self._independent or self._binding:
                 return False
-            ticket = take_ticket(store, policy, snapshot=snapshot)
+            ticket = take_ticket(store, policy, snapshot=snapshot, keep=keep)
             if (not ticket or not apps.computer_use_enabled(policy)
                     or ticket["account"] != policy["account"] or ticket["grant"] in paused
                     or not apps.cs.desktop_open() or policy != store.read()):
                 return False
             row = apps.authorized(policy, ticket["grant"])
-            if row.get("systemPicker") is not True or row.get("exactWindow") is not True:
+            if (row.get("systemPicker") is not True or row.get("exactWindow") is not True
+                    or (row.get("keepSharing") is True) != keep
+                    or (ticket.get("keepSharing") is True) != keep):
                 return False
             try:
                 process = apps.cs.psutil.Process(ticket["target"])

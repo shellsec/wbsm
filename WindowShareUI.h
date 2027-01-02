@@ -8,25 +8,39 @@
 #include <thread>
 
 int PickOnOwnerThread(HWND, HWND, LPCWSTR) noexcept;
+extern "C" int WINAPI WbsmActive(HWND) noexcept;
 extern "C" int WINAPI WbsmClose() noexcept;
+
+enum class ShareState { selected, connected, handoff, waiting };
 
 namespace wbsm_share_ui {
 constexpr wchar_t className[] = L"WBSM.WindowShare";
 constexpr DWORD style = WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
 constexpr DWORD extended = WS_EX_TOPMOST | WS_EX_APPWINDOW;
 
+// A switch away from the owner's desktop need not generate a WTS lock.
+inline bool onInputDesktop(HWND panel) {
+    DWORD thread = GetWindowThreadProcessId(panel, nullptr);
+    auto desktop = thread ? GetThreadDesktop(thread) : nullptr;
+    BOOL active{};
+    return desktop && GetUserObjectInformationW(desktop, UOI_IO, &active, sizeof(active), nullptr)
+        && active;
+}
+
 struct Panel {
     HWND target;
     LPCWSTR title;
+    bool keepSharing;
     std::atomic<bool>& cancelled;
     std::atomic<bool>& ready;
-    std::atomic<bool>& connected;
+    std::atomic<ShareState>& link;
     std::atomic<HWND>& indicator;
     DWORD pid{}, tid{};
     HWND status{}, choose{}, stop{};
     WNDPROC buttonProc{};
     HFONT font{};
-    bool registered{}, localClick{}, selected{}, attached{}, choosing{};
+    bool registered{}, localClick{}, selected{}, choosing{};
+    ShareState displayed{ShareState::selected};
     int result{-1};
 
     bool valid() const {
@@ -70,9 +84,13 @@ struct Panel {
 
     void tick(HWND window) {
         DWORD cloaked{};
+        // The waiting owner receives no requests. Still check the original
+        // capture item's revocation, window identity and title on every tick.
         if (!valid() || !IsWindowVisible(window) || IsIconic(window)
+            || (keepSharing && !onInputDesktop(window))
             || FAILED(DwmGetWindowAttribute(window, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) || cloaked
-            || !MonitorFromWindow(stop, MONITOR_DEFAULTTONULL)
+            || !IsWindowVisible(stop) || !MonitorFromWindow(stop, MONITOR_DEFAULTTONULL)
+            || (result == 1 && (!IsWindowEnabled(stop) || !WbsmActive(target)))
             || !(GetWindowLongPtrW(window, GWL_EXSTYLE) & WS_EX_TOPMOST) || result == 0) {
             DestroyWindow(window);
             return;
@@ -94,12 +112,15 @@ struct Panel {
             selected = true;
             ready = true;
         }
-        bool active = connected;
-        if (selected && active != attached) {
-            attached = active;
-            SetWindowTextW(status, active
-                ? L"已连接，可请求截图 / Connected · Snapshots enabled"
-                : L"已断开，短暂等待重连 / Disconnected · Waiting briefly for WBSM");
+        auto current = link.load();
+        if (selected && current != displayed) {
+            displayed = current;
+            LPCWSTR label = L"已连接，可请求截图 / Connected · Snapshots enabled";
+            if (current == ShareState::handoff)
+                label = L"已断开，短暂等待重连 / Disconnected · Waiting briefly for WBSM";
+            if (current == ShareState::waiting)
+                label = L"已断开，暂停截图 / Disconnected · Waiting for WBSM";
+            if (!SetWindowTextW(status, label)) DestroyWindow(window);
         }
     }
 
@@ -151,7 +172,8 @@ struct Panel {
                                               &monitor)) return false;
         const UINT dpi = GetDpiForWindow(window);
         auto px = [dpi](int n) { return MulDiv(n, dpi, USER_DEFAULT_SCREEN_DPI); };
-        RECT bounds{0, 0, px(474), px(194)};
+        const int buttonsY = keepSharing ? 191 : 149;
+        RECT bounds{0, 0, px(474), px(buttonsY + 45)};
         if (!AdjustWindowRectExForDpi(&bounds, style, FALSE, extended, dpi)) return false;
         const int width = bounds.right - bounds.left, height = bounds.bottom - bounds.top;
         const auto& work = monitor.rcWork;
@@ -172,13 +194,18 @@ struct Panel {
         };
         status = child(L"STATIC", L"允许此账号读取截图？ / Allow snapshots for this SSH account?",
                        SS_CENTER, 12, 9, 450, 21);
+        LPCWSTR notice = keepSharing
+            ? L"WBSM 退出、重启或升级后，本面板会一直等待重连。\r\n"
+              L"重连后恢复截图。停止共享、锁屏或关闭此窗口即终止。\r\n"
+              L"After exit, restart or update, this panel waits indefinitely for WBSM.\r\n"
+              L"Snapshots resume on reconnect. Stop, lock or close to end."
+            : L"WBSM 重启或升级后可继续共享，锁屏或注销即停止。\r\n"
+              L"WBSM may restart or update. Locking or signing out stops sharing.";
         if (!status || !row(35, L"程序 / App", app) || !row(56, L"窗口 / Window", title)
             || !row(77, L"SSH 账号 / SSH", account)
-            || !child(L"STATIC", L"WBSM 重启或升级后可继续共享，锁屏或注销即停止。\r\n"
-                                L"WBSM may restart or update. Locking or signing out stops sharing.",
-                      SS_NOPREFIX, 12, 102, 450, 42)) return false;
-        stop = child(L"BUTTON", L"取消 / Cancel", BS_DEFPUSHBUTTON | WS_TABSTOP, 12, 149, 164, 34);
-        choose = child(L"BUTTON", L"系统选窗 / Select in Windows", BS_PUSHBUTTON, 185, 149, 277, 34);
+            || !child(L"STATIC", notice, SS_NOPREFIX, 12, 102, 450, buttonsY - 107)) return false;
+        stop = child(L"BUTTON", L"取消 / Cancel", BS_DEFPUSHBUTTON | WS_TABSTOP, 12, buttonsY, 164, 34);
+        choose = child(L"BUTTON", L"系统选窗 / Select in Windows", BS_PUSHBUTTON, 185, buttonsY, 277, 34);
         if (!stop || !choose || !SetTimer(window, 1, 150, nullptr)) return false;
         buttonProc = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(
             choose, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&button)));
@@ -194,13 +221,13 @@ struct Panel {
 } // namespace wbsm_share_ui
 
 inline int RunWindowShare(HWND target, const std::wstring& title, const std::wstring& app,
-                          const std::wstring& account, std::atomic<bool>& cancelled,
-                          std::atomic<bool>& ready, std::atomic<bool>& connected,
+                          const std::wstring& account, bool keepSharing, std::atomic<bool>& cancelled,
+                          std::atomic<bool>& ready, std::atomic<ShareState>& link,
                           std::atomic<HWND>& indicator) {
     using namespace wbsm_share_ui;
     ready = false;
     indicator = nullptr;
-    Panel panel{target, title.c_str(), cancelled, ready, connected, indicator};
+    Panel panel{target, title.c_str(), keepSharing, cancelled, ready, link, indicator};
     panel.tid = GetWindowThreadProcessId(target, &panel.pid);
     WNDCLASSW cls{};
     cls.hInstance = GetModuleHandleW(nullptr);

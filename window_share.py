@@ -48,6 +48,33 @@ def _verified_path(*, install=False):
     return path
 
 
+# The preceding releases have one published v1 companion. It can be verified
+# for a short in-flight upgrade only. Do not launch it or trust a hash in a ticket.
+_LEGACY_HOST = "bb8bc6e19b676ed2cf5c23b0ee095bceea4624dc0d73adab3083ab4e932f1458"
+
+
+def _expected_image(image, record):
+    if record.get("version") in (1, 2) and "keepSharing" not in record:
+        old = (Path(os.environ["LOCALAPPDATA"]) / "WindowsBatchScriptManager" /
+               "WindowShare" / _LEGACY_HOST / "WBSM.WindowShare.exe")
+        if image == os.path.normcase(str(old)):
+            return (old.is_absolute() and old.resolve(strict=True) == old and old.stat().st_size == 203776
+                    and hashlib.sha256(old.read_bytes()).hexdigest() == _LEGACY_HOST)
+    return image == os.path.normcase(str(_verified_path()))
+
+
+def keep_selected(policy):
+    """Owner opted in for exactly one system selection. Missing/malformed flags are off."""
+    if not isinstance(policy, dict) or policy.get("computerUseEnabled", True) is not True:
+        return False
+    rows = policy.get("appSnapshots")
+    if not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows):
+        return False
+    choices = [r for r in rows if r.get("systemPicker") is True]
+    return bool(len(choices) == 1 and choices[0].get("keepSharing") is True
+                and choices[0].get("exactWindow") is True and choices[0].get("paused") is False)
+
+
 def _server(handle, record):
     from cua_desktop import _image, _process, st, kernel
     pid = w.DWORD()
@@ -57,7 +84,7 @@ def _server(handle, record):
     with _process(pid.value) as process, st.process_token(process.value) as peer, \
             st.process_token(kernel.GetCurrentProcess()) as own:
         if (not st.same_session_user(own, peer) or st.number(own, 20) != st.number(peer, 20)
-                or _image(process) != os.path.normcase(str(_verified_path()))):
+                or not _expected_image(_image(process), record)):
             raise PermissionError("picker-ended")
 
 
@@ -108,7 +135,12 @@ class WindowShare:
             raise RuntimeError("picker-unavailable")
         record = dict(pipe=secrets.token_hex(16), proof=secrets.token_hex(32), account=account,
                       target=proc.pid, hwnd=hwnd, grant=row["id"], version=1)
-        fields = ["WBSM1", str(os.getpid()), str(hwnd), record["pipe"], record["proof"],
+        remember = row.get("keepSharing") is True
+        if remember:
+            if row.get("systemPicker") is not True or row.get("exactWindow") is not True:
+                raise PermissionError("picker-unconfirmed")
+            record["keepSharing"] = True
+        fields = ["WBSM2" if remember else "WBSM1", str(os.getpid()), str(hwnd), record["pipe"], record["proof"],
                   row["name"], account, title, ""]
         config = "\0".join(fields).encode("utf-16le")
         if len(config) >= 4096:
@@ -185,25 +217,41 @@ class WindowShare:
     def close(self):
         self.stream.close()
 
-    def detach(self, store, policy, *, snapshot=None):
-        """Only called for a controlled GUI restart. No screenshot or target title on disk."""
+    def detach(self, store, policy, *, snapshot=None, keep=False):
+        """Hand off the same visible native owner. Never recreate or persist the capture item."""
+        if keep and (not keep_selected(policy) or self.record.get("keepSharing") is not True
+                     or self.record["account"] != policy["account"]
+                     or not any(r.get("systemPicker") is True and r["id"] == self.record["grant"]
+                                for r in policy["appSnapshots"])):
+            return False
         from management_service import protect
         if not self.saved or not self.lock.acquire(blocking=False):
             return False
         path = store.folder / "window-share.dpapi"
         temp = store.folder / (secrets.token_hex(16) + ".tmp")
         try:
-            payload = dict(self.record, expires=time.time() + 120, scope=_scope(store, policy))
-            if snapshot:
+            payload = dict(self.record, scope=_scope(store, policy))
+            if keep:
+                payload.update(version=3)
+            else:
+                payload.update(version=1, expires=time.time() + 120)
+            if snapshot and not keep:
                 # Bind the one-use ticket to this restart only. Never write a
                 # credential, target, or Windows handle into the task snapshot.
                 payload.update(version=2, snapshot=snapshot)
             with temp.open("xb") as out:
                 out.write(protect(json.dumps(payload).encode()))
-            self._ack(b"H", b"H")
-            self.stream.send_bytes(b"D")
-            self.close()
+            command = b"K" if keep else b"H"
+            self._ack(command, command)
+            # Still holding the instance pipe. Do not leave an owner waiting
+            # indefinitely when we cannot publish its one-use ticket.
             os.replace(temp, path)
+            try:
+                self.stream.send_bytes(b"D")
+            except Exception:
+                discard_ticket(store)
+                raise
+            self.close()
             return True
         finally:
             self.lock.release()
@@ -219,11 +267,11 @@ def discard_ticket(store):
     try:
         (store.folder / "window-share.dpapi").unlink(missing_ok=True)
     except OSError:
-        pass  # The native owner still expires it. Never disturb a new selection.
+        pass  # Never disturb a new selection.
 
 
-def take_ticket(store, policy, *, snapshot=None):
-    """Consume at most once. The original owner process enforces its own monotonic deadline."""
+def take_ticket(store, policy, *, snapshot=None, keep=False):
+    """Consume at most once. The owner enforces the lifetime chosen in the local picker."""
     from management_service import protect
     path = store.folder / "window-share.dpapi"
     consumed = store.folder / (secrets.token_hex(16) + ".tmp")
@@ -242,13 +290,23 @@ def take_ticket(store, policy, *, snapshot=None):
         # v1.3.110 issued v1 tickets without a snapshot name. The GUI still
         # requires a successfully consumed restart snapshot for that upgrade.
         version = ticket.get("version")
-        if type(version) is not int or not (
-                (version == 1 and "snapshot" not in ticket)
-                or (version == 2 and snapshot and ticket.get("snapshot") == snapshot)):
+        if type(version) is not int:
             return None
-        now = time.time()
-        if (type(ticket.get("expires")) not in (int, float)
-                or not now < ticket["expires"] <= now + 120
+        if version == 3:
+            # Only this live panel can accept the proof. Closing it, disconnecting
+            # Windows or ending the target process invalidates the handoff.
+            if (not keep or not keep_selected(policy) or ticket.get("keepSharing") is not True
+                    or "snapshot" in ticket or "expires" in ticket):
+                return None
+        else:
+            if keep or ticket.get("keepSharing") is not None or not (
+                    (version == 1 and "snapshot" not in ticket)
+                    or (version == 2 and snapshot and ticket.get("snapshot") == snapshot)):
+                return None
+            now = time.time()
+            if type(ticket.get("expires")) not in (int, float) or not now < ticket["expires"] <= now + 120:
+                return None
+        if (not ticket.get("account")
                 or any(type(ticket.get(k)) is not int or not 0 < ticket[k] <= maximum
                        for k, maximum in (("pid", 0xffffffff), ("target", 0xffffffff),
                                           ("hwnd", 0xffffffffffffffff)))

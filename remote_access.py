@@ -518,7 +518,7 @@ def _connection_handoff(connection, detected_public_ip=None, *, tailscale=None, 
             "未授权的普通应用，仅在用户明确要求时才用 python remote_cli.py <alias> --request-app-snapshot <app.exe> 提交只读截图申请。"
             "pending 只表示待审批。请将申请编号和实例号交给独立的 Windows 桌面所有者。所有者可在控制端运行 python approve_app.py <owner> <申请编号> --instance <实例号> --via-api 核对窗口并确认。不要代批或索取凭据。"
             "管理员窗口仅使用桌面所有者在「远程运维 → Computer Use → 权限设置」经 Windows 系统选窗确认的当前授权，不能通过远程申请代选。"
-            "仅当原窗口仍在共享时，WBSM 自行重启或升级才可在 120 秒内重连。关机、正常退出 WBSM、关闭目标窗口或共享提示窗、停止共享均不保留。"
+            "默认仅在 WBSM 自行重启或升级时限 120 秒重连。若首次选窗已勾选「WBSM 退出后保留此窗口共享」，重开后可继续使用同一共享。关闭原窗口或提示窗、停止共享、锁屏、断开或注销后须重新选窗。"
             "审批后或重连后，等图形界面和本机 API 恢复，用 --app-snapshots 核对原授权。遇到 picker-ended 应停止，提示桌面所有者在本机重新选窗并保存。")
     if management and management.get("appSnapshots") and management.get("computerUseEnabled", True) is True:
         access_help += (

@@ -7,7 +7,6 @@
 #include <vector>
 #include <string_view>
 
-extern "C" int WINAPI WbsmActive(HWND) noexcept;
 extern "C" int WINAPI WbsmGrab(HWND, LPCWSTR, BYTE*, UINT, UINT*) noexcept;
 
 namespace {
@@ -53,7 +52,9 @@ struct Share {
     DWORD parent{};
     std::wstring name, app, account, title, sid, path;
     std::string proof;
-    std::atomic<bool> cancelled{}, ready{}, connected{};
+    bool keepSharing{};
+    std::atomic<bool> cancelled{}, ready{};
+    std::atomic<ShareState> state{ShareState::selected};
     std::atomic<HWND> indicator{};
 
     bool configure() {
@@ -81,7 +82,9 @@ struct Share {
             fields.remove_prefix(end + 1);
             return value;
         };
-        if (next() != L"WBSM1") return false;
+        auto protocol = next();
+        keepSharing = protocol == L"WBSM2";
+        if (!keepSharing && protocol != L"WBSM1") return false;
         parent = std::stoul(next());
         target = reinterpret_cast<HWND>(std::stoull(next()));
         auto id = next(), key = next();
@@ -100,6 +103,7 @@ struct Share {
     bool visible() const {
         HWND panel = indicator.load();
         return ready && !cancelled && panel && IsWindowVisible(panel) && !IsIconic(panel)
+            && (!keepSharing || wbsm_share_ui::onInputDesktop(panel))
             && WbsmActive(target);
     }
 
@@ -130,14 +134,15 @@ struct Share {
     bool frame(HANDLE pipe) const {
         std::vector<BYTE> png(3'750'000);
         UINT size{};
-        if (!connected || !visible()
+        if (state != ShareState::connected || !visible()
             || !WbsmGrab(target, title.c_str(), png.data(), static_cast<UINT>(png.size()), &size)
             || size > png.size() || !visible()) size = 0;
         auto deadline = GetTickCount64() + 8000;
         if (!send(pipe, &size, sizeof(size), deadline)) return false;
         for (DWORD offset = 0; offset < size;) {
             DWORD part = (size - offset > 32768) ? 32768 : size - offset;
-            if (!connected || !visible() || !send(pipe, png.data() + offset, part, deadline)) return false;
+            if (state != ShareState::connected || !visible()
+                || !send(pipe, png.data() + offset, part, deadline)) return false;
             offset += part;
         }
         return true;
@@ -182,21 +187,24 @@ struct Share {
         if (h == INVALID_HANDLE_VALUE || !attach(h, true, GetTickCount64() + 10000)) return;
         std::string request;
         while (!cancelled && receive(h, request, ~0ULL)) {
-            if (request == "F" && connected) {
+            if (request == "F" && state == ShareState::connected) {
                 if (!frame(h)) return;
                 continue;
             }
             if (!visible()) return;
             auto until = GetTickCount64() + 1500;
-            if (request == "H" && connected) {
-                connected = false;
-                auto limit = GetTickCount64() + 120000;
-                // Ordinary exit, crash or broken pipe always terminates the item.
-                if (!send(h, "H", 1, until) || !receive(h, request, until) || request != "D"
+            if (request == "H" || (request == "K" && keepSharing)) {
+                if (state != ShareState::connected) return;
+                // Only a completed handoff can leave the original panel waiting.
+                // Neither a broken pipe nor reattachment alone enables snapshots.
+                bool keep = request == "K";
+                state = keep ? ShareState::waiting : ShareState::handoff;
+                auto limit = keep ? ~0ULL : GetTickCount64() + 120000;
+                if (!send(h, request.data(), 1, until) || !receive(h, request, until) || request != "D"
                     || !DisconnectNamedPipe(h) || !attach(h, false, limit)) return;
                 continue;
             }
-            if (request == "S") connected = true;
+            if (request == "S") state = ShareState::connected;
             else if (request != "?") return;
             if (!send(h, "Y", 1, until)) return;
         }
@@ -216,7 +224,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) try {
     int result = 1;
     try {
         result = RunWindowShare(session.target, session.title, session.app, session.account,
-            session.cancelled, session.ready, session.connected, session.indicator);
+            session.keepSharing, session.cancelled, session.ready, session.state, session.indicator);
     } catch (...) {}
     session.cancelled = true;
     server.join();

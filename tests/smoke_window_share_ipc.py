@@ -38,6 +38,21 @@ inline bool synthetic(HWND value) { return reinterpret_cast<UINT_PTR>(value) == 
 #define IsWindowVisible(h) synthetic(h)
 #define IsIconic(h) false
 #define PostMessageW(h, message, wp, lp) ((void)(h))
+enum class ShareState { selected, connected, handoff, waiting };
+namespace wbsm_share_ui {
+inline bool onInputDesktop(HWND panel) { return synthetic(panel); }
+}
+
+// Advance only the fixture's clock after D, outside the handshake deadline.
+inline bool advance{};
+inline ULONGLONG elapsed{};
+inline BOOL disconnect(HANDLE pipe) {
+    if (advance) elapsed += 121000;
+    return DisconnectNamedPipe(pipe);
+}
+#define DisconnectNamedPipe(h) disconnect(h)
+#define GetTickCount64() (GetTickCount64() + elapsed)
+
 extern "C" int WINAPI WbsmActive(HWND target) noexcept { return synthetic(target); }
 extern "C" int WINAPI WbsmGrab(HWND target, LPCWSTR title, BYTE* dest, UINT cap, UINT* size) noexcept {
     constexpr UINT length = 32768 * 5 + 17;
@@ -47,10 +62,12 @@ extern "C" int WINAPI WbsmGrab(HWND target, LPCWSTR title, BYTE* dest, UINT cap,
     return 1;
 }
 inline int RunWindowShare(HWND target, const std::wstring& title, const std::wstring& app,
-                          const std::wstring& account, std::atomic<bool>& cancelled,
-                          std::atomic<bool>& ready, std::atomic<bool>&,
+                          const std::wstring& account, bool, std::atomic<bool>& cancelled,
+                          std::atomic<bool>& ready, std::atomic<ShareState>&,
                           std::atomic<HWND>& indicator) {
-    if (!synthetic(target) || title != L"Fixture" || app != L"Demo.exe" || account != L"qa") return 1;
+    advance = app == L"Advance.exe";
+    if (!synthetic(target) || title != L"Fixture" || (!advance && app != L"Demo.exe")
+        || account != L"qa") return 1;
     indicator = target;
     ready = true;
     while (!cancelled) Sleep(10);
@@ -76,9 +93,10 @@ def build(work):
 
 
 @contextmanager
-def session(exe):
+def session(exe, protocol="WBSM1", *, advance=False):
     ident, proof = secrets.token_hex(16), secrets.token_hex(32)
-    fields = ("WBSM1", str(os.getpid()), "17", ident, proof, "Demo.exe", "qa", "Fixture", "")
+    app = "Advance.exe" if advance else "Demo.exe"
+    fields = (protocol, str(os.getpid()), "17", ident, proof, app, "qa", "Fixture", "")
     with subprocess.Popen([str(exe)], cwd=exe.parent, stdin=subprocess.PIPE) as host:
         try:
             host.stdin.write("\0".join(fields).encode("utf-16le"))
@@ -134,29 +152,67 @@ def save_and_read(pipe, record):
         assert read(pipe, 32768) == packet
 
 
-def check(exe):
+def check_ticket(exe, keep):
     # Run the production staging, handshake and DPAPI transfer against the inert fixture.
+    start = subprocess.Popen
+    host = None
+
+    def launch(*args, **kwargs):
+        nonlocal host
+        host = start(*args, **kwargs)
+        return host
+
     with patch.dict(os.environ, LOCALAPPDATA=str(exe.parent)), patch.object(
             window_share, "_host", return_value=(exe, hashlib.sha256(exe.read_bytes()).hexdigest())):
         store = SimpleNamespace(folder=exe.parent, instance="fixture")
-        policy = {"account": "qa", "key": "fixture"}
-        owner = window_share.WindowShare.pick(dict(name="Demo.exe", id="fixture"), SimpleNamespace(pid=17),
-                                             17, "Fixture", "qa")
+        row = dict(name="Demo.exe", id="fixture", exactWindow=True, systemPicker=True, paused=False)
+        if keep:
+            row["keepSharing"] = True
+        policy = {"account": "qa", "key": "fixture", "appSnapshots": [row]}
+        with patch.object(subprocess, "Popen", launch):
+            owner = window_share.WindowShare.pick(row, SimpleNamespace(pid=17), 17, "Fixture", "qa")
         try:
             assert owner.check(commit=True)
-            assert owner.detach(store, policy)
-            ticket = window_share.take_ticket(store, policy)
-            assert ticket and window_share.take_ticket(store, policy) is None
+            assert owner.detach(store, policy, keep=keep)
+            ticket = window_share.take_ticket(store, policy, keep=keep)
+            assert ticket and ticket["pid"] == owner.record["pid"]
+            assert ticket["version"] == (3 if keep else 1)
+            assert window_share.take_ticket(store, policy, keep=keep) is None
             with window_share._connect(ticket) as pipe:
                 save_and_read(pipe, ticket)
+            assert host.wait(timeout=5) == 0
         finally:
             owner.close()
-    print("Verified staging, pipe peers, one-use DPAPI transfer and chunk delivery", flush=True)
-    with session(exe) as record:
+            # A failed assertion after K/D must not strand the synthetic owner.
+            if host.poll() is None:
+                host.kill()
+                host.wait(timeout=5)
+
+
+def check(exe):
+    for keep in (False, True):
+        check_ticket(exe, keep)
+    print("Verified staging, pipe peers, one-use DPAPI transfer and delivery for both modes", flush=True)
+    for protocol, save, request in (("WBSM1", False, b"F"), ("WBSM1", True, b"K"),
+                                    ("WBSM2", False, b"K")):
+        with session(exe, protocol) as record:
+            with connect(exe, record) as pipe:
+                if save:
+                    assert window_share.WindowShare(record, pipe).check(commit=True)
+                pipe.send_bytes(request)
+                rejected(pipe)
+    print("Rejected pre-save frames and K, and K from an ordinary share", flush=True)
+    with session(exe, "WBSM2") as record:
         with connect(exe, record) as pipe:
+            assert window_share.WindowShare(record, pipe).check(commit=True)
+            pipe.send_bytes(b"K")
+            assert read(pipe) == b"K"
+            pipe.send_bytes(b"D")
+        with connect(exe, record, starting=False) as pipe:
+            assert window_share.WindowShare(record, pipe).check()
             pipe.send_bytes(b"F")
             rejected(pipe)
-    print("Frame before save rejected", flush=True)
+    print("Reconnection requires a fresh S before frames", flush=True)
     with session(exe) as record:
         proof = record["proof"]
         record["proof"] = ("1" if proof[0] == "0" else "0") + proof[1:]
@@ -166,25 +222,33 @@ def check(exe):
         except EOFError:
             pass
     print("Wrong proof rejected", flush=True)
-    with session(exe) as record:
-        with connect(exe, record) as pipe:
-            assert window_share.WindowShare(record, pipe).check(commit=True)
-            pipe.send_bytes(b"H")
-            assert read(pipe) == b"H"
-            # Disconnection before D must not leave a reattachable share.
-    print("Incomplete handoff closed the host", flush=True)
-    with session(exe) as record:
-        with connect(exe, record) as pipe:
-            save_and_read(pipe, record)
-            pipe.send_bytes(b"H")
-            assert read(pipe) == b"H"
-            pipe.send_bytes(b"D")
-        # Match production's immediate close after D. Send the fixture proof only
-        # via inherited stdin, never argv, the environment, or a persistent store.
-        subprocess.run([sys.executable, "-B", str(Path(__file__).resolve()), "--takeover"],
-                       input=json.dumps(record).encode("ascii"), cwd=exe.parent,
-                       check=True, timeout=30, creationflags=subprocess.CREATE_NO_WINDOW)
-    print("Six synthetic packets verified before and after H/D. Ordinary disconnect closed the host.")
+    for protocol, request in (("WBSM1", b"H"), ("WBSM2", b"K")):
+        with session(exe, protocol) as record:
+            with connect(exe, record) as pipe:
+                assert window_share.WindowShare(record, pipe).check(commit=True)
+                pipe.send_bytes(request)
+                assert read(pipe) == request
+                # Disconnection before D must not leave a reattachable share.
+        with session(exe, protocol, advance=True) as record:
+            with connect(exe, record) as pipe:
+                assert window_share.WindowShare(record, pipe).check(commit=True)
+                pipe.send_bytes(b"H")
+                assert read(pipe) == b"H"
+                pipe.send_bytes(b"D")
+                # Even WBSM2 must expire a normal H/D after 120 seconds.
+        with session(exe, protocol, advance=request == b"K") as record:
+            with connect(exe, record) as pipe:
+                save_and_read(pipe, record)
+                pipe.send_bytes(request)
+                assert read(pipe) == request
+                pipe.send_bytes(b"D")
+            # Match production's immediate close after D. Send the fixture proof only
+            # via inherited stdin, never argv, the environment, or a persistent store.
+            subprocess.run([sys.executable, "-B", str(Path(__file__).resolve()), "--takeover"],
+                           input=json.dumps(record).encode("ascii"), cwd=exe.parent,
+                           check=True, timeout=30, creationflags=subprocess.CREATE_NO_WINDOW)
+    print("H/D timed out and K/D remained available after 121 simulated seconds.")
+    print("Both modes closed on incomplete handoff and ordinary disconnect.")
 
 
 if __name__ == "__main__":

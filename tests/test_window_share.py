@@ -1,5 +1,6 @@
-"""Warm transfer invariants. No real windows, enrollment store, or images."""
+"""Window share handoffs with isolated enrollment data and synthetic peers."""
 from contextlib import ExitStack, closing
+import json
 import os
 from pathlib import Path
 import sqlite3
@@ -8,12 +9,12 @@ import threading
 from types import SimpleNamespace
 import time
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import app_snapshots as apps
 import main
 from management_actions import Operations
-from management_service import Enrollment
+from management_service import Enrollment, protect
 from management_ui import Management
 import window_share as ws
 from window_picker import Selection
@@ -67,19 +68,187 @@ class ShareTests(unittest.TestCase):
         self.root = self.store.folder
         self.store = Enrollment(self.root, self.root)
         self.policy = self.store.save(self.policy)
+        self.api = dict(auth_enabled=True, api_key="fixture" * 5)
         self.stack.enter_context(patch.object(Operations, "check_identity", return_value={}))
         self.stack.enter_context(patch.object(apps.cs, "create_pipe", return_value=101))
         self.stack.enter_context(patch.object(apps.cs, "identity", return_value=("owner", False)))
         self.stack.enter_context(patch.object(apps.cs, "kernel", Mock()))
 
     def manager(self, snapshot=None, *, widget=1):
-        core = SimpleNamespace(CONFIG_PATH=self.root / "tasks.json")
+        core = SimpleNamespace(CONFIG_PATH=self.root / "tasks.json",
+                               read_api_server_launch_settings=Mock(return_value=self.api))
         manager = Management(core, lambda: False, data=self.root, main_widget=widget,
                              restart_snapshot=snapshot)
         self.stack.callback(manager.close)
         self.assertTrue(manager.service.ready.wait(3))
         self.assertTrue(manager.active(), manager.service.fault)
         return manager
+
+    def keep_store(self):
+        self.stack.enter_context(patch.object(ws.WindowShare, "pick", side_effect=AssertionError))
+        self.row["keepSharing"] = self.record["keepSharing"] = True
+        self.old._binding = (self.old._identity(self.row), self.proc, 42)
+        self.old._peer.stream = self.stream([b"Y", b"K"])
+        self.gui_store()
+
+    def kept_exit(self, snapshot=None):
+        self.keep_store()
+        manager = self.manager()
+        stream = self.old._peer.stream
+        with patch.object(apps, "selection", self.old):
+            self.old.commit(manager.settings)
+            if snapshot:
+                manager.close(restart=snapshot)
+            else:
+                manager.close(exiting_gui=True)
+        self.assertEqual(stream.send_bytes.call_args_list, [call(b"S"), call(b"K"), call(b"D")])
+        self.assertIsNone(self.old._binding)
+        self.ticket = self.store.folder / "window-share.dpapi"
+        blob = self.ticket.read_bytes()
+        self.assertNotIn(self.record["proof"].encode(), blob)
+        ticket = json.loads(protect(blob, decrypt=True))
+        self.assertEqual(ticket["version"], 3)
+        self.assertIs(ticket["keepSharing"], True)
+        self.assertNotIn("expires", ticket)
+        self.assertNotIn("snapshot", ticket)
+        return ticket
+
+    def check_kept_reopen(self, snapshot=None):
+        ticket = self.kept_exit(snapshot)
+        with patch.object(ws.time, "time", return_value=time.time() + 3600):
+            manager = self.manager(snapshot)
+        self.connect.assert_called_once_with(ticket)
+        self.find.assert_called_once_with(self.row, verify_binary=True)
+        self.assertTrue(self.new._peer.saved)
+        self.new.verify(self.row, self.proc, 42)
+        self.assertFalse(self.ticket.exists())
+        manager.close()  # listener shutdown alone must not renew the ticket
+        self.assertFalse(self.new.reconnect(self.store, self.policy, keep=True))
+        self.connect.assert_called_once()
+
+    def test_opted_in_gui_exit_resumes_same_visible_share_once(self):
+        self.check_kept_reopen()
+
+    def test_opted_in_upgrade_uses_kept_ticket_instead_of_short_handoff(self):
+        self.check_kept_reopen("snapshot")
+
+    def test_gui_exit_without_opt_in_does_not_keep_a_committed_selection(self):
+        self.gui_store()
+        manager = self.manager()
+        stream = self.old._peer.stream
+        with patch.object(apps, "selection", self.old):
+            self.old.commit(self.policy)
+            manager.close(exiting_gui=True)
+        self.assertEqual(stream.send_bytes.call_args_list, [call(b"S")])
+        self.assertFalse((self.store.folder / "window-share.dpapi").exists())
+        self.connect.assert_not_called()
+
+    def test_keep_requires_explicit_consent_on_both_row_and_owner(self):
+        for flag in (None, False, 1, "true"):
+            row = dict(self.row, keepSharing=flag)
+            self.assertFalse(ws.keep_selected(dict(self.policy, appSnapshots=[row])))
+        for row_flag, host_flag in ((True, False), (False, True)):
+            row = dict(self.row, keepSharing=row_flag)
+            peer = ws.WindowShare(dict(self.record, keepSharing=host_flag), self.stream([]))
+            self.old._peer = peer
+            self.old._binding = (self.old._identity(row), self.proc, 42)
+            self.old.commit(dict(self.policy, appSnapshots=[row]))
+            self.assertIsNone(self.old._binding)
+            peer.stream.send_bytes.assert_not_called()
+            peer.stream.close.assert_called_once()
+
+    def test_disabled_api_prevents_kept_exit(self):
+        self.keep_store()
+        manager = self.manager()
+        self.api["auth_enabled"] = False
+        stream = self.old._peer.stream
+        with patch.object(apps, "selection", self.old):
+            self.old.commit(self.policy)
+            manager.close(exiting_gui=True)
+        self.assertEqual(stream.send_bytes.call_args_list, [call(b"S")])
+        self.assertFalse((self.store.folder / "window-share.dpapi").exists())
+
+    def assert_kept_reopen_denied(self, snapshot=None):
+        self.manager(snapshot)
+        self.assertFalse(self.ticket.exists())
+        self.assertIsNone(self.new._binding)
+        self.connect.assert_not_called()
+        self.find.assert_not_called()
+
+    def test_even_confirmed_default_api_key_cannot_reconnect_kept_owner(self):
+        self.kept_exit()
+        self.api.update(api_key="change-me-in-production", default_key_confirmed=True)
+        self.assert_kept_reopen_denied()
+
+    def test_kept_owner_requires_current_ssh_keys(self):
+        self.kept_exit()
+        self.revision.return_value = "changed"
+        self.assert_kept_reopen_denied()
+
+    def test_kept_owner_requires_unlocked_desktop(self):
+        self.kept_exit()
+        self.online.return_value = False
+        self.assert_kept_reopen_denied()
+
+    def test_kept_owner_cannot_revive_revoked_grant(self):
+        self.kept_exit()
+        self.store.save(dict(self.policy, appSnapshots=[]), expected=self.policy)
+        self.assert_kept_reopen_denied()
+
+    def test_disabled_computer_use_rejects_kept_ticket_after_upgrade(self):
+        self.kept_exit("snapshot")
+        self.store.save(dict(self.policy, computerUseEnabled=False), expected=self.policy)
+        self.assert_kept_reopen_denied("snapshot")
+
+    def test_kept_owner_cannot_resume_after_keep_consent_removed(self):
+        self.kept_exit()
+        row = dict(self.row, keepSharing=False)
+        self.store.save(dict(self.policy, appSnapshots=[row]), expected=self.policy)
+        self.assert_kept_reopen_denied()
+
+    def test_kept_owner_in_different_windows_session_is_rejected(self):
+        import cua_desktop as desktop
+
+        ticket = self.kept_exit()
+        def server_pid(handle, pid):
+            pid._obj.value = ticket["pid"]
+            return True
+
+        self.connect.side_effect = lambda record: ws._server(77, record)
+        with patch.object(desktop, "kernel") as kernel, patch.object(desktop, "_process"), \
+                patch.object(desktop.st, "process_token"), \
+                patch.object(desktop.st, "same_session_user", return_value=False) as same_session:
+            kernel.GetNamedPipeServerProcessId.side_effect = server_pid
+            self.manager()
+        same_session.assert_called_once()
+        self.assertFalse(self.ticket.exists())
+        self.assertIsNone(self.new._binding)
+        self.find.assert_not_called()
+
+    def test_kept_owner_respects_persisted_api_pause(self):
+        self.kept_exit()
+        with closing(sqlite3.connect(self.store.database)) as db, db:
+            db.execute("INSERT INTO app_pauses VALUES(?)", (self.row["id"],))
+        self.assert_kept_reopen_denied()
+
+    def test_unavailable_kept_owner_is_not_recreated_or_retried(self):
+        self.kept_exit()
+        self.connect.side_effect = FileNotFoundError()
+        self.manager().close()
+        self.assertFalse(self.ticket.exists())
+        self.manager()
+        self.connect.assert_called_once()
+        self.find.assert_not_called()
+        self.assertIsNone(self.new._binding)
+
+    def test_kept_owner_cannot_commit_a_replacement_window(self):
+        self.kept_exit()
+        self.find.return_value = self.proc, 43, 1
+        self.manager()
+        self.assertFalse(self.ticket.exists())
+        self.assertIsNone(self.new._binding)
+        self.connect.return_value.send_bytes.assert_not_called()
+        self.connect.return_value.close.assert_called_once()
 
     def test_v110_ticket_survives_update_through_real_gui_startup(self):
         self.gui_store()

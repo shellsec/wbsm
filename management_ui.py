@@ -20,6 +20,7 @@ import cua_session
 import remote_access as ra
 from managed_dialog import ManagedDialog
 from secret_ui import show_secret
+from window_share import discard_ticket, keep_selected
 
 
 class Management:
@@ -72,18 +73,24 @@ class Management:
             if self._closed or service is not self.service or service.stopped.is_set():
                 return
             snapshot, self._restart_snapshot = self._restart_snapshot, None
-            if not snapshot:
+            keep = keep_selected(self.settings)
+            if not snapshot and not keep:
                 # Only the GUI owning the instance pipe may clear abandoned
                 # tickets. A second GUI must not consume the first one's handoff.
-                from window_share import discard_ticket
                 discard_ticket(self.store)
                 return
             try:
+                if keep:
+                    service.ops.check_identity()
+                    if not custom_api(self.core.read_api_server_launch_settings()):
+                        discard_ticket(self.store)
+                        return
                 app_snapshots.selection.reconnect(self.store, self.settings, snapshot=snapshot,
-                                                   paused=service.paused_apps)
+                                                   paused=service.paused_apps, keep=keep)
             except (OSError, EOFError, ValueError, TypeError, KeyError, RuntimeError, ImportError,
                     AttributeError, OverflowError):
                 # A stale picker handoff must never prevent unrelated management operations.
+                discard_ticket(self.store)
                 app_snapshots.selection.close()
 
     def _replace_apps(self, service, policy, rows):
@@ -246,16 +253,22 @@ class Management:
             self._restart_lock.release()
             self._restart_lock = None
 
-    def close(self, *, restart=False):
+    def close(self, *, restart=False, exiting_gui=False):
         try:
-            if restart and not self._restart_lock:
+            # Reopen only the original, visibly shared, locally confirmed window.
+            # Disabling management, a crash or a listener shutdown cannot opt in.
+            keep = bool((restart or exiting_gui) and keep_selected(self.settings))
+            transfer = restart or keep
+            if transfer and not self._restart_lock:
                 self.reserve_restart()
-            if restart and self._restart_lock and self.main_widget and self.active() and not self.service.active:
+            if transfer and self._restart_lock and self.main_widget and self.active() and not self.service.active:
+                if keep and not custom_api(self.core.read_api_server_launch_settings()):
+                    return
                 # Publish the ticket while still owning the instance pipe.
                 # A fast replacement must not arrive before it is ready.
-                app_snapshots.selection.detach(self.store, self.settings, snapshot=restart,
-                                              paused=self.service.paused_apps)
-        except (OSError, EOFError, ValueError, TypeError, KeyError, RuntimeError):
+                app_snapshots.selection.detach(self.store, self.settings, snapshot=restart or None,
+                                              paused=self.service.paused_apps, keep=keep)
+        except (OSError, EOFError, ValueError, TypeError, KeyError, RuntimeError, AttributeError):
             pass  # End the selection normally when the transfer fails.
         finally:
             try:
@@ -618,6 +631,10 @@ def show(manager, parent, account, tr, changed, *, snapshots=False, enable_snaps
             if ssh_view.get() and (not isinstance(revision, str) or revision != cua_session.grant_revision()):
                 raise ValueError(tr("公钥授权已变化或无法核对，请重新打开远程管理。", "SSH enrollment changed or unavailable. Reopen Remote management."))
             sid = cua_session.account_sid(account)
+            if any(r.get("keepSharing") is True and r["id"] not in app_tab.known for r in app_tab.rows):
+                if not use.get() or not custom_api(manager.core.read_api_server_launch_settings()):
+                    raise ValueError(tr("保留共享需要启用 Computer Use 和自定义 API 密钥鉴权。",
+                                        "Enable Computer Use and custom API key authentication to keep sharing."))
             scope = {}
             if app_tab.rows or not use.get() or "computerUseEnabled" in saved:
                 scope["computerUseEnabled"] = use.get()

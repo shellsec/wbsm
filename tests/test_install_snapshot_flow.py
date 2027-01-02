@@ -257,6 +257,12 @@ class SnapshotSetupTests(unittest.TestCase):
         self.share.assert_not_called()
 
     def test_system_choice_is_separate_from_add_all_and_cancel_stores_nothing(self):
+        self._select_admin_window(False)
+
+    def test_keep_sharing_requires_custom_key_and_resets_after_selection_change(self):
+        self._select_admin_window(True)
+
+    def _select_admin_window(self, keep):
         self.installed.return_value = True
         self.show()
         self.button("权限设置").invoke()
@@ -280,13 +286,29 @@ class SnapshotSetupTests(unittest.TestCase):
             tree.selection_set(tree.get_children())
             self.until(lambda: self.button("系统选窗").instate(["!disabled"]))
             self.assertTrue(self.button("添加选中").instate(["disabled"]))
+            check = self.button("WBSM 退出后")
+            self.assertEqual(check.winfo_manager(), "pack")
+            self.assertTrue(check.instate(["!selected"]))
+            if keep:
+                check.invoke()
+                tree.selection_remove(tree.selection())
+                self.until(lambda: not check.winfo_manager())
+                tree.selection_set(tree.get_children())
+                self.until(lambda: check.winfo_manager())
+                self.assertTrue(check.instate(["!selected"]))
+                check.invoke()
+                with patch.object(ra.messagebox, "showwarning") as warning:
+                    self.button("系统选窗").invoke()
+                    warning.assert_called_once()
+                    choose.assert_not_called()
+                self.manager.core.read_api_server_launch_settings.return_value = dict(auth_enabled=True, api_key="X"*32)
             self.button("系统选窗").invoke()
             self.until(lambda: self.root.grab_current() is original)
-            self.assertIn("120 秒", confirm.call_args.args[1])
+            self.assertIn("退出后保留" if keep else "120 秒", confirm.call_args.args[1])
             self.assertIn("停止共享", confirm.call_args.args[1])
             choose.assert_called_once()
             self.assertEqual(choose.call_args.args[1:], (entry, "keys"))
-            self.assertEqual(choose.call_args.kwargs, {"account": "demo"})
+            self.assertEqual(choose.call_args.kwargs, {"account": "demo", "keep": keep})
             self.assertGreater(choose.call_args.args[0], 0)
 
     def test_install_error_missing_driver_and_locked_desktop_do_not_continue(self):
